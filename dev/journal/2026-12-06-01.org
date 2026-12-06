@@ -1,0 +1,36 @@
+#+TITLE: Session 2026-12-06-01
+
+* 15:05 :python:ipm:review:external-pr:
+Reviewed open PRs #253, #254, #255 (all fix =feral.ipm.KktSolver=) and #256
+(refinement plateau rule, #243) from an outside contributor.
+- #253: =factor()= took its unperturbed base from =self.pattern.values()=
+  (the previous call's matrix), so every perturbed retry factored stale
+  values and the restore wrote them back. Real bug.
+- #254: =δ_w= was added to the (2,2) constraint diagonal too; W&B 2006 §3.1
+  put it on the (1,1) block only. Real bug.
+- #255: first =δ_w= trial was =δ_w_min = 1e-20=; the =δ_w_0= branch was dead.
+  Real bug (IC-3 starts at =δ̄_w^0=).
+Evidence: merged #253+#254+#255 locally, =pytest python/tests= → 71 passed,
+1 skipped; each PR's new test fails on main 515087a and passes with its fix.
+#256: solve-module =cargo test= 69 passed; its Hilbert test fails on main.
+Not merged: corpus residual gate (required by #243) not run.
+
+* 15:20 :python:ipm:decision:
+Usage check: pounce (Rust) runs its own Ipopt-style δ_w/δ_c loop and calls
+=feral::Solver= directly; discopt uses the feral Rust crate (=feral = "0.23.0"=)
+for LP/LU and imports neither =feral.ipm= nor =KktSolver=. Inside feral the
+only users are =test_ipm.py= and =examples/discopt_ipm_kkt.py= (one factor,
+never the multi-iteration retry path), which is why three bugs in the
+perturbation loop survived. Decision (with human): remove =feral.ipm= in
+0.26.0 rather than fix it; inertia correction belongs to the IPM. Close
+#253–#255 with an explanation. #256 is separate and still open.
+
+* 15:45 :python:ipm:removal:
+Removed =python/feral/ipm.py=, =python/tests/test_ipm.py= and
+=python/examples/discopt_ipm_kkt.py=. The docs now show the
+=set_values= + =Solver.refactor(K, expected_inertia=...)= pattern (6a2019b).
+=pytest python/tests= → 64 passed, 1 skipped. The README pattern ran
+against the bindings: symbolic_call_count 1, and =WRONG_INERTIA= reported
+with Inertia(2,2) when H(0,0) = -5. Bench (2 committed fixtures, no corpus
+in container): inertia 2/2, residual 2/2, worst 1.26e-16. No Rust changed.
+Drafted closing replies for #253–#255 (not posted).

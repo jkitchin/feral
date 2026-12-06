@@ -1,69 +1,69 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-11-24T14:40:00Z
+Generated: 2026-12-06T15:03:36Z
 
 ## Latest Session
-File: dev/sessions/2026-11-24-03.md
+File: dev/sessions/2026-12-06-01.md
 ```
-# Session 2026-11-24-03
+# Session 2026-12-06-01
 
-**Benchmark caveat (read first):** no KKT corpus in this container
-(`data/matrices/` absent). The bench covered only the 2 committed fixtures
-(unchanged from 2026-11-24-01). The evidence for this session is Primal2_1000
-(n = 3.86M), rebuilt here from plato.asu.edu with `dev/scripts/mps_to_kkt.py`.
-No timing regressed on it; the parallel and sequential AMF factors got faster.
+**Benchmark caveat:** no KKT corpus in this container. The bench covered
+only the 2 committed fixtures. This session changed no Rust code.
 
 ## Goal
-Issue #249: real memory high-water was 1.4–2.6× `WorkEstimate::peak_bytes`,
-so `max_factor_bytes` bounded the prediction, not the process. Break the gap
-down, fix the estimate or the allocation, tighten the book's advice.
+Review the four open PRs from an outside contributor (#253–#256). Then, at
+the maintainer's request, remove `feral.ipm.KktSolver` in 0.26.0 instead
+of merging the three PRs that fix it.
 
 ## Accomplished
-- Probe `examples/issue249_memory_breakdown.rs`: counting allocator, heap
-  timeline, census of retained structures, `predict` mode.
-- **Breakdown** (Primal2 AMF; `dev/research/issue-249-memory-gap.md`):
-  - amalgamation fill: stored `Σ nrow·ncol` is 1.50× the column counts;
-  - per-node index data 0.78 GB;
-  - the analysis 0.77 GB;
-  - workspace and caches ~0.4 GB;
-  - under the parallel driver, square blocks of finished subtree tasks
-    waiting for the top chain, plus per-worker workspaces and pools.
-- 5895c4b: new `WorkEstimate` terms:
-  - `factor_stored_bytes`, `factor_index_bytes`, `analysis_bytes`,
-    `workspace_bytes`, `numeric_peak_bytes`;
-  - `peak_bytes` is now their sum (sequential);
-  - `peak_bytes_parallel(threads)` is a schedule-free bound (task-plan
-    frontier plus running tasks).
-- b2ce4b1: the parallel driver holds **packed** blocks. The recycled
-  contribution buffer is used only on a close fit
-  (`len ≤ cap ≤ len + max(len/8, 512)`). The model follows.
-- 1e51c36: a parallel `Solver` whose budget admits `peak_bytes` but not the
-  parallel bound runs the sequential driver for that call (bit-exact).
-  `ran_sequential_for_budget()` reports it. This replaces 5895c4b's refusal.
-- 5a2dd0a: an unfit pooled buffer is freed *before* the new block is
-  allocated (it was a live match temporary: a 0.35 GB spike per top-chain
-  front on AMD). The model counts the kernel's panel scratch.
-- Final, heap peak above input (GB):
+- Reviewed #253, #254, #255 (KktSolver) and #256 (refinement plateau, #243).
+  - Each KktSolver PR fixes a real bug. Each new test fails on 515087a and
+    passes with its fix. Merged together: 71 passed, 1 skipped.
+  - #256: the solve-module `cargo test` passes (69). Not mergeable yet:
+    the #243 corpus residual gate has not been run, and pounce has not
+    been checked.
+- Checked whether anyone uses `feral.ipm`: pounce and discopt do not
+  (code search of both repos).
+- 6a2019b removes `feral.ipm` and updates README.md, python/README.md,
+  the book, the package docstring, the CHANGELOG (Unreleased/Removed) and
+  decisions.md.
+  - `pytest python/tests`: 64 passed, 1 skipped (68 on main, less the 4
+    KktSolver tests).
+  - The replacement README pattern was run against the bindings.
+- Installed the pre-commit hook in this clone. `core.hooksPath` was
+  unset.
+- Drafted closing replies for #253–#255. They are not posted.
 
-  | case | old pred | new pred | measured before → after | wall before → after |
-  |---|---|---|---|---|
-  | AMF seq | 3.53 | 4.92 | 4.87 → 4.86 | 104–106 → 98 s |
-  | AMD seq | 8.30 | ~8.58 | 9.36 → 8.56 | 982 → 978 s |
-  | AMF par 4t | 3.53 | 10.15 (bound) | 7.63 → 5.89 | 69 → 60 s |
-  | AMD par 4t | 8.30 | 34.87 (bound) | n/a → 11.74 | n/a → 429 s |
+## Benchmark Results
+```
 
-- Tests:
-  - `tests/issue249_memory_model.rs`: a counting allocator shows the
-    prediction bounds the measured peak (seq 1.06–1.09×, par 1.20–1.25×;
+8 matrices benchmarked
+Generated 2 issue-#80 dense-column regression fixture(s) in data/matrices/synthetic-regression
+
+2 KKT matrices total
+
+KKT summary: 2 matrices (1 dense-eligible n <= 1000, 1 skipped n > 1000, 0 parse-skipped)
+  Inertia match: 1/1 (100.0%)
+  Residual pass: 1/1 (100.0%)
+  Worst residual: 1.14e-15 (densecol_kkt_300_0000)
+
+--- Sparse solver validation ---
+Sparse solver: 2/2 total
+  Inertia match vs MUMPS: 2/2 (100.0%)
+  Residual pass: 2/2 (100.0%)
+  Worst residual: 1.26e-16 (densecol_kkt_300_0000)
+```
+These match the previous session's 2-fixture run. No solver code changed.
+
 ```
 
 ## Git Status
 ```
+6a2019b python: remove feral.ipm.KktSolver
+515087a Merge pull request #252 from jkitchin/claude/zen-hamilton-tra4mp
+d94d217 session: 2026-11-24-04 checkpoint (release 0.25.0 prep)
 afe4dc5 docs: CHANGELOG [0.25.0] section; book and README current for 0.25.0
 81cc2cb release: bump feral to 0.25.0 and the six ordering crates
-99eaacd Merge pull request #251 from jkitchin/claude/optimistic-mayer-57ril5
-95ed8da fix(memory): keep the small-block contribution pool of main (PR #251 review)
-5b2b996 Merge origin/main (#250, issue #248) into the #249 branch
 ```
 
 ## Test Status
@@ -86,58 +86,65 @@ test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 test numeric::solve::tests::cb_core_profitable_matches_the_plan_gate ... ok
 
-test result: ok. 497 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 2.16s
+test result: ok. 497 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 3.35s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-11-24-03.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-06-01.md)
+
+
+8 matrices benchmarked
+Generated 2 issue-#80 dense-column regression fixture(s) in data/matrices/synthetic-regression
+
+2 KKT matrices total
 
 KKT summary: 2 matrices (1 dense-eligible n <= 1000, 1 skipped n > 1000, 0 parse-skipped)
   Inertia match: 1/1 (100.0%)
   Residual pass: 1/1 (100.0%)
   Worst residual: 1.14e-15 (densecol_kkt_300_0000)
+
 --- Sparse solver validation ---
 Sparse solver: 2/2 total
   Inertia match vs MUMPS: 2/2 (100.0%)
   Residual pass: 2/2 (100.0%)
   Worst residual: 1.26e-16 (densecol_kkt_300_0000)
-Identical to 2026-11-24-01.
+These match the previous session's 2-fixture run. No solver code changed.
 
 ```
 
 ## Recent Decisions
-`grow_pooled_front`. `peak_bytes_parallel(threads)` bounds the parallel
-driver over every schedule: the task-plan frontier (max-weight antichain
-of task-root blocks) plus `threads + 1` running tasks. A parallel `Solver`
-whose budget admits `peak_bytes` but not the parallel bound runs the
-sequential driver for that factorization; it does not refuse. Two
-allocation changes make the model hold:
-- the parallel driver holds packed blocks;
-- `extract_contrib` recycles a pooled buffer only when
-  `len ≤ cap ≤ len + max(len/8, 512)`, so every block's capacity is
-  bounded. An unfit buffer is freed before the new block is allocated.
 
-**Why.** The old `factor_bytes + peak_contrib_bytes` missed four things:
-amalgamation fill (1.50× the column counts on Primal2 AMF), per-node index
-data (0.78 GB), the analysis (0.77 GB) and the workspace. It ran
-1.4–2.6× below the measured memory, so `max_factor_bytes` did not protect
-the process. Square blocks in the parallel driver were a scoping leftover
-of the 2026-11-12 packing decision, not a requirement. The pool's
-`reserve` reuse let a block keep a larger buffer's capacity, which no
-schedule-free bound could cover. The parallel bound is loose (1.7× on AMF,
-3.0× on AMD), so refusing on it would reject jobs that fit. Falling back
-to the bit-exact sequential driver costs only time.
+**Decision.** The Python `feral.ipm` module (`KktSolver`, `FactorReport`)
+is removed in 0.26.0 without a deprecation release. feral factors the
+matrix and reports the inertia (`Solver.factor` / `refactor` with
+`expected_inertia`). The δ_w / δ_c correction strategy belongs to the
+interior-point method that calls it. feral will not ship one.
 
-**Evidence.** `dev/research/issue-249-memory-gap.md` and journal
-2026-11-24-03. Primal2, sequential: AMF predicted 4.92 vs measured
-4.86 GB (old 3.53); AMD 8.58 vs 8.56 (old 8.30). AMF parallel, 4
-threads: 7.63 → 5.89 GB, wall 69 → 60 s. `tests/issue249_memory_model.rs`: the prediction bounds the
-measured heap peak on grids and a KKT, within 1.03–1.08× sequential and
-1.20–1.25× parallel. Stored terms equal the factors' real buffer lengths.
-`peak_contrib_bytes` keeps its classic square meaning (tried-and-rejected
-2026-11-12).
+**Why.** Three outside PRs (#253, #254, #255) showed that the loop never
+worked as designed:
+- perturbed retries factored the previous call's values;
+- `δ_w` was added to the constraint block;
+- the first `δ_w` trial was 1e-20, so 8 attempts never exceeded about 3e-14.
+
+None of feral's known consumers used it. pounce runs its own Ipopt-style
+handler over `feral::Solver`, and discopt uses the Rust crate for LP/LU
+and imports neither `feral.ipm` nor `KktSolver`. Its only exercise was a
+single-factor example, so fixing it would leave an untested copy of a
+strategy that already lives, tested, in the IPMs. feral-solver is 0.x, so
+a minor release may break the API. The human chose removal in 0.26 over a
+deprecation cycle.
+
+**Evidence.** Journal 2026-12-06-01:
+- the three PRs' tests fail on 515087a and pass with their fixes;
+- code search of pounce and discopt found no `KktSolver` or `feral.ipm`
+  usage;
+- after removal, `pytest python/tests` gives 64 passed, 1 skipped (68 on
+  main, less the 4 `KktSolver` tests);
+- the README replacement pattern (`set_values` + `refactor` with
+  `expected_inertia`) was run against the bindings: one symbolic call, and
+  `WRONG_INERTIA` reported with the found inertia.
 
 ## Recent Tried-and-Rejected
   old `clear()+reserve(len)` reuse, a block's capacity is
@@ -341,8 +348,5 @@ tests/static_assembly_maps.rs
 tests/stress_tests.rs
 tests/symbolic_profiler.rs
 tests/task_plan_parity.rs
-tests/threshold_consistency.rs
-tests/tiny_fast_path.rs
-tests/wide_star/mod.rs
-tests/wide_tree_memory.rs
-```
+
+(truncated from 355 lines to 350 line budget)
