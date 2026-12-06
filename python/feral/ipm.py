@@ -136,7 +136,7 @@ class KktSolver:
             raise ValueError(
                 f"values shape {values.shape} != (nnz={self.pattern.nnz},)"
             )
-        original = self.pattern.values()  # copy
+        original = values
         delta_w = 0.0
         delta_c = 0.0
         first_perturb_this_call = True
