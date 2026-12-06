@@ -185,9 +185,12 @@ class KktSolver:
                     delta_c = self.delta_c
                     continue
                 if delta_w == 0.0:
-                    delta_w = max(self.delta_w_min, self._last_delta_w * self.kappa_w_minus)
-                    if delta_w < self.delta_w_min:
+                    if self._last_delta_w == 0.0:
                         delta_w = self.delta_w_0
+                    else:
+                        delta_w = max(
+                            self.delta_w_min, self._last_delta_w * self.kappa_w_minus
+                        )
                 else:
                     factor = (
                         self.kappa_w_plus_first
