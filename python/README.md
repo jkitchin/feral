@@ -2,10 +2,8 @@
 
 Python bindings for [feral](https://github.com/jkitchin/feral), a
 pure-Rust sparse symmetric indefinite direct solver with certified
-inertia counts. Aimed at interior-point methods (the IPM in
-[discopt](https://github.com/jkitchin/discopt) is the primary
-consumer), but usable for any application that factors symmetric
-KKT-shaped systems.
+inertia counts. Aimed at interior-point methods, but usable for any
+application that factors symmetric KKT-shaped systems.
 
 ## Install
 
@@ -43,29 +41,32 @@ print(np.allclose(A.symv(x), b))     # True
 
 ## IPM use
 
-The `feral.ipm.KktSolver` class wraps `Solver` with the Wächter–Biegler
-2006 §3.1 perturbation-escalation loop. Symbolic analysis is cached;
-across an entire Newton run `solver.symbolic_call_count` stays at 1.
+`Solver` caches the symbolic analysis, so across a Newton run that keeps
+the KKT sparsity pattern fixed, `solver.symbolic_call_count` stays at 1.
+Pass `expected_inertia` and the factor reports `WRONG_INERTIA` together
+with the inertia it found:
 
 ```python
 import feral
-import feral.ipm
 
-kkt_pattern = feral.CscMatrix.from_scipy(my_kkt)   # see scipy adapter
-kkt = feral.ipm.KktSolver(
-    kkt_pattern,
-    expected_inertia=feral.Inertia(n_vars, n_equality_constraints),
-)
+K = feral.from_scipy(kkt_iter0)                    # lower-triangular CSC
+solver = feral.Solver()
+expected = feral.Inertia(n_primal, n_equality_constraints)
+
+status, inertia = solver.factor(K, expected_inertia=expected)
 for newton_iter in range(max_iter):
-    report = kkt.factor(values_this_iter)          # auto-perturbs if needed
-    if report.status != feral.FactorStatus.SUCCESS:
-        break
-    dx_aff, dx_corr = kkt.solve_pair(b_aff, b_corr)
-    ...
+    K.set_values(values_this_iter)                 # same pattern, new numbers
+    status, inertia = solver.refactor(K, expected_inertia=expected)
+    if status == feral.FactorStatus.WRONG_INERTIA:
+        ...                                        # your δ_w / δ_c correction
+    dx = solver.solve_refined(K, rhs)
 ```
 
-See `examples/discopt_ipm_kkt.py` for an end-to-end Newton step
-against a small NLP.
+feral factors the matrix and reports the inertia. The inertia-correction
+strategy (Wächter–Biegler 2006 §3.1, or your own) belongs to the IPM:
+add the perturbation to the values you pass to `set_values` and refactor.
+The `feral.ipm.KktSolver` helper that used to do this was removed in
+0.26.0.
 
 ## Unsymmetric LU basis engine
 

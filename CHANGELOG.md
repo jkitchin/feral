@@ -4,6 +4,22 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking (Python):** the `feral.ipm` module and its `KktSolver` and
+  `FactorReport` classes. Its inertia-correction loop had three defects:
+  - a perturbed retry factored the previous call's values instead of the
+    values passed to `factor()`;
+  - `δ_w` was added to the constraint diagonal as well as the primal
+    diagonal;
+  - the first `δ_w` trial was `δ_w_min = 1e-20` instead of `δ_w_0`.
+
+  Reported in #253, #254 and #255. feral's own IPM consumers run their
+  own inertia correction and never used it. Use `Solver.refactor(K,
+  expected_inertia=...)` and apply the δ_w / δ_c perturbation in the
+  caller; `python/README.md` shows the pattern. The example
+  `python/examples/discopt_ipm_kkt.py` is removed with the module.
+
 ## [0.25.0] - 2026-11-24
 
 A minor release: new public fields on `SupernodeParams` and

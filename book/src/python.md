@@ -163,9 +163,10 @@ whole array.
 
 ## Interior-point methods
 
-`feral.ipm.KktSolver` wraps `Solver` with the Wächter–Biegler 2006 §3.1
-perturbation-escalation loop and caches the symbolic analysis across a
-Newton run. See the
+`Solver.refactor` reuses the symbolic analysis across a Newton run, and
+`expected_inertia` makes a factor report `WRONG_INERTIA` together with the
+inertia it found. The inertia-correction (δ_w/δ_c) loop is the IPM's job;
+feral 0.26.0 removed the `feral.ipm.KktSolver` helper. See the
 [Python README](https://github.com/jkitchin/feral/tree/main/python)
 and the `01`–`05` example notebooks for the full surface — `05` walks
 through the LU engine, factor/symbolic access, and introspection added

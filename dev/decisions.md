@@ -8524,3 +8524,35 @@ measured heap peak on grids and a KKT, within 1.03–1.08× sequential and
 1.20–1.25× parallel. Stored terms equal the factors' real buffer lengths.
 `peak_contrib_bytes` keeps its classic square meaning (tried-and-rejected
 2026-11-12).
+
+## 2026-12-06 — Remove `feral.ipm.KktSolver`; inertia correction belongs to the caller
+
+**Decision.** The Python `feral.ipm` module (`KktSolver`, `FactorReport`)
+is removed in 0.26.0 without a deprecation release. feral factors the
+matrix and reports the inertia (`Solver.factor` / `refactor` with
+`expected_inertia`). The δ_w / δ_c correction strategy belongs to the
+interior-point method that calls it. feral will not ship one.
+
+**Why.** Three outside PRs (#253, #254, #255) showed that the loop never
+worked as designed:
+- perturbed retries factored the previous call's values;
+- `δ_w` was added to the constraint block;
+- the first `δ_w` trial was 1e-20, so 8 attempts never exceeded about 3e-14.
+
+None of feral's known consumers used it. pounce runs its own Ipopt-style
+handler over `feral::Solver`, and discopt uses the Rust crate for LP/LU
+and imports neither `feral.ipm` nor `KktSolver`. Its only exercise was a
+single-factor example, so fixing it would leave an untested copy of a
+strategy that already lives, tested, in the IPMs. feral-solver is 0.x, so
+a minor release may break the API. The human chose removal in 0.26 over a
+deprecation cycle.
+
+**Evidence.** Journal 2026-12-06-01:
+- the three PRs' tests fail on 515087a and pass with their fixes;
+- code search of pounce and discopt found no `KktSolver` or `feral.ipm`
+  usage;
+- after removal, `pytest python/tests` gives 64 passed, 1 skipped (68 on
+  main, less the 4 `KktSolver` tests);
+- the README replacement pattern (`set_values` + `refactor` with
+  `expected_inertia`) was run against the bindings: one symbolic call, and
+  `WRONG_INERTIA` reported with the found inertia.

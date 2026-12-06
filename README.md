@@ -217,10 +217,10 @@ assert status == feral.FactorStatus.SUCCESS
 x = solver.solve(np.array([1.0, 2.0, 3.0]))
 ```
 
-For interior-point KKT solves, `feral.ipm.KktSolver` wraps
-`feral.Solver` with the Wächter–Biegler 2006 §3.1 perturbation-
-escalation loop; symbolic analysis is cached across an entire Newton
-run. `feral.from_scipy(...)` / `feral.to_scipy(...)` round-trip with
+For interior-point KKT solves, `Solver.refactor` reuses the cached
+symbolic analysis across a Newton run and checks the inertia against
+`expected_inertia`; the inertia-correction (δ_w/δ_c) loop belongs to the
+IPM. `feral.from_scipy(...)` / `feral.to_scipy(...)` round-trip with
 `scipy.sparse` matrices.
 
 As of 0.11.0 the bindings also expose (all additive — existing code is

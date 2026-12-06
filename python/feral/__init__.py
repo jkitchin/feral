@@ -18,10 +18,6 @@ Public API:
   value types.
 - Exception hierarchy rooted at :class:`FeralError`.
 
-The :mod:`feral.ipm` submodule provides the Wächter–Biegler-style
-perturbation loop for interior-point KKT solves; that's the layer
-discopt-shaped callers should reach for.
-
 See ``python/README.md`` for usage examples.
 """
 
