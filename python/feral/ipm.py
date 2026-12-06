@@ -92,7 +92,9 @@ class KktSolver:
     max_attempts: int = 8
 
     _last_delta_w: float = field(default=0.0, init=False)
-    _diag_indices: Optional[np.ndarray] = field(default=None, init=False, repr=False)
+    _primal_diag_indices: Optional[np.ndarray] = field(
+        default=None, init=False, repr=False
+    )
     _constraint_diag_indices: Optional[np.ndarray] = field(
         default=None, init=False, repr=False
     )
@@ -119,9 +121,9 @@ class KktSolver:
                 f"pattern lacks an explicit diagonal entry at row/col {missing}; "
                 "KktSolver needs every diagonal slot to apply δ_w and δ_c."
             )
-        self._diag_indices = diag_pos
-        # Constraint block diagonal indices: last m columns
+        # Primal block: first n - m columns. Constraint block: last m columns.
         m = self.expected_inertia.n_neg
+        self._primal_diag_indices = diag_pos[: n - m].copy()
         self._constraint_diag_indices = diag_pos[n - m :].copy()
 
     def factor(self, values: np.ndarray) -> FactorReport:
@@ -152,7 +154,7 @@ class KktSolver:
                 # Reconstruct values + diagonal perturbations.
                 new_vals = original.copy()
                 if delta_w != 0.0:
-                    new_vals[self._diag_indices] += delta_w
+                    new_vals[self._primal_diag_indices] += delta_w
                 if delta_c != 0.0:
                     new_vals[self._constraint_diag_indices] -= delta_c
             else:
