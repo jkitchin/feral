@@ -125,6 +125,34 @@ def test_kkt_solver_perturbs_on_wrong_inertia():
     assert report.n_attempts >= 1
 
 
+def test_kkt_solver_delta_w_leaves_constraint_diagonal_alone():
+    K = np.array(
+        [
+            [-1.0, 0.0, 1.0],
+            [0.0, -1.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ]
+    )
+    pattern = _kkt_with_explicit_zero_diag(K)
+    kkt = KktSolver(
+        pattern,
+        expected_inertia=feral.Inertia(2, 1),
+        delta_w_0=2.0,
+        delta_w_min=2.0,
+    )
+
+    report = kkt.factor(pattern.values())
+    assert report.status == feral.FactorStatus.SUCCESS
+    assert report.inertia == feral.Inertia(2, 1)
+    assert report.delta_w == 2.0
+    assert report.delta_c == 0.0
+
+    rhs = np.array([1.0, 2.0, 3.0])
+    x = kkt.solve(rhs, refine=False)
+    K_perturbed = K + 2.0 * np.diag([1.0, 1.0, 0.0])
+    np.testing.assert_allclose(x, np.linalg.solve(K_perturbed, rhs), rtol=1e-12)
+
+
 def test_kkt_solver_solve_pair():
     n, m = 5, 2
     pattern, K = build_kkt_pattern(n, m, seed=42)
