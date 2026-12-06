@@ -96,6 +96,18 @@ def _kkt_with_explicit_zero_diag(K: np.ndarray) -> feral.CscMatrix:
     )
 
 
+def test_kkt_solver_first_perturbation_starts_at_delta_w_0():
+    K = np.array([[-5e-5, 0.0], [0.0, 1.0]])
+    pattern = _kkt_with_explicit_zero_diag(K)
+    kkt = KktSolver(pattern, expected_inertia=feral.Inertia(2, 0))
+
+    report = kkt.factor(pattern.values())
+    assert report.status == feral.FactorStatus.SUCCESS
+    assert report.inertia == feral.Inertia(2, 0)
+    assert report.delta_w == 1e-4
+    assert report.n_attempts == 2
+
+
 def test_kkt_solver_perturbs_on_wrong_inertia():
     n, m = 4, 2
     # Build a KKT whose H block is indefinite — wrong inertia for
