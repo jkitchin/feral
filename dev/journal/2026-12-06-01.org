@@ -34,3 +34,9 @@ against the bindings: symbolic_call_count 1, and =WRONG_INERTIA= reported
 with Inertia(2,2) when H(0,0) = -5. Bench (2 committed fixtures, no corpus
 in container): inertia 2/2, residual 2/2, worst 1.26e-16. No Rust changed.
 Drafted closing replies for #253–#255 (not posted).
+
+* 16:05 :review:external-pr:
+With the maintainer's approval, posted the closing replies on #253, #254
+and #255 and closed all three without merging (comments 7459608956,
+7459609414, 7459609872). #256 is still open, pending the corpus gate and
+a pounce run.
