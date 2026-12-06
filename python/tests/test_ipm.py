@@ -67,6 +67,30 @@ def test_kkt_solver_basic():
     assert np.max(np.abs(K @ x - rhs)) / np.max(np.abs(rhs)) < 1e-9
 
 
+def test_kkt_solver_retry_perturbs_the_new_values():
+    K_old = np.array([[1.0, 0.1], [0.1, 1.0]])
+    K_new = np.array([[-0.5, 0.0], [0.0, 99.0]])
+    pattern = _kkt_with_explicit_zero_diag(K_old)
+    kkt = KktSolver(
+        pattern,
+        expected_inertia=feral.Inertia(2, 0),
+        delta_w_0=1.0,
+        delta_w_min=1.0,
+    )
+    new_values = np.array([K_new[0, 0], K_new[1, 0], K_new[1, 1]])
+
+    report = kkt.factor(new_values)
+    assert report.status == feral.FactorStatus.SUCCESS
+    assert report.delta_w == 1.0
+    np.testing.assert_array_equal(kkt.pattern.values(), new_values)
+
+    rhs = np.array([0.0, 99.0])
+    x = kkt.solve(rhs, refine=False)
+    np.testing.assert_allclose(x, np.linalg.solve(K_new + np.eye(2), rhs), rtol=1e-12)
+    x_refined = kkt.solve(rhs, refine=True)
+    np.testing.assert_allclose(x_refined, np.linalg.solve(K_new, rhs), rtol=1e-12)
+
+
 def test_kkt_solver_symbolic_reuse_across_newton_loop():
     n, m = 5, 2
     pattern, _ = build_kkt_pattern(n, m, seed=11)
