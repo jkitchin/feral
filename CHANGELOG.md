@@ -4,6 +4,36 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Added - the numeric factorization honours the `Interrupt` (issue #257)
+
+- **The problem.** Since 0.25 (#246) the `Interrupt` armed with
+  `Solver::with_interrupt` / `set_interrupt` stopped only the symbolic
+  analysis. Once the numeric factorization started it ran to completion, so
+  a host could not enforce a wall-clock budget shorter than one
+  factorization. pounce#1325 measured it: a `max_wall_time=1.0` solve
+  returned after 9.9 s, all of it one 9.35 s factorization. A cached
+  analysis never polled at all.
+- **The change.** The numeric phase polls the same `Interrupt` at every
+  supernode boundary, in both the sequential and the parallel driver, and
+  inside a front at every dense panel boundary (every 16 pivots in the
+  unblocked kernel). It returns `FatalError(FeralError::Interrupted { stage })`
+  with `stage` `"numeric"` or `"numeric_front"`. This re-lands the numeric
+  half of the parked #194 / PR #195 on the 0.25 `Interrupt`; there is no
+  second cancel mechanism.
+- **Contract.** After an interrupt no factor is stored (`solve` returns
+  `NoFactor`), the cached symbolic analysis stays valid, and a later
+  `factor` with the interrupt removed or unexpired runs cleanly. An
+  interrupt that never triggers leaves the factor bit-identical. Unarmed,
+  each poll is one `Option` branch.
+- **No latching on an interrupt.** An interrupt during the issue-#65 MC64
+  retry is reported, not swallowed, and does not arm the per-pattern
+  non-adoption latch (the defect #195's review found). An interrupted
+  re-analysis trial (#227) refunds its trial and judges nothing. An
+  interrupted ordering race (#203) records no result, so it runs again.
+- **Source compatibility.** `BunchKaufmanParams` gains a public `interrupt`
+  field. Code that builds it with a full struct literal needs
+  `interrupt: None` or `..Default::default()`.
+
 ## [0.25.0] - 2026-11-24
 
 A minor release: new public fields on `SupernodeParams` and

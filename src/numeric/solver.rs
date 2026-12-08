@@ -1419,8 +1419,17 @@ impl Solver {
     /// analysis surfaces from [`Solver::factor`] as
     /// `FactorStatus::FatalError(FeralError::Interrupted { stage })` and is
     /// not cached, so the next `factor` analyses again. A cached analysis
-    /// (same pattern) is reused without consulting the interrupt. The
-    /// numeric phase does not poll it. A deadline is absolute, so a host that
+    /// (same pattern) is reused without consulting the interrupt.
+    ///
+    /// The numeric phase polls the same interrupt (issue #257): at every
+    /// supernode boundary in both drivers and, inside a front, at every
+    /// dense panel boundary, so the overshoot is at most about one panel.
+    /// It surfaces as `FatalError(Interrupted { stage: "numeric" })` (or
+    /// `"numeric_front"`), the stored factor is dropped (`solve` returns
+    /// `NoFactor`), and the cached symbolic analysis stays valid, so the
+    /// next `factor` with the interrupt removed or unexpired re-runs only
+    /// the numeric phase. An armed interrupt that never triggers leaves
+    /// the factor bit-identical. A deadline is absolute, so a host that
     /// reuses one `Solver` should install a fresh one per call with
     /// [`Solver::set_interrupt`]. Ordering-race probes inherit it.
     pub fn with_interrupt(mut self, interrupt: Option<crate::Interrupt>) -> Self {
@@ -1579,6 +1588,13 @@ impl Solver {
     /// factorization is *not* adopted: it re-runs on the real solver
     /// so that quality escalation, inertia checking and status
     /// reporting all follow their normal path.
+    fn is_interrupted(status: &FactorStatus) -> bool {
+        matches!(
+            status,
+            FactorStatus::FatalError(FeralError::Interrupted { .. })
+        )
+    }
+
     fn run_ordering_race(&mut self, matrix: &CscMatrix) {
         let arms = self.race_arms.clone();
         let mut probes: Vec<Option<Solver>> = Vec::with_capacity(arms.len());
@@ -1594,6 +1610,12 @@ impl Solver {
             let t = std::time::Instant::now();
             let first = probe.factor(matrix, None);
             let first_us = t.elapsed().as_micros();
+            // Issue #257: probes inherit the interrupt. An interrupted arm
+            // measured nothing, so abandon the race without recording a
+            // result; it runs again on the next `factor` of this pattern.
+            if Self::is_interrupted(&first) {
+                return;
+            }
             if !matches!(first, FactorStatus::Success) {
                 outcomes.push((None, None));
                 firsts.push(None);
@@ -1613,6 +1635,9 @@ impl Solver {
             for _ in 0..STEADY_SAMPLES {
                 let t = std::time::Instant::now();
                 steady = probe.factor(matrix, None);
+                if Self::is_interrupted(&steady) {
+                    return;
+                }
                 if !matches!(steady, FactorStatus::Success) {
                     break;
                 }
@@ -1821,6 +1846,7 @@ impl Solver {
         let mut measures: Vec<Measure> = Vec::new();
         let mut tried: Vec<Option<usize>> = Vec::new();
         let mut best: Option<(usize, SparseFactors, Inertia)> = None;
+        let mut interrupted = false;
         for c in order {
             if self.reanalysis_state.trials_used >= p.max_trials_per_pattern {
                 break;
@@ -1847,8 +1873,16 @@ impl Solver {
             // Issue #38 invariant: the one-shot MC64 cache never outlives
             // the factor it was built for.
             sym.cached_mc64 = None;
-            let Ok((f, i)) = out else {
-                continue;
+            let (f, i) = match out {
+                Ok(fi) => fi,
+                // Issue #257: an interrupted trial measured nothing. Refund
+                // its trial and stop; every later trial would stop too.
+                Err(FeralError::Interrupted { .. }) => {
+                    self.reanalysis_state.trials_used -= 1;
+                    interrupted = true;
+                    break;
+                }
+                Err(_) => continue,
             };
             let m = Measure {
                 actual: f.actual_front_flops(),
@@ -1878,6 +1912,13 @@ impl Solver {
             }
         }
 
+        // Issue #257: after an interrupt, judge nothing and latch nothing
+        // (a decline would arm `cost_latched`). The incumbent factor stays
+        // stored; the event is evaluated afresh on a later factor.
+        if interrupted {
+            self.reanalysis_state.stored = stored;
+            return;
+        }
         match (pick(&measures, &inc, p.margin), best) {
             (Ok(j), Some((b, f, i))) if j == b => {
                 let adopted = match tried[j] {
@@ -2241,6 +2282,10 @@ impl Solver {
         // is the single funnel feeding both the sequential and parallel
         // multifrontal drivers, so syncing here covers every factor() path.
         effective_params.bk.fma = effective_params.fma;
+        // Issue #257: the numeric phase polls the same `Interrupt` as the
+        // symbolic one. The dense frontal factor sees only `params.bk`, so
+        // it goes there; the Solver's interrupt is the single source.
+        effective_params.bk.interrupt = self.snode_params.interrupt.clone();
 
         // Step 3.75: Issue #51 — sticky Auto pick. The Auto pipeline
         // (`compute_scaling_auto_with_cache`) is value-aware on two
@@ -2466,6 +2511,13 @@ impl Solver {
                         mc64_fallback_adopted = true;
                         Ok((rf, ri))
                     }
+                    // Issue #257 (as #195's review found for #194): an
+                    // interrupt is not evidence about MC64, since the retry
+                    // never finished. Propagate it, and leave
+                    // `mc64_retry_not_adopted` disarmed: that latch is keyed
+                    // on the pattern, so arming it would suppress the #65
+                    // rescue for the rest of an IPM solve.
+                    Err(e @ FeralError::Interrupted { .. }) => Err(e),
                     // MC64 did not improve the zero count (e.g. the matrix
                     // is genuinely singular) or it errored — keep the
                     // original factor. N4: latch so subsequent same-pattern

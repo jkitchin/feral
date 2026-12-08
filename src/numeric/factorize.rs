@@ -2584,6 +2584,15 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
     let prologue_us = t_prologue.map(|t| t.elapsed().as_micros() as u64);
 
     while snode_idx < n_snodes {
+        // Issue #257: cooperative interrupt at the supernode boundary.
+        // Unarmed: one `Option` branch. The dense frontal factor polls
+        // again at its panel boundaries, so one very wide front is
+        // interruptible too. Returning here drops `contrib_blocks` and the
+        // partial `node_factors`, and leaves `ws` as any other `?` exit
+        // from this loop does: the next call's prologue re-establishes it.
+        if params.bk.interrupt_triggered() {
+            return Err(FeralError::Interrupted { stage: "numeric" });
+        }
         if use_small_leaf {
             if let Some(gid) = symbolic.snode_group[snode_idx] {
                 let group = &symbolic.small_leaf_groups[gid];
@@ -4308,6 +4317,15 @@ fn run_parallel_task<'a>(
                 .iter()
                 .chain(std::iter::once(&task_idx))
             {
+                // Issue #257: cooperative interrupt at the supernode
+                // boundary, as in the sequential driver. Raising it as an
+                // ordinary task error reuses the existing unwind: it lands
+                // in `first_error`, and every queued task takes the
+                // fast-exit at the top of `run_parallel_task`.
+                if params.bk.interrupt_triggered() {
+                    task_res = Err(FeralError::Interrupted { stage: "numeric" });
+                    break;
+                }
                 let snode = &symbolic.supernodes[snode_idx];
                 // Stage child contributions: shared lock held only for
                 // the drain, not across the factor body.

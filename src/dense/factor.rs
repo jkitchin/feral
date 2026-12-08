@@ -755,7 +755,47 @@ pub struct BunchKaufmanParams {
     /// fronts (the FMA path is one ULP per accumulate off nofma; see
     /// `schur_kernel::fma_vs_nofma_panel_kernels_within_n_elim_ulps`).
     pub fma_min_front_rows: Option<usize>,
+
+    /// Cooperative interrupt for the numeric phase (issue #257, re-landing
+    /// the numeric half of the parked #194 / PR #195 on the 0.25
+    /// [`Interrupt`](crate::Interrupt)). `None` (default) never polls.
+    ///
+    /// When `Some`, the factorization checks
+    /// [`Interrupt::is_triggered`](crate::Interrupt::is_triggered) at every
+    /// supernode boundary in both multifrontal drivers and, inside a front,
+    /// at every dense panel boundary, and returns
+    /// [`FeralError::Interrupted`] (`stage` `"numeric"` or
+    /// `"numeric_front"`) at the first one that sees it triggered. The
+    /// overshoot past a deadline is therefore at most one panel, not one
+    /// front: a delayed-pivot cascade (issue #8) concentrates a whole
+    /// factorization into a few very wide fronts. Polling changes no
+    /// arithmetic, so an armed interrupt that does not trigger leaves the
+    /// factors bit-identical.
+    ///
+    /// It lives here rather than on [`NumericParams`](crate::NumericParams)
+    /// because the dense frontal factor is handed only
+    /// `&BunchKaufmanParams`. `Solver::factor` copies the interrupt from
+    /// [`Solver::set_interrupt`](crate::Solver::set_interrupt) into this
+    /// field on every call, so through a `Solver` set it there, not here.
+    pub interrupt: Option<crate::Interrupt>,
 }
+
+impl BunchKaufmanParams {
+    /// True when [`interrupt`](Self::interrupt) is armed and has triggered.
+    /// Unarmed, this is one `Option` branch with no clock read and no
+    /// atomic load.
+    #[inline]
+    pub fn interrupt_triggered(&self) -> bool {
+        self.interrupt
+            .as_ref()
+            .is_some_and(crate::Interrupt::is_triggered)
+    }
+}
+
+/// Pivot steps between interrupt polls in the unblocked frontal factor
+/// (issue #257). Each step updates the whole trailing block, so 16 steps
+/// cost about as much as a quarter of a default 64-column panel.
+const SCALAR_INTERRUPT_STRIDE: usize = 16;
 
 /// Minimum trailing-update area `(nrow - j_start) * n_elim` below which
 /// the intra-front parallel Schur path stays serial even when
@@ -975,6 +1015,7 @@ impl Default for BunchKaufmanParams {
             static_pivot_floor: 0.0,
             intrafront_parallel: false,
             fma_min_front_rows: None,
+            interrupt: None,
         }
     }
 }
@@ -2086,10 +2127,27 @@ fn factor_frontal_in_place_with_scratch_impl(
     let two_phase = !may_delay && params.pivot_threshold > 0.0;
     let mut loop_may_delay = may_delay || two_phase;
     let mut allow_rook = true;
+    let mut scalar_steps_since_poll = 0usize;
     loop {
         // Factor only the first ncol columns. Pivot search is restricted
         // to [k, ncol_eff); `ncol_eff` shrinks as stuck columns are delayed.
         while k < ncol_eff {
+            // Issue #257: cooperative interrupt, every
+            // `SCALAR_INTERRUPT_STRIDE` pivot steps. Each step is a
+            // rank-1/rank-2 update of the trailing block, so the stride
+            // bounds the overshoot at a panel's worth of work while
+            // keeping the clock read off tiny fronts. Unarmed: one branch.
+            if params.interrupt.is_some() {
+                scalar_steps_since_poll += 1;
+                if scalar_steps_since_poll >= SCALAR_INTERRUPT_STRIDE {
+                    scalar_steps_since_poll = 0;
+                    if params.interrupt_triggered() {
+                        return Err(FeralError::Interrupted {
+                            stage: "numeric_front",
+                        });
+                    }
+                }
+            }
             match scalar_pivot_step(
                 a,
                 nrow,
@@ -2521,6 +2579,18 @@ pub(crate) fn factor_frontal_blocked_with_layout(
     let mut force_inline = false;
     loop {
         while k < ncol_eff {
+            // Issue #257: cooperative interrupt once per panel (or per
+            // scalar-tail pivot, of which there are fewer than
+            // `PANEL_MIN_NCOL` per pass). Every iteration does at least
+            // `O(nrow)` work and a panel far more, so this is one level out
+            // from the kernels, and it is what makes one very wide cascade
+            // front (issue #8) interruptible. Returning here drops the
+            // scratch taken above, as the other early error returns do.
+            if params.interrupt_triggered() {
+                return Err(FeralError::Interrupted {
+                    stage: "numeric_front",
+                });
+            }
             let remaining = ncol_eff - k;
             // Scalar tail engages when too few columns are left to amortize
             // the deferred-Schur dispatch. With W-1 the first panel may
