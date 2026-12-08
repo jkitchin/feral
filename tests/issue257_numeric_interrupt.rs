@@ -188,8 +188,13 @@ fn unexpired_interrupt_is_bit_identical() {
 /// not a supernode one). Both drivers.
 #[test]
 fn deadline_inside_one_wide_front_stops_within_a_panel() {
-    // Small leaves, one wide root front that dominates the cost.
-    let (m, _) = arrow(2, 20, 700);
+    // Small leaves, one wide root front that dominates the cost. The front
+    // is sized so a full run takes hundreds of milliseconds in either build:
+    // a run of a few ms made the overshoot bound flaky when test binaries
+    // ran concurrently (PR #258 review: 24/60 failures with 12 copies at
+    // once), because one scheduler pause exceeded the slack.
+    let nb = if cfg!(debug_assertions) { 450 } else { 1500 };
+    let (m, _) = arrow(2, 20, nb);
     for parallel in [false, true] {
         let mut s = Solver::new().with_parallel(parallel);
         // Warm: analysis cached, so the timed calls are numeric only.
@@ -206,8 +211,8 @@ fn deadline_inside_one_wide_front_stops_within_a_panel() {
         // fraction, and require one attempt to land inside the front.
         // Every interrupted attempt must stop close to its deadline.
         let mut landed = false;
-        for step in 1..=19u32 {
-            let budget = full.mul_f64(f64::from(step) * 0.05);
+        for step in 1..=9u32 {
+            let budget = full.mul_f64(f64::from(step) * 0.1);
             let t0 = Instant::now();
             s.set_interrupt(Some(Interrupt::at(t0 + budget)));
             let st = s.factor(&m, None);
@@ -216,12 +221,18 @@ fn deadline_inside_one_wide_front_stops_within_a_panel() {
                 continue; // this run beat its deadline
             }
             let stage = expect_interrupted(&st);
-            // One panel of a 700-column front is ~1/11 of its columns and
-            // less of its flops; allow a third of a full run for scheduling.
+            // The overshoot is at most one panel plus scheduling noise.
+            // The first 64-column panel carries a trailing update of about
+            // 64 * nb^2 of the front's nb^3 / 3 flops, i.e. ~192 / nb of
+            // the run: ~13% in release (nb = 1500), ~43% in debug
+            // (nb = 450). Allow twice that plus a tenth of a run.
+            let panel_share = (192.0 / nb as f64).min(1.0);
+            let allowance = full.mul_f64(2.0 * panel_share + 0.1);
             assert!(
-                took < budget + full / 3,
-                "stopped at {took:?}, deadline {budget:?}, full run {full:?} \
-                 (parallel={parallel}, stage {stage})"
+                took < budget + allowance,
+                "stopped at {took:?}, deadline {budget:?}, allowance \
+                 {allowance:?}, full run {full:?} (parallel={parallel}, \
+                 stage {stage})"
             );
             if stage == "numeric_front" {
                 landed = true;

@@ -1491,6 +1491,12 @@ impl Solver {
     /// — a disagreement is a correctness signal, not a timing question.
     ///
     /// Fewer than two arms is a no-op.
+    ///
+    /// The probes run with this solver's interrupt (issue #257). An
+    /// interrupted race records no result and starts again from the first
+    /// arm on the next `factor`. So with a per-call deadline shorter than
+    /// a whole race, the race never completes, and every call spends its
+    /// time on a partial race until the deadline is lifted.
     pub fn with_ordering_race(mut self, arms: Vec<OrderingMethod>) -> Self {
         self.race_arms = arms;
         self.race_result = None;
@@ -1579,6 +1585,14 @@ impl Solver {
         p
     }
 
+    /// True when `status` is an interrupt (issue #257).
+    fn is_interrupted(status: &FactorStatus) -> bool {
+        matches!(
+            status,
+            FactorStatus::FatalError(FeralError::Interrupted { .. })
+        )
+    }
+
     /// Run the ordering race for `matrix` and adopt the winner.
     ///
     /// Sets `self.ordering` and moves the winning probe's symbolic
@@ -1588,13 +1602,6 @@ impl Solver {
     /// factorization is *not* adopted: it re-runs on the real solver
     /// so that quality escalation, inertia checking and status
     /// reporting all follow their normal path.
-    fn is_interrupted(status: &FactorStatus) -> bool {
-        matches!(
-            status,
-            FactorStatus::FatalError(FeralError::Interrupted { .. })
-        )
-    }
-
     fn run_ordering_race(&mut self, matrix: &CscMatrix) {
         let arms = self.race_arms.clone();
         let mut probes: Vec<Option<Solver>> = Vec::with_capacity(arms.len());
@@ -1810,7 +1817,17 @@ impl Solver {
             if self.ordering_escalated {
                 sp.preprocess = OrderingPreprocess::LdltCompress;
             }
-            if let Ok(sym) = symbolic_factorize_with_method(matrix, &sp, self.ordering.clone()) {
+            let analysed = symbolic_factorize_with_method(matrix, &sp, self.ordering.clone());
+            // Issue #257 (PR #258 review): `sp` carries the interrupt, so
+            // the fresh analysis can be cut short. That measured nothing
+            // either: stop here, before any verdict. Otherwise a cost event
+            // with no stored candidate would decline and arm
+            // `cost_latched`. Any other analysis error is still just a
+            // missing candidate, as before.
+            if let Err(FeralError::Interrupted { .. }) = analysed {
+                return;
+            }
+            if let Ok(sym) = analysed {
                 self.symbolic_call_count += 1;
                 let fp = predicted_front_flops(&sym);
                 report.fresh_predicted = Some(fp);
@@ -2513,7 +2530,9 @@ impl Solver {
                     }
                     // Issue #257 (as #195's review found for #194): an
                     // interrupt is not evidence about MC64, since the retry
-                    // never finished. Propagate it, and leave
+                    // never finished. Propagate it, deliberately discarding
+                    // the usable first factor: the host asked to stop, and
+                    // its own deadline check owns the outcome. Leave
                     // `mc64_retry_not_adopted` disarmed: that latch is keyed
                     // on the pattern, so arming it would suppress the #65
                     // rescue for the rest of an IPM solve.
@@ -3407,6 +3426,10 @@ impl Solver {
     /// regularizes re-paid a full Hungarian + second factorization
     /// indefinitely. With the per-pattern latch this is capped at one per
     /// pattern on the non-adoption path. Resets on `Solver::new()`.
+    ///
+    /// Counts retries *started*: one cut short by the interrupt (issue
+    /// #257) is counted too. Such a retry does not arm the latch, so the
+    /// next same-pattern `factor()` may run, and count, it again.
     pub fn mc64_retry_attempt_count(&self) -> usize {
         self.mc64_retry_attempts
     }
@@ -6309,6 +6332,53 @@ mod tests {
         );
         let mut ok = Solver::new().with_max_factor_bytes(None);
         assert!(matches!(ok.factor(&m, None), FactorStatus::Success));
+    }
+
+    /// Issue #257 (PR #258 review): the re-analysis's own fresh symbolic
+    /// analysis runs with the solver's interrupt. If that is cut short, a
+    /// cost event with no stored candidate must not decline and latch. The
+    /// twin with an unexpired interrupt is the control: the same event does
+    /// decline (`Identical`) and arms `cost_latched`, so the test would see
+    /// the latch if the interrupt were dropped.
+    #[test]
+    fn interrupted_fresh_reanalysis_does_not_latch() {
+        use crate::numeric::reanalysis::OnStaleParams;
+        use crate::Interrupt;
+        use std::time::{Duration, Instant};
+        let m = tridiag(60, 4.0, -1.0);
+        let run = |interrupt: Interrupt| {
+            // trigger_ratio 0: the cost event fires on any factor.
+            let mut s = Solver::new().with_reanalysis(ReanalysisPolicy::OnStale(OnStaleParams {
+                trigger_ratio: 0.0,
+                ..OnStaleParams::default()
+            }));
+            assert!(matches!(s.factor(&m, None), FactorStatus::Success));
+            assert!(s.reanalysis_state.stored.is_empty());
+            s.reanalysis_state.factor_index = 2; // past the first-factor guard
+            s.reanalysis_state.last_report = None;
+            s.snode_params.interrupt = Some(interrupt);
+            let params = s.numeric_params.clone();
+            s.reanalysis_events(&m, &params, None, false);
+            s
+        };
+
+        let control = run(Interrupt::after(Duration::from_secs(3600)));
+        assert!(
+            control.reanalysis_state.cost_latched,
+            "the control's cost event must decline and latch, or this test \
+             proves nothing"
+        );
+
+        let s = run(Interrupt::at(Instant::now() - Duration::from_secs(1)));
+        assert!(
+            !s.reanalysis_state.cost_latched,
+            "an interrupt must not latch"
+        );
+        assert!(s.reanalysis_state.last_report.is_none(), "nothing judged");
+        assert!(
+            s.last_factors.is_some(),
+            "the incumbent factor stays stored"
+        );
     }
 
     /// Issue #257: a re-analysis trial (#227) that sees the interrupt

@@ -27,9 +27,14 @@ All notable changes to FERAL will be documented in this file.
   each poll is one `Option` branch.
 - **No latching on an interrupt.** An interrupt during the issue-#65 MC64
   retry is reported, not swallowed, and does not arm the per-pattern
-  non-adoption latch (the defect #195's review found). An interrupted
-  re-analysis trial (#227) refunds its trial and judges nothing. An
-  interrupted ordering race (#203) records no result, so it runs again.
+  non-adoption latch (the defect #195's review found). The first factor,
+  which had succeeded, is deliberately discarded: the host asked to stop.
+  `mc64_retry_attempt_count` counts the interrupted retry as started. An interrupted
+  re-analysis (#227), whether in its fresh analysis or in a trial,
+  refunds the trial and judges nothing, so it cannot arm `cost_latched`.
+  An interrupted ordering race (#203) records no result, so it runs
+  again from the first arm; with a deadline shorter than a whole race it
+  never completes.
 - **An error no longer costs the next call a cold permute.** Both drivers
   now hand the permuted matrix back to the permute cache on every error
   exit, as they already did on success. Before, any error (now including

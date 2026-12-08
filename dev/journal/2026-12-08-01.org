@@ -92,3 +92,27 @@ the numeric phase, and a break there would silently yield a partial
 matching, so a scope needs a post-check. Left as a documented limit.
 Full suite release: 1386 passed, 0 failed, 27 ignored. Sweep test 10/10
 release + debug.
+
+* 23:45 :interrupt:issue257:review:flaky:
+PR #258 review by jkitchin (against accf589):
+1. Wide-front deadline test flaky under load (reviewer: 24/60 with 12
+   concurrent copies). Reproduced at ac15534 (after the sweep): 6/60
+   release, all overshoot-bound failures (7-20 ms pauses vs a ~20 ms run).
+   After enlarging the front (nb 1500 release): 0/60 release, but debug
+   8/36, every failure at "numeric_front" with ~400 ms overshoot. Cause:
+   the bound, not scheduling. The first 64-column panel of an nb-column
+   front is ~192/nb of the run (~43% at nb=450). The allowance is now
+   2*panel_share + 0.1 of a full run: ~0.36 release, ~0.95 debug (honest,
+   since one debug panel is that big). Result: 0/60 release, 0/36 debug
+   under 12x load.
+2. Real: the #227 fresh analysis (sp carries the interrupt) was dropped by
+   `if let Ok`, so a cost event with no stored candidate declined and
+   armed cost_latched. Fixed with an early return; test
+   interrupted_fresh_reanalysis_does_not_latch (control twin latches; RED
+   without the fix).
+3. is_interrupted had split the race fn's doc comment: moved.
+4-6. Documented: mc64_retry_attempt_count counts interrupted retries as
+   started (kept, because the ported MC64 test's window detector relies on
+   it); an interrupted retry deliberately discards the usable first
+   factor; with a deadline shorter than a race, the race never completes.
+Full suite release: 1387 passed, 0 failed, 27 ignored.
