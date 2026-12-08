@@ -30,6 +30,15 @@ All notable changes to FERAL will be documented in this file.
   non-adoption latch (the defect #195's review found). An interrupted
   re-analysis trial (#227) refunds its trial and judges nothing. An
   interrupted ordering race (#203) records no result, so it runs again.
+- **An error no longer costs the next call a cold permute.** Both drivers
+  now hand the permuted matrix back to the permute cache on every error
+  exit, as they already did on success. Before, any error (now including
+  every interrupt) made the next `factor` redo the triplet rebuild of the
+  value permute: about 10x the warm scatter on the #257 test arrowhead.
+- **Limits.** A panel includes its trailing update over the whole front,
+  so one panel of a tall, thin front can still be long. The numeric
+  scaling (including any MC64 matching) and the value permute run before
+  the first check.
 - **Source compatibility.** `BunchKaufmanParams` gains a public `interrupt`
   field. Code that builds it with a full struct literal needs
   `interrupt: None` or `..Default::default()`.

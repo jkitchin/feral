@@ -6311,6 +6311,61 @@ mod tests {
         assert!(matches!(ok.factor(&m, None), FactorStatus::Success));
     }
 
+    /// Issue #257: a re-analysis trial (#227) that sees the interrupt
+    /// measures nothing. Its trial is refunded, no verdict is recorded (so
+    /// `cost_latched` cannot arm) and the incumbent factor stays stored. A
+    /// twin solver with an unexpired interrupt is the control: there the
+    /// same call does spend a trial, so the refund is observable.
+    #[test]
+    fn interrupted_reanalysis_trial_is_refunded_and_judges_nothing() {
+        use crate::Interrupt;
+        use std::time::{Duration, Instant};
+        let m = tridiag(60, 4.0, -1.0);
+        let run = |interrupt: Interrupt| {
+            let mut s = Solver::new().with_reanalysis(ReanalysisPolicy::Always);
+            assert!(matches!(s.factor(&m, None), FactorStatus::Success));
+            // Seed one stored analysis and raise the escalation event,
+            // which trials every stored analysis. (A pattern-only fresh
+            // analysis next to a pattern-only incumbent is "identical" and
+            // never trialled, so the fresh path cannot drive this.)
+            let sym = crate::symbolic::symbolic_factorize_with_method(
+                &m,
+                &s.snode_params,
+                s.ordering.clone(),
+            )
+            .expect("analysis");
+            let predicted = crate::symbolic::predicted_front_flops(&sym);
+            s.reanalysis_state.stored.push(StoredAnalysis {
+                sym,
+                origin: AnalysisOrigin::Escalation { k: 1 },
+                predicted,
+            });
+            let before = s.reanalysis_state.trials_used;
+            s.reanalysis_state.last_report = None;
+            let mut params = s.numeric_params.clone();
+            params.bk.interrupt = Some(interrupt);
+            s.reanalysis_events(&m, &params, None, true);
+            (s, before)
+        };
+
+        let (control, before) = run(Interrupt::after(Duration::from_secs(3600)));
+        assert_eq!(
+            control.reanalysis_state.trials_used,
+            before + 1,
+            "the control must actually run a trial, or this test proves nothing"
+        );
+        assert!(control.reanalysis_state.last_report.is_some());
+
+        let (s, before) = run(Interrupt::at(Instant::now() - Duration::from_secs(1)));
+        assert_eq!(s.reanalysis_state.trials_used, before, "trial refunded");
+        assert!(s.reanalysis_state.last_report.is_none(), "nothing judged");
+        assert!(!s.reanalysis_state.cost_latched);
+        assert!(
+            s.last_factors.is_some(),
+            "the incumbent factor stays stored"
+        );
+    }
+
     /// Issue #246 / PR #247 review: an interrupted analysis surfaces as
     /// `FatalError(Interrupted)`, is not cached, and clearing the interrupt
     /// lets the same `Solver` factor.

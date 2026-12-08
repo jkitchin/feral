@@ -230,7 +230,10 @@ The numeric factorization checks the same interrupt (since issue #257): at
 every supernode boundary, in both the sequential and the parallel driver,
 and inside a front at every dense panel boundary. The time past the deadline
 is then about one panel, even when a single wide front dominates the
-factorization. It reports `Interrupted { stage: "numeric" }` (a supernode
+factorization. Two limits: a panel includes its trailing update over the
+whole front, so one panel of a tall, thin front can still be long; and the
+numeric phase's scaling and value permute run before the first check.
+It reports `Interrupted { stage: "numeric" }` (a supernode
 boundary) or `"numeric_front"` (inside a front). The stored factor is dropped,
 so `solve` returns `NoFactor`, but the cached analysis is kept, so the next
 `factor` reruns only the numeric phase. An interrupt that never triggers

@@ -52,3 +52,43 @@ frac=0.40 ... status Success".
 Wide-front deadline test: the status is "numeric_front", so the deadline
 was caught by a panel poll inside the 700-column root front, on both
 drivers.
+
+* 22:45 :interrupt:issue257:coverage:ci:
+Codecov on PR #258: patch coverage 75.47% < 80% target (no commit status,
+CI green). Uncovered: the unblocked-kernel poll, the reanalysis interrupt
+arm, the race steady-loop arm. Added unit tests:
+- dense::factor::issue257_interrupt_tests: both kernels stop at
+  "numeric_front"; tiny fronts (< stride) never poll; unexpired interrupt
+  bit-identical (L, D, perm, inertia 60/60 by Gershgorin).
+- solver: interrupted reanalysis trial refunded, no report, no latch. The
+  first version drove the fresh-analysis path and its control caught that
+  no trial ran (a pattern-only fresh analysis is "identical" and never
+  trialled); switched to escalation over a seeded stored analysis. RED with
+  the reanalysis arm removed.
+
+* 23:05 :interrupt:issue257:bug:permute-cache:
+Full release suite then failed deadline_inside_one_wide_front_* (it had
+passed in the first full run; luck of scheduling). Reproduced 5/5 alone:
+deadline at 1-2.5 ms caught at 9-21 ms, stage "numeric". Two causes:
+1. Test matrix: every leaf column coupled to the whole 700-row border, so
+   each leaf was a 720x20 front = one panel with a 700x700 trailing
+   update (~1/3 of the run). Within the one-panel contract, but the test
+   bound assumed small panels. Fixed the fixture (two border rows per
+   leaf column); documented the tall-thin-front limit.
+2. Real regression: debug timing showed CALL->driver loop start 15.7 ms on
+   the call after an interrupt vs 3.3 ms before, all in the permute
+   (SCALED->LOOP). The warm permute takes `permuted` out of
+   ws.permute_cache and only the success path restored it, so every
+   error exit (now every interrupt) forced the cold triplet rebuild on the
+   next call. Fixed in both drivers (sequential: loop wrapped in a
+   labeled block so all 5 exits restore; parallel: restore before the
+   first_error return). Unit test interrupt_keeps_the_permute_cache_warm
+   RED without, GREEN with; the sweep test also RED without.
+Mistake on my side: a `git checkout` of the test file to drop a debug
+line also discarded uncommitted test edits; re-applied them.
+Remaining unpolled: numeric prologue (scaling incl. MC64, permute).
+Hungarian already polls the thread-local scope, but none is installed in
+the numeric phase, and a break there would silently yield a partial
+matching, so a scope needs a post-check. Left as a documented limit.
+Full suite release: 1386 passed, 0 failed, 27 ignored. Sweep test 10/10
+release + debug.

@@ -2583,122 +2583,144 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
 
     let prologue_us = t_prologue.map(|t| t.elapsed().as_micros() as u64);
 
-    while snode_idx < n_snodes {
-        // Issue #257: cooperative interrupt at the supernode boundary.
-        // Unarmed: one `Option` branch. The dense frontal factor polls
-        // again at its panel boundaries, so one very wide front is
-        // interruptible too. Returning here drops `contrib_blocks` and the
-        // partial `node_factors`, and leaves `ws` as any other `?` exit
-        // from this loop does: the next call's prologue re-establishes it.
-        if params.bk.interrupt_triggered() {
-            return Err(FeralError::Interrupted { stage: "numeric" });
-        }
-        if use_small_leaf {
-            if let Some(gid) = symbolic.snode_group[snode_idx] {
-                let group = &symbolic.small_leaf_groups[gid];
-                debug_assert_eq!(
-                    group.members.first(),
-                    Some(&snode_idx),
-                    "group members must start at current snode_idx"
-                );
-                for (i, &m) in group.members.iter().enumerate() {
-                    let t_snode = params.profiler.as_ref().map(|_| Instant::now());
-                    let recycled = ws.take_recycled(m);
-                    let node = factor_one_small_leaf(
-                        m,
-                        &group.member_rows[i],
-                        symbolic,
-                        &permuted,
-                        &scaling_pivot_order,
-                        &is_root,
-                        params,
-                        ws,
-                        &mut contrib_blocks,
-                        recycled,
-                    )?;
-                    accumulators.deposit(&mut contrib_blocks, m, &inputs)?;
-                    if let (Some(arc), Some(t)) = (params.profiler.as_ref(), t_snode) {
-                        let snode = &symbolic.supernodes[m];
-                        let timing = SupernodeTiming {
-                            snode_idx: m,
-                            nrow: snode.nrow,
-                            ncol: snode.ncol,
-                            ns: t.elapsed().as_nanos() as u64,
-                            // Phase breakdown is not instrumented on the
-                            // small-leaf batch path (`factor_one_small_leaf`).
-                            assembly_ns: 0,
-                            densefactor_ns: 0,
-                            panelfactor_ns: 0,
-                            schur_ns: 0,
-                            scalartail_ns: 0,
+    // Issue #257: every error exit from the supernode loop leaves through
+    // this block, so the permuted matrix taken from `ws.permute_cache`
+    // goes back to it below. Before, an error dropped it, and the next
+    // call paid the cold triplet rebuild of the permute (measured ~10x the
+    // warm scatter on the #257 test arrowhead). That was rare for genuine
+    // errors, but an interrupt is routine for a host with a time budget.
+    let loop_res: Result<(), FeralError> = 'snodes: {
+        while snode_idx < n_snodes {
+            // Issue #257: cooperative interrupt at the supernode boundary.
+            // Unarmed: one `Option` branch. The dense frontal factor polls
+            // again at its panel boundaries, so one very wide front is
+            // interruptible too.
+            if params.bk.interrupt_triggered() {
+                break 'snodes Err(FeralError::Interrupted { stage: "numeric" });
+            }
+            if use_small_leaf {
+                if let Some(gid) = symbolic.snode_group[snode_idx] {
+                    let group = &symbolic.small_leaf_groups[gid];
+                    debug_assert_eq!(
+                        group.members.first(),
+                        Some(&snode_idx),
+                        "group members must start at current snode_idx"
+                    );
+                    for (i, &m) in group.members.iter().enumerate() {
+                        let t_snode = params.profiler.as_ref().map(|_| Instant::now());
+                        let recycled = ws.take_recycled(m);
+                        let node = match factor_one_small_leaf(
+                            m,
+                            &group.member_rows[i],
+                            symbolic,
+                            &permuted,
+                            &scaling_pivot_order,
+                            &is_root,
+                            params,
+                            ws,
+                            &mut contrib_blocks,
+                            recycled,
+                        ) {
+                            Ok(node) => node,
+                            Err(e) => break 'snodes Err(e),
                         };
-                        if let Ok(mut prof) = arc.lock() {
-                            prof.timings.push(timing);
+                        if let Err(e) = accumulators.deposit(&mut contrib_blocks, m, &inputs) {
+                            break 'snodes Err(e);
                         }
+                        if let (Some(arc), Some(t)) = (params.profiler.as_ref(), t_snode) {
+                            let snode = &symbolic.supernodes[m];
+                            let timing = SupernodeTiming {
+                                snode_idx: m,
+                                nrow: snode.nrow,
+                                ncol: snode.ncol,
+                                ns: t.elapsed().as_nanos() as u64,
+                                // Phase breakdown is not instrumented on the
+                                // small-leaf batch path (`factor_one_small_leaf`).
+                                assembly_ns: 0,
+                                densefactor_ns: 0,
+                                panelfactor_ns: 0,
+                                schur_ns: 0,
+                                scalartail_ns: 0,
+                            };
+                            if let Ok(mut prof) = arc.lock() {
+                                prof.timings.push(timing);
+                            }
+                        }
+                        total_inertia.positive += node.inertia.positive;
+                        total_inertia.negative += node.inertia.negative;
+                        total_inertia.zero += node.inertia.zero;
+                        if node.frontal_factors.needs_refinement {
+                            needs_refinement = true;
+                        }
+                        node_factors.push(node);
                     }
-                    total_inertia.positive += node.inertia.positive;
-                    total_inertia.negative += node.inertia.negative;
-                    total_inertia.zero += node.inertia.zero;
-                    if node.frontal_factors.needs_refinement {
-                        needs_refinement = true;
-                    }
-                    node_factors.push(node);
+                    snode_idx += group.members.len();
+                    continue;
                 }
-                snode_idx += group.members.len();
-                continue;
             }
-        }
 
-        let t_snode = params.profiler.as_ref().map(|_| Instant::now());
-        // Issue #44 phase-probe: snapshot the global phase counters
-        // before/after so each supernode's record carries its own delta.
-        // The counters are process-global `AtomicU64`s; this driver loop
-        // is single-threaded so before/after differencing is exact.
-        let phase_before = phase_timing::snapshot();
-        let recycled = ws.take_recycled(snode_idx);
-        let accumulator = accumulators.take(snode_idx);
-        let node = factor_one_supernode(
-            snode_idx,
-            symbolic,
-            &permuted,
-            full_pattern,
-            &scaling_pivot_order,
-            &is_root,
-            params,
-            ws,
-            &mut contrib_blocks,
-            accumulator,
-            0, // nvschur: standard path has no Schur tail
-            recycled,
-        )?;
-        accumulators.deposit(&mut contrib_blocks, snode_idx, &inputs)?;
-        if let (Some(arc), Some(t)) = (params.profiler.as_ref(), t_snode) {
-            let snode = &symbolic.supernodes[snode_idx];
-            let phase_after = phase_timing::snapshot();
-            let timing = SupernodeTiming {
+            let t_snode = params.profiler.as_ref().map(|_| Instant::now());
+            // Issue #44 phase-probe: snapshot the global phase counters
+            // before/after so each supernode's record carries its own delta.
+            // The counters are process-global `AtomicU64`s; this driver loop
+            // is single-threaded so before/after differencing is exact.
+            let phase_before = phase_timing::snapshot();
+            let recycled = ws.take_recycled(snode_idx);
+            let accumulator = accumulators.take(snode_idx);
+            let node = match factor_one_supernode(
                 snode_idx,
-                nrow: snode.nrow,
-                ncol: snode.ncol,
-                ns: t.elapsed().as_nanos() as u64,
-                assembly_ns: phase_after.0 - phase_before.0,
-                densefactor_ns: phase_after.1 - phase_before.1,
-                panelfactor_ns: phase_after.2 - phase_before.2,
-                schur_ns: phase_after.3 - phase_before.3,
-                scalartail_ns: phase_after.4 - phase_before.4,
+                symbolic,
+                &permuted,
+                full_pattern,
+                &scaling_pivot_order,
+                &is_root,
+                params,
+                ws,
+                &mut contrib_blocks,
+                accumulator,
+                0, // nvschur: standard path has no Schur tail
+                recycled,
+            ) {
+                Ok(node) => node,
+                Err(e) => break 'snodes Err(e),
             };
-            if let Ok(mut prof) = arc.lock() {
-                prof.timings.push(timing);
+            if let Err(e) = accumulators.deposit(&mut contrib_blocks, snode_idx, &inputs) {
+                break 'snodes Err(e);
             }
-        }
+            if let (Some(arc), Some(t)) = (params.profiler.as_ref(), t_snode) {
+                let snode = &symbolic.supernodes[snode_idx];
+                let phase_after = phase_timing::snapshot();
+                let timing = SupernodeTiming {
+                    snode_idx,
+                    nrow: snode.nrow,
+                    ncol: snode.ncol,
+                    ns: t.elapsed().as_nanos() as u64,
+                    assembly_ns: phase_after.0 - phase_before.0,
+                    densefactor_ns: phase_after.1 - phase_before.1,
+                    panelfactor_ns: phase_after.2 - phase_before.2,
+                    schur_ns: phase_after.3 - phase_before.3,
+                    scalartail_ns: phase_after.4 - phase_before.4,
+                };
+                if let Ok(mut prof) = arc.lock() {
+                    prof.timings.push(timing);
+                }
+            }
 
-        total_inertia.positive += node.inertia.positive;
-        total_inertia.negative += node.inertia.negative;
-        total_inertia.zero += node.inertia.zero;
-        if node.frontal_factors.needs_refinement {
-            needs_refinement = true;
+            total_inertia.positive += node.inertia.positive;
+            total_inertia.negative += node.inertia.negative;
+            total_inertia.zero += node.inertia.zero;
+            if node.frontal_factors.needs_refinement {
+                needs_refinement = true;
+            }
+            node_factors.push(node);
+            snode_idx += 1;
         }
-        node_factors.push(node);
-        snode_idx += 1;
+        Ok(())
+    };
+    if let Err(e) = loop_res {
+        ws.recycled.clear();
+        ws.restore_permuted(permuted);
+        return Err(e);
     }
 
     let t_epilogue = params.profiler.as_ref().map(|_| Instant::now());
@@ -3850,6 +3872,10 @@ pub fn factorize_multifrontal_supernodal_parallel_with_workspace(
         Err(p) => p.into_inner(),
     };
     if let Some(err) = err_opt {
+        // Issue #257: return the permuted matrix to the cache, as the
+        // success path does, so an interrupt (or any error) does not cost
+        // the next call a cold permute rebuild.
+        ws.restore_permuted(permuted);
         return Err(err);
     }
 
@@ -6425,6 +6451,57 @@ mod tests {
             warm_cache.is_some(),
             "warm-reuse caller (hint=true) should build the value-map cache on its cold call"
         );
+    }
+
+    /// Issue #257: an interrupted factor (like any error) must hand the
+    /// permuted matrix back to `ws.permute_cache`, so the next call takes
+    /// the warm O(nnz) scatter instead of the cold triplet rebuild. Before,
+    /// an error exit dropped it. Both drivers.
+    #[test]
+    fn interrupt_keeps_the_permute_cache_warm_issue_257() {
+        let n = 48usize;
+        let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..n {
+            rows.push(i);
+            cols.push(i);
+            vals.push(if i % 7 == 3 { -3.0 } else { 4.0 });
+            if i + 1 < n {
+                rows.push(i + 1);
+                cols.push(i);
+                vals.push(-1.0);
+            }
+        }
+        let m = CscMatrix::from_triplets(n, &rows, &cols, &vals).unwrap();
+        let sym = symbolic_factorize(&m, &SupernodeParams::default()).unwrap();
+        let mut params = make_params();
+        params.pattern_reused_hint = true;
+        let mut expired = params.clone();
+        expired.bk.interrupt = Some(crate::Interrupt::at(
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+        ));
+        for parallel in [false, true] {
+            let run = |p: &NumericParams, ws: &mut FactorWorkspace| {
+                if parallel {
+                    factorize_multifrontal_supernodal_parallel_with_workspace(&m, &sym, p, ws)
+                } else {
+                    factorize_multifrontal_supernodal_with_workspace(&m, &sym, p, ws)
+                }
+            };
+            let mut ws = FactorWorkspace::new();
+            let (_, warm_inertia) = run(&params, &mut ws).unwrap();
+            assert!(ws.permute_cache.as_ref().unwrap().permuted.is_some());
+            match run(&expired, &mut ws) {
+                Err(FeralError::Interrupted { .. }) => {}
+                other => panic!("expected Interrupted, got {:?}", other.map(|r| r.1)),
+            }
+            assert!(
+                ws.permute_cache.as_ref().unwrap().permuted.is_some(),
+                "the interrupted call must return the permuted matrix to the \
+                 cache (parallel={parallel})"
+            );
+            let (_, after) = run(&params, &mut ws).unwrap();
+            assert_eq!(after, warm_inertia);
+        }
     }
 
     /// Issue #124: the parallel supernodal driver must thread the

@@ -27,8 +27,8 @@ fn val(i: usize, j: usize) -> f64 {
     (h % 2_000_001) as f64 / 1_000_000.0 - 1.0
 }
 
-/// `nblk` dense diagonal blocks of size `bs`, all coupled to a dense border
-/// of size `nb` (an arrowhead of dense blocks). The elimination tree has
+/// `nblk` dense diagonal blocks of size `bs`, each column coupled to two
+/// rows of a dense border of size `nb` (an arrowhead of dense blocks). The elimination tree has
 /// `nblk` independent dense leaves and one dense root front of `nb`
 /// columns, so both drivers have real work and the root is one wide front.
 /// Border diagonals are negative: an indefinite, saddle-like KKT. Every
@@ -52,7 +52,15 @@ fn arrow(nblk: usize, bs: usize, nb: usize) -> (CscMatrix, Inertia) {
             for i in (j + 1)..bs {
                 push(o + i, o + j, val(o + i, o + j), &mut rowsum);
             }
-            for k in 0..nb {
+            // Each leaf column couples to two border rows only, so a leaf
+            // front stays small. Coupling every column to the whole border
+            // makes each leaf a `bs + nb`-row front whose single panel
+            // carries an `nb x nb` trailing update; the overshoot is then
+            // one such panel, which on this matrix is a third of the run.
+            let mut ks = vec![(o + j) % nb, (7 * (o + j) + 3) % nb];
+            ks.sort_unstable();
+            ks.dedup();
+            for k in ks {
                 push(
                     border0 + k,
                     o + j,
@@ -175,9 +183,9 @@ fn unexpired_interrupt_is_bit_identical() {
 }
 
 /// The acceptance case: one numeric factorization well over a deadline
-/// stops close to it, from *inside* the wide root front (stage
-/// `"numeric_front"`, i.e. a panel-boundary poll, not a supernode one).
-/// Both drivers.
+/// stops close to it, and a deadline that falls inside the wide root front
+/// is caught there (stage `"numeric_front"`, i.e. a panel-boundary poll,
+/// not a supernode one). Both drivers.
 #[test]
 fn deadline_inside_one_wide_front_stops_within_a_panel() {
     // Small leaves, one wide root front that dominates the cost.
@@ -193,22 +201,38 @@ fn deadline_inside_one_wide_front_stops_within_a_panel() {
             full = full.min(t.elapsed());
         }
 
-        let budget = full / 3;
-        let t0 = Instant::now();
-        s.set_interrupt(Some(Interrupt::at(t0 + budget)));
-        let st = s.factor(&m, None);
-        let took = t0.elapsed();
-        assert_eq!(
-            expect_interrupted(&st),
-            "numeric_front",
-            "the deadline falls inside the root front (parallel={parallel})"
-        );
-        // One panel of a 700-column front is ~1/11 of its columns and far
-        // less of its flops; allow a third of a full run for scheduling.
+        // Where the root front starts within a run depends on the build,
+        // so sweep the deadline through the run rather than bet on one
+        // fraction, and require one attempt to land inside the front.
+        // Every interrupted attempt must stop close to its deadline.
+        let mut landed = false;
+        for step in 1..=19u32 {
+            let budget = full.mul_f64(f64::from(step) * 0.05);
+            let t0 = Instant::now();
+            s.set_interrupt(Some(Interrupt::at(t0 + budget)));
+            let st = s.factor(&m, None);
+            let took = t0.elapsed();
+            if matches!(st, FactorStatus::Success) {
+                continue; // this run beat its deadline
+            }
+            let stage = expect_interrupted(&st);
+            // One panel of a 700-column front is ~1/11 of its columns and
+            // less of its flops; allow a third of a full run for scheduling.
+            assert!(
+                took < budget + full / 3,
+                "stopped at {took:?}, deadline {budget:?}, full run {full:?} \
+                 (parallel={parallel}, stage {stage})"
+            );
+            if stage == "numeric_front" {
+                landed = true;
+                break;
+            }
+        }
         assert!(
-            took < budget + full / 3,
-            "stopped at {took:?}, deadline {budget:?}, full run {full:?} \
-             (parallel={parallel})"
+            landed,
+            "no deadline in the sweep was caught inside the root front, so \
+             the panel poll was never exercised (parallel={parallel}, full \
+             run {full:?})"
         );
 
         s.set_interrupt(None);
