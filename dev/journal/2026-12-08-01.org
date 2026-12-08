@@ -1,0 +1,54 @@
+#+TITLE: Session 2026-12-08-01 journal (issue #257)
+
+* 22:25 :interrupt:issue257:orient:
+Issue #257: the numeric phase ignores the 0.25 `Interrupt` (pounce#1325:
+`max_wall_time=1.0` returned after 9.9 s, all one 9.35 s factorization).
+Ask: re-land the numeric half of the parked PR #195 (tag
+`park/post-0.17-tip`, commits 4c7691a and 7b42414) on the 0.25 `Interrupt`,
+no second mechanism. Read `dev/research/issue-194-cooperative-interrupt.md`,
+which covers poll sites and why supernode-only polling is not enough
+(#8 cascade fronts). That note is the research note for this re-land. Only
+the mechanism changes: a 0.25 `Interrupt` (deadline and/or flag) instead of
+a bare `Arc<AtomicBool>`, and the existing
+`FeralError::Interrupted { stage }` instead of new variants.
+
+* 22:40 :interrupt:issue257:design:
+The thread-local `feral_ordering_core::interrupt::scope` cannot reach the
+parallel driver's rayon workers, so the interrupt is carried on
+`BunchKaufmanParams::interrupt` (the only params the dense frontal factor
+sees, as #195 found). `Solver::factor` copies `snode_params.interrupt` into
+`effective_params.bk.interrupt` next to the existing `bk.fma` sync.
+Poll sites:
+- the sequential supernode loop;
+- the parallel per-task supernode loop (via `first_error` + fast-exit);
+- the blocked frontal `while k < ncol_eff` loop, once per panel;
+- the unblocked frontal loop, every 16 pivot steps
+  (`SCALAR_INTERRUPT_STRIDE`) to keep the clock read off tiny fronts.
+Stages: "numeric" (supernode) and "numeric_front" (panel).
+
+Audit of every place `Solver::factor` runs a numeric factorization, for
+"interrupt swallowed / latch armed":
+- #65 MC64 retry: bare `_` arm swallowed Err. This is the same defect #195's
+  review found. Fixed with an explicit `Err(e @ Interrupted)` arm, and the
+  latch is left disarmed.
+- #227 reanalysis trials: `continue` on Err, then the verdict could arm
+  `cost_latched`. Fixed: refund the trial, stop, and return before judging.
+- #203 ordering race: probes inherit the interrupt, and an all-failed race
+  recorded `race_result`, which blocks re-racing for the pattern. That was
+  already true for symbolic interrupts in 0.25. Fixed: abandon the race and
+  record nothing.
+
+* 22:55 :interrupt:issue257:test:
+New tests:
+- `tests/issue257_numeric_interrupt.rs` (5 tests). Oracle: Gershgorin
+  inertia of a diagonally dominant dense-block arrowhead, plus bitwise
+  comparison with the unarmed run. Timing is only relative to a full run.
+- `tests/issue257_interrupt_during_mc64_retry.rs`, ported from
+  park/post-0.17-tip.
+GREEN with the fix: 5/5 and 2/2.
+RED with `src/` stashed: 4/5 fail. The bit-identity test passes both ways,
+as it should. The MC64 test also fails: "landed inside the retry at
+frac=0.40 ... status Success".
+Wide-front deadline test: the status is "numeric_front", so the deadline
+was caught by a panel poll inside the 700-column root front, on both
+drivers.
