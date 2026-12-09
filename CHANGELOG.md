@@ -4,6 +4,12 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Sparse iterative refinement stops after two consecutive corrections that
+  each fail to halve the best residual once it is near the convergence target.
+  The solver returns the iterate with the lowest residual it observed. (#243)
+
 ## [0.26.0] - 2026-12-08
 
 A minor release: `BunchKaufmanParams` gains a public `interrupt` field, so
