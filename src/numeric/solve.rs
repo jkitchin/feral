@@ -2557,11 +2557,11 @@ fn solve_sparse_refined_core(
     //
     // Strategy: keep `max_steps = 10` for the worst-case ill-conditioned
     // matrices, but exit after `max_stagnant_steps` consecutive steps
-    // fail to improve the best residual. A 2-strike rule preserves the
-    // bouncing-into-basin behavior on borderline KKT matrices (which a
-    // single-strike exit kills) while still capping the easy-case cost.
-    // Bench evidence (cap=2 / cap=3 / two-tier / 1-strike / 2-strike)
-    // is in `dev/journal/2026-04-18-06.org`.
+    // make no progress (see `refine_step_progressed`). A 2-strike rule
+    // preserves the bouncing-into-basin behavior on borderline KKT
+    // matrices (which a single-strike exit kills) while still capping the
+    // easy-case cost. Bench evidence (cap=2 / cap=3 / two-tier / 1-strike
+    // / 2-strike) is in `dev/journal/2026-04-18-06.org`.
     //
     // Issue #178 made the step budget a per-call parameter
     // (`RefineOptions::max_steps`, default `DEFAULT_REFINE_MAX_STEPS = 10`)
@@ -2577,14 +2577,13 @@ fn solve_sparse_refined_core(
     // Target is a RELATIVE residual: ||r||/||b|| < ε·√n. When ||b|| = 0
     // the true answer is x = 0 and r = -A·x; we target ||r|| < threshold
     // directly in that case.
-    let relative_reached = |r_norm: f64| -> bool {
-        if b_norm > 0.0 {
-            r_norm < threshold * b_norm
-        } else {
-            r_norm < threshold
-        }
+    let target_r = if b_norm > 0.0 {
+        threshold * b_norm
+    } else {
+        threshold
     };
 
+    let plateau_r = target_r * refinement_plateau_factor(n_sqrt);
     let rel_res = |rn: f64| if b_norm > 0.0 { rn / b_norm } else { rn };
 
     let mut steps: Vec<RefinementStep> = if with_diagnostics {
@@ -2602,7 +2601,7 @@ fn solve_sparse_refined_core(
     let mut returned_step: usize = 0;
 
     for step in 1..=max_steps {
-        if relative_reached(best_r_norm) {
+        if best_r_norm < target_r {
             break;
         }
 
@@ -2623,15 +2622,17 @@ fn solve_sparse_refined_core(
         r_norm = norm2(&r);
 
         let improved = r_norm < best_r_norm;
+        if refine_step_progressed(r_norm, best_r_norm, plateau_r) {
+            stagnant_count = 0;
+        } else {
+            stagnant_count += 1;
+        }
         if improved {
             best_r_norm = r_norm;
             x_out.copy_from_slice(&x);
-            stagnant_count = 0;
             if with_diagnostics {
                 returned_step = step;
             }
-        } else {
-            stagnant_count += 1;
         }
 
         if with_diagnostics {
@@ -2648,11 +2649,11 @@ fn solve_sparse_refined_core(
         if r_norm > best_r_norm * divergence_factor {
             break;
         }
-        // Plateau: `max_stagnant_steps` consecutive non-improving
-        // steps means refinement has bottomed out (floor noise or
+        // Plateau: `max_stagnant_steps` consecutive steps without
+        // progress means refinement has bottomed out (floor noise or
         // ill-conditioning) — further iterations will not help.
-        // A single non-improving step is allowed because some KKT
-        // matrices oscillate into a better basin on the next step.
+        // A single such step is allowed because some KKT matrices
+        // oscillate into a better basin on the next step.
         if stagnant_count >= max_stagnant_steps {
             break;
         }
@@ -2678,7 +2679,8 @@ fn solve_sparse_refined_core(
 /// refined solves reach the BLAS-3 panel kernel that fix #2 added.
 ///
 /// The per-column convergence logic mirrors `solve_sparse_refined_core`
-/// exactly (same `max_steps`, 2-strike plateau, `ε·√n` relative target,
+/// exactly (same `max_steps`, 2-strike plateau with the same
+/// progress predicate, `ε·√n` relative target,
 /// 100× divergence guard, and per-column best-iterate). Each step
 /// **compacts** the active (un-converged) columns into the batched
 /// solve, so the work never exceeds the per-column loop. `rhs` is
@@ -2746,15 +2748,10 @@ pub fn solve_sparse_many_refined_into(
     // including the issue #178 per-call step cap.
     let max_steps = opts.max_steps;
     let max_stagnant_steps = 2;
-    let threshold = f64::EPSILON * (n as f64).sqrt();
+    let n_sqrt = (n as f64).sqrt();
+    let threshold = f64::EPSILON * n_sqrt;
+    let plateau_factor = refinement_plateau_factor(n_sqrt);
     let divergence_factor = 100.0;
-    let relative_reached = |r_norm: f64, b_norm: f64| -> bool {
-        if b_norm > 0.0 {
-            r_norm < threshold * b_norm
-        } else {
-            r_norm < threshold
-        }
-    };
 
     // Initial batched solve, written straight into the caller's buffer:
     // it is both the working iterate for the residual sweep below and
@@ -2771,7 +2768,9 @@ pub fn solve_sparse_many_refined_into(
     }
 
     let mut best_rn = vec![0.0f64; nrhs];
-    let mut bnorm = vec![0.0f64; nrhs];
+    // Per-column absolute residual target, `ε·√n·||b_c||` (`ε·√n` when
+    // `b_c = 0`), as in the single-RHS refiner.
+    let mut target = vec![0.0f64; nrhs];
 
     // Initial per-column residual r_c = b_c - A·x_c into a small reused
     // scratch; build the active set (columns not yet at the target). The
@@ -2788,11 +2787,17 @@ pub fn solve_sparse_many_refined_into(
         for i in 0..n {
             rc[i] = rhs[c * n + i] - rc[i];
         }
-        bnorm[c] = norm2(&rhs[c * n..(c + 1) * n]);
+        let bnorm = norm2(&rhs[c * n..(c + 1) * n]);
+        target[c] = if bnorm > 0.0 {
+            threshold * bnorm
+        } else {
+            threshold
+        };
         best_rn[c] = norm2(&rc);
-        if !relative_reached(best_rn[c], bnorm[c]) {
-            active.push(c);
+        if best_rn[c] < target[c] {
+            continue;
         }
+        active.push(c);
     }
     if active.is_empty() {
         return Ok(());
@@ -2836,17 +2841,19 @@ pub fn solve_sparse_many_refined_into(
             }
             let rn = norm2(&rc);
 
-            if rn < best_rn[c] {
-                best_rn[c] = rn;
-                x_out[c * n..(c + 1) * n].copy_from_slice(&x[c * n..(c + 1) * n]);
+            if refine_step_progressed(rn, best_rn[c], target[c] * plateau_factor) {
                 stagnant[c] = 0;
             } else {
                 stagnant[c] += 1;
             }
+            if rn < best_rn[c] {
+                best_rn[c] = rn;
+                x_out[c * n..(c + 1) * n].copy_from_slice(&x[c * n..(c + 1) * n]);
+            }
 
             // Stop this column on convergence, divergence, or plateau —
             // identical predicates to the single-RHS refiner.
-            let done = relative_reached(best_rn[c], bnorm[c])
+            let done = best_rn[c] < target[c]
                 || rn > best_rn[c] * divergence_factor
                 || stagnant[c] >= max_stagnant_steps;
             if !done {
@@ -2857,6 +2864,24 @@ pub fn solve_sparse_many_refined_into(
     }
 
     Ok(())
+}
+
+// Use ε·n relative residual as the near-target cutoff, with a minimum
+// of 16 times the target for small systems and a maximum of 1,000 times
+// the target. A wider cutoff for small systems loses late improvements
+// on borderline KKTs such as ROSZMAN1_0241.
+fn refinement_plateau_factor(n_sqrt: f64) -> f64 {
+    n_sqrt.clamp(16.0, 1e3)
+}
+
+// Near the target, require a halving to reset the strike counter (#243).
+// A smaller improvement still becomes the best iterate.
+fn refine_step_progressed(r_norm: f64, best_r_norm: f64, plateau_r: f64) -> bool {
+    if best_r_norm < plateau_r {
+        r_norm <= 0.5 * best_r_norm
+    } else {
+        r_norm < best_r_norm
+    }
 }
 
 fn norm2(v: &[f64]) -> f64 {
@@ -3429,6 +3454,101 @@ mod tests {
             .map(|s| s.residual_2norm)
             .fold(f64::INFINITY, f64::min);
         assert_eq!(diag.steps[diag.returned_step].residual_2norm, best);
+    }
+
+    /// Issue #243 spec, written out independently of the refiner: a
+    /// correction is a strike when it fails to improve the best residual,
+    /// or, once the best residual is below the near-target cutoff, fails to halve
+    /// it. Two consecutive strikes end refinement.
+    fn issue_243_is_strike(r: f64, best: f64, plateau_r: f64) -> bool {
+        if best < plateau_r {
+            r > 0.5 * best
+        } else {
+            r >= best
+        }
+    }
+
+    #[test]
+    fn issue_243_refinement_stops_on_a_noise_floor() {
+        // Small Hilbert systems with spread right-hand sides leave the
+        // unrefined residual a few decades above ε·√n, where corrections
+        // only bounce around the floor. Before #243, any improvement at
+        // noise level reset the plateau counter and refinement ran on.
+        let mut weak_improvements = 0usize;
+        for n in 3..=9 {
+            let m = hilbert(n);
+            let factors = factor_well_cond(&m);
+            for seed in 0..50u64 {
+                let rhs: Vec<f64> = (0..n as u64)
+                    .map(|i| ((i * 2_654_435_761 + seed * 40_503) % 1000) as f64 / 500.0 - 1.0)
+                    .collect();
+                let plateau_r = 16.0 * f64::EPSILON * (n as f64).sqrt() * norm2(&rhs);
+                let (x, diag) = solve_sparse_refined_with_diagnostics(&m, &factors, &rhs).unwrap();
+                let res: Vec<f64> = diag.steps.iter().map(|s| s.residual_2norm).collect();
+
+                let mut best = res[0];
+                let mut strikes = 0;
+                for (k, &r) in res.iter().enumerate().skip(1) {
+                    assert!(
+                        strikes < 2,
+                        "n={n} seed={seed}: step {k} ran after two strikes: {res:?}"
+                    );
+                    let strike = issue_243_is_strike(r, best, plateau_r);
+                    if strike && r < best {
+                        weak_improvements += 1;
+                    }
+                    strikes = if strike { strikes + 1 } else { 0 };
+                    best = best.min(r);
+                }
+
+                // A weak improvement is still kept as the best iterate.
+                assert_eq!(diag.steps[diag.returned_step].residual_2norm, best);
+                assert!(best <= res[0]);
+
+                // The multi-RHS refiner applies the same rule per column.
+                let rhs_many = [rhs.as_slice(), rhs.as_slice()].concat();
+                let x_many = solve_sparse_many_refined(&m, &factors, &rhs_many, 2).unwrap();
+                for col in x_many.chunks_exact(n) {
+                    assert_eq!(col, x, "n={n} seed={seed}: batched solution differs");
+                }
+            }
+        }
+        assert!(
+            weak_improvements > 0,
+            "expected a weak improvement near the residual target"
+        );
+    }
+
+    #[test]
+    fn issue_243_refinement_still_reaches_an_attainable_target() {
+        // A near-zero last pivot leaves the unrefined residual far above
+        // ε·√n, and each correction contracts it by orders of magnitude.
+        // The contraction rule must not stop it on the way through the
+        // gate.
+        let m = CscMatrix::from_triplets(
+            4,
+            &[0, 1, 2, 3, 1, 2, 3],
+            &[0, 1, 2, 3, 0, 1, 2],
+            &[1.0, 1.0, 1.0, 1e-12, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let rhs = [1.0, 2.0, 3.0, 4.0];
+        let factors = factor_well_cond(&m);
+        let (_, diag) = solve_sparse_refined_with_diagnostics(&m, &factors, &rhs).unwrap();
+        let target = f64::EPSILON * 2.0;
+        let rel: Vec<f64> = diag.steps.iter().map(|s| s.relative_residual).collect();
+        assert!(
+            rel[0] > 16.0 * target,
+            "unrefined solve already near the target: {rel:?}"
+        );
+        assert!(
+            rel.iter().any(|&r| r >= target && r < 16.0 * target),
+            "no iterate inside the gate, so the rule was not exercised: {rel:?}"
+        );
+        assert!(
+            diag.steps[diag.returned_step].relative_residual < target,
+            "attainable target missed: {rel:?}"
+        );
     }
 
     #[test]
