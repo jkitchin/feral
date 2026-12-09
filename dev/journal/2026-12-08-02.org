@@ -1,0 +1,37 @@
+#+TITLE: Session 2026-12-08-02 journal (PR #258 review, release 0.26.0)
+
+* 22:45 :review:interrupt:issue257:
+Reviewed PR #258 (numeric phase polls the `Interrupt`) at accf589. Found:
+- `deadline_inside_one_wide_front_stops_within_a_panel` flaky under load:
+  12 concurrent copies of the test binary, 5 rounds: 24/60 failed, all at
+  line 201 with stage "numeric" where "numeric_front" was expected. Run
+  serially 40x: 0 failures. A full run took a few ms, so the deadline at
+  full/3 was sub-ms.
+- #227 fresh re-analysis swallowed `Interrupted` via `if let Ok`, so a cost
+  event with no stored candidate declined and armed `cost_latched`.
+- `is_interrupted` split `run_ordering_race`'s doc comment.
+Posted as a PR comment (issuecomment-7533615602).
+
+* 23:20 :review:interrupt:issue257:
+Re-reviewed at a805a95: all six points addressed. The new permute-cache
+restore on error exits (ac15534) matches the success path in both drivers
+(`recycled.clear()` + `restore_permuted`). Load test on the revised timing
+test (14-core machine):
+- 12 concurrent copies: 2/60 failed, both parallel=true, stage "numeric",
+  e.g. "stopped at 72.4ms, deadline 11.3ms, allowance 40.1ms, full run
+  112.5ms". Overshoot happened before the first poll under heavy
+  oversubscription (12 processes x 14-thread pools), not a missing poll.
+- 4 concurrent copies: 0/60.
+Judged not blocking. PR merged as d0b275e (merge commit); #257 auto-closed.
+The pounce acceptance run (telecomsp_metro at max_wall_time=1.0) is still
+not done.
+
+* 23:40 :release:
+Release 0.26.0 prep. 0.26.0 and not 0.25.1 because `BunchKaufmanParams`
+gained a public field (breaks full struct literals). `git diff --stat
+v0.25.0 HEAD -- crates/` is empty, so the six ordering crates stay at
+0.3.0 / 0.4.0. Bumped Cargo.toml, python/Cargo.toml, pyproject.toml,
+CITATION.cff, the book's getting-started line, both lockfiles; dated
+CHANGELOG section. Full-corpus bench identical to 2026-11-19-06: sparse
+inertia 154531/154590, residual 154258/154590, worst 2.94e-4
+(ERRINBAR_0824); dense residual 154207/154482.

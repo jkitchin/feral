@@ -4,6 +4,15 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-08
+
+A minor release: `BunchKaufmanParams` gains a public `interrupt` field, so
+code that builds it with a full struct literal needs updating (see the
+source-compatibility note below). The six ordering crates did not change
+since 0.25.0 and stay at their current versions (`feral-ordering-core`,
+`feral-amd` and `feral-amf` 0.3.0; `feral-metis`, `feral-scotch` and
+`feral-kahip` 0.4.0).
+
 ### Added - the numeric factorization honours the `Interrupt` (issue #257)
 
 - **The problem.** Since 0.25 (#246) the `Interrupt` armed with
