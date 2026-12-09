@@ -1,102 +1,112 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-08T22:31:52Z
+Generated: 2026-12-09T02:37:11Z
 
 ## Latest Session
-File: dev/sessions/2026-12-08-01.md
+File: dev/sessions/2026-12-08-02.md
 ```
-# Session 2026-12-08-01
-
-**Benchmark caveat (read first):** no KKT corpus in this container
-(`data/matrices/` holds only the generated fixtures). The bench covered the
-2 committed fixtures. The results match the last session's: 2/2 pass, worst
-residual 1.26e-16. They are not comparable to corpus runs.
+# Session 2026-12-08-02
 
 ## Goal
-Fix issue #257: make the numeric factorization poll the 0.25 `Interrupt`
-by re-landing the numeric half of the parked #194 / PR #195.
+Review PR #258 (issue #257: the numeric factorization polls the
+`Interrupt`), then prepare the feral 0.26.0 release so hosts such as pounce
+can use it.
 
 ## Accomplished
-- 301c246, `feat: numeric factorization polls the Interrupt (#257)`.
-  - The interrupt is carried on `BunchKaufmanParams::interrupt`.
-    `Solver::factor` syncs it from `snode_params.interrupt`.
-  - Poll sites:
-    - the sequential supernode loop;
-    - the parallel task loop, which unwinds through `first_error`;
-    - the blocked frontal panel loop;
-    - the unblocked frontal loop, every 16 steps.
-  - Stages are `"numeric"` and `"numeric_front"`.
-  - Places that could swallow an interrupt or latch on it, fixed:
-    - #65 MC64 retry: propagated, and the latch stays disarmed. This is
-      the same defect #195's review found.
-    - #227 reanalysis trial: refunded, and nothing is judged.
-    - #203 ordering race: no result is recorded, so it re-runs.
-  - Docs: the `FeralError::Interrupted` doc, the `with_interrupt` doc,
-    book/src/ordering.md, and the CHANGELOG Unreleased section.
-- Tests:
-  - `tests/issue257_numeric_interrupt.rs`, 5 tests. Inertia oracle:
-    Gershgorin. Bit-identity is checked against the unarmed run. A
-    wide-front deadline is reported at `numeric_front` on both drivers.
-  - `tests/issue257_interrupt_during_mc64_retry.rs`, ported from #195.
-  - RED with `src/` stashed: 5 of 7 fail. The bit-identity test and the
-    first-factorization companion test pass, as expected.
-  - `cargo test --workspace --release`: 1381 passed, 0 failed, 27 ignored.
-    The previous count was 1374; this session added 7.
-- Overhead of an armed interrupt that never triggers, on a 400x400
-  indefinite grid with 28346 supernodes, median of 15 runs: 0.995x
-  sequential and 0.975x parallel relative to unarmed. That is noise.
+- **Reviewed PR #258 twice.**
+  - First review, at accf589:
+    - the wide-front deadline test was flaky (24/60 failures with 12
+      concurrent copies);
+    - the #227 fresh re-analysis could still arm `cost_latched` on an
+      interrupt;
+    - a doc comment was misplaced;
+    - three documentation points.
+  - Re-review, at a805a95: all six addressed. The revised test failed 2/60
+    at 12 concurrent copies and 0/60 at 4, which is not blocking.
+  - The PR was merged as d0b275e, which auto-closed #257.
+- **Release 0.26.0 prep**, on branch `claude/release-0.26.0`.
+  - Version: feral, feral-python and feral-solver go 0.25.0 → 0.26.0.
+    - Minor rather than patch: `BunchKaufmanParams` gained a public
+      `interrupt` field, which breaks full struct literals.
+    - Updated: Cargo.toml, python/Cargo.toml, python/pyproject.toml,
+      CITATION.cff (version and date), the book's getting-started line,
+      and both lockfiles.
+  - Ordering crates: unchanged since v0.25.0 (`git diff --stat v0.25.0
+    HEAD -- crates/` is empty), so they stay at 0.3.0 / 0.4.0.
+  - Docs: CHANGELOG has a dated [0.26.0] section, and the README test
+    count is now 1389.
+- Tests: `cargo test --workspace --release` gives 1389 passed, 0 failed,
+  27 ignored.
 
 ## Benchmark Results
+Full local corpus (156,929 KKT matrices). Identical to the last
+full-corpus checkpoint (2026-11-19-06); the dense p90 ratios moved by 0.01
+(noise).
 ```
-2 fixtures; Residual pass: 2/2 (100.0%); worst residual 1.26e-16
-(densecol_kkt_300_0000); dense subset 1/1, worst 1.14e-15.
-No oracle timings.
+KKT summary: 156929 matrices (154482 dense-eligible n <= 1000, 108 skipped n > 1000, 2339 parse-skipped)
+  Inertia match: 154429/154482 (100.0%)
+  Residual pass: 154207/154482 (99.8%)
+  Worst residual: 2.46e-1 (POLAK6_0021)
+Sparse solver: 154590/156929 total
+  Inertia match vs MUMPS: 154531/154590 (100.0%)
+  Residual pass: 154258/154590 (99.8%)
+  Worst residual: 2.94e-4 (ERRINBAR_0824)
+Dense Phase 2.8.1:  small p90 1.42 (<=2.0 PASS), medium p90 1.97 (<=3.0 PASS)
+Sparse Phase 2.8.1: small p90 1.58 (<=2.0 PASS), medium p90 1.58 (<=3.0 PASS)
 ```
 
-## Decisions Made
-- The interrupt lives on `BunchKaufmanParams`, not in the thread-local
 ```
 
 ## Git Status
 ```
+d0b275e Merge pull request #258 from jkitchin/claude/gallant-keller-u9yctt
+a805a95 fix: address PR #258 review (#257)
+ac15534 fix: keep the permute cache warm after an interrupt; cover poll paths (#257)
+accf589 session: 2026-12-08-01 checkpoint (issue #257 numeric interrupt)
 301c246 feat: numeric factorization polls the Interrupt (#257)
-515087a Merge pull request #252 from jkitchin/claude/zen-hamilton-tra4mp
-d94d217 session: 2026-11-24-04 checkpoint (release 0.25.0 prep)
-afe4dc5 docs: CHANGELOG [0.25.0] section; book and README current for 0.25.0
-81cc2cb release: bump feral to 0.25.0 and the six ordering crates
 ```
 
 ## Test Status
 ```
-test symbolic::tests::schur_symbolic_tail_invariant_reversed_user_order ... ok
-test symbolic::tests::schur_symbolic_tail_invariant_user_order ... ok
-test symbolic::tests::symbolic_factorize_amf_produces_valid_perm ... ok
-test symbolic::tests::symbolic_factorize_auto_produces_valid_perm ... ok
-test symbolic::tests::symbolic_factorize_default_uses_amf_for_small_matrices ... ok
-test symbolic::tests::symbolic_factorize_external_produces_valid_perm ... ok
-test symbolic::tests::symbolic_factorize_kahip_produces_valid_perm ... ok
-test symbolic::tests::symbolic_factorize_metis_produces_valid_perm ... ok
-test symbolic::tests::symbolic_factorize_scotch_produces_valid_perm ... ok
-test symbolic::tests::test_contrib_sizes_nonnegative ... ok
 test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
+test symbolic::tests::choose_adaptive_rules ... ok
+test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
+test numeric::factorize::tests::issue_5_mss1_zero_tol_sweep_diagnostic ... ok
+test symbolic::tests::autorace_shared_mc64_selection_matches_independent_arms ... ok
+test numeric::factorize::tests::issue_5_mss1_pivot_threshold_sweep_diagnostic ... ok
+test scaling::infnorm::tests::compute_infnorm_on_worker_matches_serial_issue_237 ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
+test dense::factor::contrib_layout_tests::packed_contribution_is_the_square_lower_triangle ... ok
+test scaling::tests::pick_scaling_strategy_routes_clnlbeam_to_infnorm ... ok
+test numeric::solver::tests::max_factor_bytes_between_the_predictions_runs_sequential_issue_249 ... ok
+test scaling::infnorm::tests::chunked_sweep_matches_serial_bitwise_issue_237 ... ok
 test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 test numeric::solve::tests::cb_core_profitable_matches_the_plan_gate ... ok
 
-test result: ok. 497 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 3.84s
+test result: ok. 505 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 1.83s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-08-01.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-08-02.md)
 
-2 fixtures; Residual pass: 2/2 (100.0%); worst residual 1.26e-16
-(densecol_kkt_300_0000); dense subset 1/1, worst 1.14e-15.
-No oracle timings.
+Full local corpus (156,929 KKT matrices). Identical to the last
+full-corpus checkpoint (2026-11-19-06); the dense p90 ratios moved by 0.01
+(noise).
+KKT summary: 156929 matrices (154482 dense-eligible n <= 1000, 108 skipped n > 1000, 2339 parse-skipped)
+  Inertia match: 154429/154482 (100.0%)
+  Residual pass: 154207/154482 (99.8%)
+  Worst residual: 2.46e-1 (POLAK6_0021)
+Sparse solver: 154590/156929 total
+  Inertia match vs MUMPS: 154531/154590 (100.0%)
+  Residual pass: 154258/154590 (99.8%)
+  Worst residual: 2.94e-4 (ERRINBAR_0824)
+Dense Phase 2.8.1:  small p90 1.42 (<=2.0 PASS), medium p90 1.97 (<=3.0 PASS)
+Sparse Phase 2.8.1: small p90 1.58 (<=2.0 PASS), medium p90 1.58 (<=3.0 PASS)
 
 ```
 
@@ -228,8 +238,8 @@ tests/blocked_ldlt.rs
 tests/build_row_indices_trailing_invariant.rs
 tests/cb_core_choice_ignores_env.rs
 tests/cb_solve_parity.rs
-tests/column_renumbering.rs
 tests/column_renumbering_parity.rs
+tests/column_renumbering.rs
 tests/common227/mod.rs
 tests/d4_solve_2x2_gate.rs
 tests/d6_contrib_uninit.rs
@@ -248,6 +258,20 @@ tests/fine_grained_delay.rs
 tests/fma_opt_in_roundtrip.rs
 tests/golden_bits.rs
 tests/growth_flag.rs
+tests/issue_15_cascade_arm_gate.rs
+tests/issue_17_robot_1600_cascade_off.rs
+tests/issue_18_narx_cfy_cascade_off.rs
+tests/issue_2_kkt_ls_init.rs
+tests/issue_215_delay_growth_cap.rs
+tests/issue_221_delay_chain_backstop.rs
+tests/issue_221_forced_front_parity.rs
+tests/issue_221_fully_summed_2x2_partner.rs
+tests/issue_221_quality_rung.rs
+tests/issue_221_tpp_tail.rs
+tests/issue_38_static_pivot.rs
+tests/issue_46_saddle_kkt_cascade.rs
+tests/issue_55_delay_budget.rs
+tests/issue_55_n_tiny_counter.rs
 tests/issue102_intrafront_deadlock.rs
 tests/issue102_ordering_escalation.rs
 tests/issue107_external_ordering.rs
@@ -265,8 +289,8 @@ tests/issue227_never_golden.rs
 tests/issue227_reanalysis.rs
 tests/issue237_infnorm_reuse.rs
 tests/issue246_amf_quantization.rs
-tests/issue246_interrupt.rs
 tests/issue246_interrupt_threads.rs
+tests/issue246_interrupt.rs
 tests/issue249_memory_model.rs
 tests/issue257_interrupt_during_mc64_retry.rs
 tests/issue257_numeric_interrupt.rs
@@ -276,38 +300,24 @@ tests/issue65_mc64_fallback.rs
 tests/issue67_thin_ordering.rs
 tests/issue91_preprocess_misfire.rs
 tests/issue99_fma_front_gate.rs
-tests/issue_15_cascade_arm_gate.rs
-tests/issue_17_robot_1600_cascade_off.rs
-tests/issue_18_narx_cfy_cascade_off.rs
-tests/issue_215_delay_growth_cap.rs
-tests/issue_221_delay_chain_backstop.rs
-tests/issue_221_forced_front_parity.rs
-tests/issue_221_fully_summed_2x2_partner.rs
-tests/issue_221_quality_rung.rs
-tests/issue_221_tpp_tail.rs
-tests/issue_2_kkt_ls_init.rs
-tests/issue_38_static_pivot.rs
-tests/issue_46_saddle_kkt_cascade.rs
-tests/issue_55_delay_budget.rs
-tests/issue_55_n_tiny_counter.rs
 tests/kkt_hardening.rs
 tests/kkt_matrices.rs
 tests/large_matrix_smoke.rs
 tests/ldlt_compress.rs
 tests/lu_adversarial_inputs.rs
 tests/lu_default_ordering.rs
-tests/lu_dense.rs
 tests/lu_dense_bump.rs
 tests/lu_dense_update_bg.rs
+tests/lu_dense.rs
 tests/lu_ft_widebump.rs
 tests/lu_hyper_sparse.rs
-tests/lu_markowitz.rs
 tests/lu_markowitz_golden.rs
+tests/lu_markowitz.rs
 tests/lu_real_bases.rs
 tests/lu_refactor_inplace.rs
 tests/lu_scaling.rs
-tests/lu_sparse.rs
 tests/lu_sparse_rhs.rs
+tests/lu_sparse.rs
 tests/lu_update_alloc_probe.rs
 tests/lu_update_casctanks.rs
 tests/maxfromm_parity.rs
@@ -320,13 +330,13 @@ tests/n4_mc64_retry_latch.rs
 tests/parallel_parity.rs
 tests/parity.rs
 tests/pivot_rejection.rs
-tests/pounce710_refine_cap_nrhs2.rs
 tests/pounce_interface.rs
+tests/pounce710_refine_cap_nrhs2.rs
 tests/profiler_smoke.rs
 tests/property_tests.rs
 tests/refined_solve_core_stability.rs
-tests/rook_rescue.rs
 tests/rook_rescue_kkt.rs
+tests/rook_rescue.rs
 tests/small_leaf_parity.rs
 tests/solver_with_ordering.rs
 tests/sparse_postorder.rs
@@ -338,6 +348,5 @@ tests/symbolic_profiler.rs
 tests/task_plan_parity.rs
 tests/threshold_consistency.rs
 tests/tiny_fast_path.rs
-tests/wide_star/mod.rs
-tests/wide_tree_memory.rs
-```
+
+(truncated from      353 lines to 350 line budget)
