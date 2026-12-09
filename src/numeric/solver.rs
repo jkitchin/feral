@@ -1419,8 +1419,17 @@ impl Solver {
     /// analysis surfaces from [`Solver::factor`] as
     /// `FactorStatus::FatalError(FeralError::Interrupted { stage })` and is
     /// not cached, so the next `factor` analyses again. A cached analysis
-    /// (same pattern) is reused without consulting the interrupt. The
-    /// numeric phase does not poll it. A deadline is absolute, so a host that
+    /// (same pattern) is reused without consulting the interrupt.
+    ///
+    /// The numeric phase polls the same interrupt (issue #257): at every
+    /// supernode boundary in both drivers and, inside a front, at every
+    /// dense panel boundary, so the overshoot is at most about one panel.
+    /// It surfaces as `FatalError(Interrupted { stage: "numeric" })` (or
+    /// `"numeric_front"`), the stored factor is dropped (`solve` returns
+    /// `NoFactor`), and the cached symbolic analysis stays valid, so the
+    /// next `factor` with the interrupt removed or unexpired re-runs only
+    /// the numeric phase. An armed interrupt that never triggers leaves
+    /// the factor bit-identical. A deadline is absolute, so a host that
     /// reuses one `Solver` should install a fresh one per call with
     /// [`Solver::set_interrupt`]. Ordering-race probes inherit it.
     pub fn with_interrupt(mut self, interrupt: Option<crate::Interrupt>) -> Self {
@@ -1482,6 +1491,12 @@ impl Solver {
     /// — a disagreement is a correctness signal, not a timing question.
     ///
     /// Fewer than two arms is a no-op.
+    ///
+    /// The probes run with this solver's interrupt (issue #257). An
+    /// interrupted race records no result and starts again from the first
+    /// arm on the next `factor`. So with a per-call deadline shorter than
+    /// a whole race, the race never completes, and every call spends its
+    /// time on a partial race until the deadline is lifted.
     pub fn with_ordering_race(mut self, arms: Vec<OrderingMethod>) -> Self {
         self.race_arms = arms;
         self.race_result = None;
@@ -1570,6 +1585,14 @@ impl Solver {
         p
     }
 
+    /// True when `status` is an interrupt (issue #257).
+    fn is_interrupted(status: &FactorStatus) -> bool {
+        matches!(
+            status,
+            FactorStatus::FatalError(FeralError::Interrupted { .. })
+        )
+    }
+
     /// Run the ordering race for `matrix` and adopt the winner.
     ///
     /// Sets `self.ordering` and moves the winning probe's symbolic
@@ -1594,6 +1617,12 @@ impl Solver {
             let t = std::time::Instant::now();
             let first = probe.factor(matrix, None);
             let first_us = t.elapsed().as_micros();
+            // Issue #257: probes inherit the interrupt. An interrupted arm
+            // measured nothing, so abandon the race without recording a
+            // result; it runs again on the next `factor` of this pattern.
+            if Self::is_interrupted(&first) {
+                return;
+            }
             if !matches!(first, FactorStatus::Success) {
                 outcomes.push((None, None));
                 firsts.push(None);
@@ -1613,6 +1642,9 @@ impl Solver {
             for _ in 0..STEADY_SAMPLES {
                 let t = std::time::Instant::now();
                 steady = probe.factor(matrix, None);
+                if Self::is_interrupted(&steady) {
+                    return;
+                }
                 if !matches!(steady, FactorStatus::Success) {
                     break;
                 }
@@ -1785,7 +1817,17 @@ impl Solver {
             if self.ordering_escalated {
                 sp.preprocess = OrderingPreprocess::LdltCompress;
             }
-            if let Ok(sym) = symbolic_factorize_with_method(matrix, &sp, self.ordering.clone()) {
+            let analysed = symbolic_factorize_with_method(matrix, &sp, self.ordering.clone());
+            // Issue #257 (PR #258 review): `sp` carries the interrupt, so
+            // the fresh analysis can be cut short. That measured nothing
+            // either: stop here, before any verdict. Otherwise a cost event
+            // with no stored candidate would decline and arm
+            // `cost_latched`. Any other analysis error is still just a
+            // missing candidate, as before.
+            if let Err(FeralError::Interrupted { .. }) = analysed {
+                return;
+            }
+            if let Ok(sym) = analysed {
                 self.symbolic_call_count += 1;
                 let fp = predicted_front_flops(&sym);
                 report.fresh_predicted = Some(fp);
@@ -1821,6 +1863,7 @@ impl Solver {
         let mut measures: Vec<Measure> = Vec::new();
         let mut tried: Vec<Option<usize>> = Vec::new();
         let mut best: Option<(usize, SparseFactors, Inertia)> = None;
+        let mut interrupted = false;
         for c in order {
             if self.reanalysis_state.trials_used >= p.max_trials_per_pattern {
                 break;
@@ -1847,8 +1890,16 @@ impl Solver {
             // Issue #38 invariant: the one-shot MC64 cache never outlives
             // the factor it was built for.
             sym.cached_mc64 = None;
-            let Ok((f, i)) = out else {
-                continue;
+            let (f, i) = match out {
+                Ok(fi) => fi,
+                // Issue #257: an interrupted trial measured nothing. Refund
+                // its trial and stop; every later trial would stop too.
+                Err(FeralError::Interrupted { .. }) => {
+                    self.reanalysis_state.trials_used -= 1;
+                    interrupted = true;
+                    break;
+                }
+                Err(_) => continue,
             };
             let m = Measure {
                 actual: f.actual_front_flops(),
@@ -1878,6 +1929,13 @@ impl Solver {
             }
         }
 
+        // Issue #257: after an interrupt, judge nothing and latch nothing
+        // (a decline would arm `cost_latched`). The incumbent factor stays
+        // stored; the event is evaluated afresh on a later factor.
+        if interrupted {
+            self.reanalysis_state.stored = stored;
+            return;
+        }
         match (pick(&measures, &inc, p.margin), best) {
             (Ok(j), Some((b, f, i))) if j == b => {
                 let adopted = match tried[j] {
@@ -2241,6 +2299,10 @@ impl Solver {
         // is the single funnel feeding both the sequential and parallel
         // multifrontal drivers, so syncing here covers every factor() path.
         effective_params.bk.fma = effective_params.fma;
+        // Issue #257: the numeric phase polls the same `Interrupt` as the
+        // symbolic one. The dense frontal factor sees only `params.bk`, so
+        // it goes there; the Solver's interrupt is the single source.
+        effective_params.bk.interrupt = self.snode_params.interrupt.clone();
 
         // Step 3.75: Issue #51 — sticky Auto pick. The Auto pipeline
         // (`compute_scaling_auto_with_cache`) is value-aware on two
@@ -2466,6 +2528,15 @@ impl Solver {
                         mc64_fallback_adopted = true;
                         Ok((rf, ri))
                     }
+                    // Issue #257 (as #195's review found for #194): an
+                    // interrupt is not evidence about MC64, since the retry
+                    // never finished. Propagate it, deliberately discarding
+                    // the usable first factor: the host asked to stop, and
+                    // its own deadline check owns the outcome. Leave
+                    // `mc64_retry_not_adopted` disarmed: that latch is keyed
+                    // on the pattern, so arming it would suppress the #65
+                    // rescue for the rest of an IPM solve.
+                    Err(e @ FeralError::Interrupted { .. }) => Err(e),
                     // MC64 did not improve the zero count (e.g. the matrix
                     // is genuinely singular) or it errored — keep the
                     // original factor. N4: latch so subsequent same-pattern
@@ -3355,6 +3426,10 @@ impl Solver {
     /// regularizes re-paid a full Hungarian + second factorization
     /// indefinitely. With the per-pattern latch this is capped at one per
     /// pattern on the non-adoption path. Resets on `Solver::new()`.
+    ///
+    /// Counts retries *started*: one cut short by the interrupt (issue
+    /// #257) is counted too. Such a retry does not arm the latch, so the
+    /// next same-pattern `factor()` may run, and count, it again.
     pub fn mc64_retry_attempt_count(&self) -> usize {
         self.mc64_retry_attempts
     }
@@ -6257,6 +6332,108 @@ mod tests {
         );
         let mut ok = Solver::new().with_max_factor_bytes(None);
         assert!(matches!(ok.factor(&m, None), FactorStatus::Success));
+    }
+
+    /// Issue #257 (PR #258 review): the re-analysis's own fresh symbolic
+    /// analysis runs with the solver's interrupt. If that is cut short, a
+    /// cost event with no stored candidate must not decline and latch. The
+    /// twin with an unexpired interrupt is the control: the same event does
+    /// decline (`Identical`) and arms `cost_latched`, so the test would see
+    /// the latch if the interrupt were dropped.
+    #[test]
+    fn interrupted_fresh_reanalysis_does_not_latch() {
+        use crate::numeric::reanalysis::OnStaleParams;
+        use crate::Interrupt;
+        use std::time::{Duration, Instant};
+        let m = tridiag(60, 4.0, -1.0);
+        let run = |interrupt: Interrupt| {
+            // trigger_ratio 0: the cost event fires on any factor.
+            let mut s = Solver::new().with_reanalysis(ReanalysisPolicy::OnStale(OnStaleParams {
+                trigger_ratio: 0.0,
+                ..OnStaleParams::default()
+            }));
+            assert!(matches!(s.factor(&m, None), FactorStatus::Success));
+            assert!(s.reanalysis_state.stored.is_empty());
+            s.reanalysis_state.factor_index = 2; // past the first-factor guard
+            s.reanalysis_state.last_report = None;
+            s.snode_params.interrupt = Some(interrupt);
+            let params = s.numeric_params.clone();
+            s.reanalysis_events(&m, &params, None, false);
+            s
+        };
+
+        let control = run(Interrupt::after(Duration::from_secs(3600)));
+        assert!(
+            control.reanalysis_state.cost_latched,
+            "the control's cost event must decline and latch, or this test \
+             proves nothing"
+        );
+
+        let s = run(Interrupt::at(Instant::now() - Duration::from_secs(1)));
+        assert!(
+            !s.reanalysis_state.cost_latched,
+            "an interrupt must not latch"
+        );
+        assert!(s.reanalysis_state.last_report.is_none(), "nothing judged");
+        assert!(
+            s.last_factors.is_some(),
+            "the incumbent factor stays stored"
+        );
+    }
+
+    /// Issue #257: a re-analysis trial (#227) that sees the interrupt
+    /// measures nothing. Its trial is refunded, no verdict is recorded (so
+    /// `cost_latched` cannot arm) and the incumbent factor stays stored. A
+    /// twin solver with an unexpired interrupt is the control: there the
+    /// same call does spend a trial, so the refund is observable.
+    #[test]
+    fn interrupted_reanalysis_trial_is_refunded_and_judges_nothing() {
+        use crate::Interrupt;
+        use std::time::{Duration, Instant};
+        let m = tridiag(60, 4.0, -1.0);
+        let run = |interrupt: Interrupt| {
+            let mut s = Solver::new().with_reanalysis(ReanalysisPolicy::Always);
+            assert!(matches!(s.factor(&m, None), FactorStatus::Success));
+            // Seed one stored analysis and raise the escalation event,
+            // which trials every stored analysis. (A pattern-only fresh
+            // analysis next to a pattern-only incumbent is "identical" and
+            // never trialled, so the fresh path cannot drive this.)
+            let sym = crate::symbolic::symbolic_factorize_with_method(
+                &m,
+                &s.snode_params,
+                s.ordering.clone(),
+            )
+            .expect("analysis");
+            let predicted = crate::symbolic::predicted_front_flops(&sym);
+            s.reanalysis_state.stored.push(StoredAnalysis {
+                sym,
+                origin: AnalysisOrigin::Escalation { k: 1 },
+                predicted,
+            });
+            let before = s.reanalysis_state.trials_used;
+            s.reanalysis_state.last_report = None;
+            let mut params = s.numeric_params.clone();
+            params.bk.interrupt = Some(interrupt);
+            s.reanalysis_events(&m, &params, None, true);
+            (s, before)
+        };
+
+        let (control, before) = run(Interrupt::after(Duration::from_secs(3600)));
+        assert_eq!(
+            control.reanalysis_state.trials_used,
+            before + 1,
+            "the control must actually run a trial, or this test proves nothing"
+        );
+        assert!(control.reanalysis_state.last_report.is_some());
+
+        let (s, before) = run(Interrupt::at(Instant::now() - Duration::from_secs(1)));
+        assert_eq!(s.reanalysis_state.trials_used, before, "trial refunded");
+        assert!(s.reanalysis_state.last_report.is_none(), "nothing judged");
+        assert!(!s.reanalysis_state.cost_latched);
+        assert!(
+            s.last_factors.is_some(),
+            "the incumbent factor stays stored"
+        );
     }
 
     /// Issue #246 / PR #247 review: an interrupted analysis surfaces as

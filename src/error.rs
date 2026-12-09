@@ -100,12 +100,15 @@ pub enum FeralError {
         stage: &'static str,
     },
 
-    /// The caller's [`Interrupt`] triggered during the symbolic phase
-    /// (issue #246): its deadline passed or its cancel flag was set.
-    /// `stage` names the safe point that noticed: `"ordering"` (inside the
+    /// The caller's [`Interrupt`] triggered (issues #246, #257): its
+    /// deadline passed or its cancel flag was set. `stage` names the safe
+    /// point that noticed. In the symbolic phase: `"ordering"` (inside the
     /// fill-reducing ordering), `"ldlt_compress"` (MC64 matching),
     /// `"column_counts"`, `"race"` (between race arms), `"finish"` or
-    /// `"entry"`. No analysis is returned or cached. To tell a deadline from
+    /// `"entry"`; no analysis is returned or cached. In the numeric phase:
+    /// `"numeric"` (a supernode boundary) or `"numeric_front"` (a dense
+    /// panel boundary inside one front); no factor is stored, and the
+    /// cached analysis stays valid. To tell a deadline from
     /// a cancel, ask the `Interrupt` itself (`deadline_passed()`,
     /// `flag_set()`).
     ///

@@ -1,69 +1,69 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-11-24T14:40:00Z
+Generated: 2026-12-08T22:31:52Z
 
 ## Latest Session
-File: dev/sessions/2026-11-24-03.md
+File: dev/sessions/2026-12-08-01.md
 ```
-# Session 2026-11-24-03
+# Session 2026-12-08-01
 
 **Benchmark caveat (read first):** no KKT corpus in this container
-(`data/matrices/` absent). The bench covered only the 2 committed fixtures
-(unchanged from 2026-11-24-01). The evidence for this session is Primal2_1000
-(n = 3.86M), rebuilt here from plato.asu.edu with `dev/scripts/mps_to_kkt.py`.
-No timing regressed on it; the parallel and sequential AMF factors got faster.
+(`data/matrices/` holds only the generated fixtures). The bench covered the
+2 committed fixtures. The results match the last session's: 2/2 pass, worst
+residual 1.26e-16. They are not comparable to corpus runs.
 
 ## Goal
-Issue #249: real memory high-water was 1.4–2.6× `WorkEstimate::peak_bytes`,
-so `max_factor_bytes` bounded the prediction, not the process. Break the gap
-down, fix the estimate or the allocation, tighten the book's advice.
+Fix issue #257: make the numeric factorization poll the 0.25 `Interrupt`
+by re-landing the numeric half of the parked #194 / PR #195.
 
 ## Accomplished
-- Probe `examples/issue249_memory_breakdown.rs`: counting allocator, heap
-  timeline, census of retained structures, `predict` mode.
-- **Breakdown** (Primal2 AMF; `dev/research/issue-249-memory-gap.md`):
-  - amalgamation fill: stored `Σ nrow·ncol` is 1.50× the column counts;
-  - per-node index data 0.78 GB;
-  - the analysis 0.77 GB;
-  - workspace and caches ~0.4 GB;
-  - under the parallel driver, square blocks of finished subtree tasks
-    waiting for the top chain, plus per-worker workspaces and pools.
-- 5895c4b: new `WorkEstimate` terms:
-  - `factor_stored_bytes`, `factor_index_bytes`, `analysis_bytes`,
-    `workspace_bytes`, `numeric_peak_bytes`;
-  - `peak_bytes` is now their sum (sequential);
-  - `peak_bytes_parallel(threads)` is a schedule-free bound (task-plan
-    frontier plus running tasks).
-- b2ce4b1: the parallel driver holds **packed** blocks. The recycled
-  contribution buffer is used only on a close fit
-  (`len ≤ cap ≤ len + max(len/8, 512)`). The model follows.
-- 1e51c36: a parallel `Solver` whose budget admits `peak_bytes` but not the
-  parallel bound runs the sequential driver for that call (bit-exact).
-  `ran_sequential_for_budget()` reports it. This replaces 5895c4b's refusal.
-- 5a2dd0a: an unfit pooled buffer is freed *before* the new block is
-  allocated (it was a live match temporary: a 0.35 GB spike per top-chain
-  front on AMD). The model counts the kernel's panel scratch.
-- Final, heap peak above input (GB):
-
-  | case | old pred | new pred | measured before → after | wall before → after |
-  |---|---|---|---|---|
-  | AMF seq | 3.53 | 4.92 | 4.87 → 4.86 | 104–106 → 98 s |
-  | AMD seq | 8.30 | ~8.58 | 9.36 → 8.56 | 982 → 978 s |
-  | AMF par 4t | 3.53 | 10.15 (bound) | 7.63 → 5.89 | 69 → 60 s |
-  | AMD par 4t | 8.30 | 34.87 (bound) | n/a → 11.74 | n/a → 429 s |
-
+- 301c246, `feat: numeric factorization polls the Interrupt (#257)`.
+  - The interrupt is carried on `BunchKaufmanParams::interrupt`.
+    `Solver::factor` syncs it from `snode_params.interrupt`.
+  - Poll sites:
+    - the sequential supernode loop;
+    - the parallel task loop, which unwinds through `first_error`;
+    - the blocked frontal panel loop;
+    - the unblocked frontal loop, every 16 steps.
+  - Stages are `"numeric"` and `"numeric_front"`.
+  - Places that could swallow an interrupt or latch on it, fixed:
+    - #65 MC64 retry: propagated, and the latch stays disarmed. This is
+      the same defect #195's review found.
+    - #227 reanalysis trial: refunded, and nothing is judged.
+    - #203 ordering race: no result is recorded, so it re-runs.
+  - Docs: the `FeralError::Interrupted` doc, the `with_interrupt` doc,
+    book/src/ordering.md, and the CHANGELOG Unreleased section.
 - Tests:
-  - `tests/issue249_memory_model.rs`: a counting allocator shows the
-    prediction bounds the measured peak (seq 1.06–1.09×, par 1.20–1.25×;
+  - `tests/issue257_numeric_interrupt.rs`, 5 tests. Inertia oracle:
+    Gershgorin. Bit-identity is checked against the unarmed run. A
+    wide-front deadline is reported at `numeric_front` on both drivers.
+  - `tests/issue257_interrupt_during_mc64_retry.rs`, ported from #195.
+  - RED with `src/` stashed: 5 of 7 fail. The bit-identity test and the
+    first-factorization companion test pass, as expected.
+  - `cargo test --workspace --release`: 1381 passed, 0 failed, 27 ignored.
+    The previous count was 1374; this session added 7.
+- Overhead of an armed interrupt that never triggers, on a 400x400
+  indefinite grid with 28346 supernodes, median of 15 runs: 0.995x
+  sequential and 0.975x parallel relative to unarmed. That is noise.
+
+## Benchmark Results
+```
+2 fixtures; Residual pass: 2/2 (100.0%); worst residual 1.26e-16
+(densecol_kkt_300_0000); dense subset 1/1, worst 1.14e-15.
+No oracle timings.
+```
+
+## Decisions Made
+- The interrupt lives on `BunchKaufmanParams`, not in the thread-local
 ```
 
 ## Git Status
 ```
+301c246 feat: numeric factorization polls the Interrupt (#257)
+515087a Merge pull request #252 from jkitchin/claude/zen-hamilton-tra4mp
+d94d217 session: 2026-11-24-04 checkpoint (release 0.25.0 prep)
 afe4dc5 docs: CHANGELOG [0.25.0] section; book and README current for 0.25.0
 81cc2cb release: bump feral to 0.25.0 and the six ordering crates
-99eaacd Merge pull request #251 from jkitchin/claude/optimistic-mayer-57ril5
-95ed8da fix(memory): keep the small-block contribution pool of main (PR #251 review)
-5b2b996 Merge origin/main (#250, issue #248) into the #249 branch
 ```
 
 ## Test Status
@@ -86,24 +86,17 @@ test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 test numeric::solve::tests::cb_core_profitable_matches_the_plan_gate ... ok
 
-test result: ok. 497 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 2.16s
+test result: ok. 497 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 3.84s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-11-24-03.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-08-01.md)
 
-KKT summary: 2 matrices (1 dense-eligible n <= 1000, 1 skipped n > 1000, 0 parse-skipped)
-  Inertia match: 1/1 (100.0%)
-  Residual pass: 1/1 (100.0%)
-  Worst residual: 1.14e-15 (densecol_kkt_300_0000)
---- Sparse solver validation ---
-Sparse solver: 2/2 total
-  Inertia match vs MUMPS: 2/2 (100.0%)
-  Residual pass: 2/2 (100.0%)
-  Worst residual: 1.26e-16 (densecol_kkt_300_0000)
-Identical to 2026-11-24-01.
+2 fixtures; Residual pass: 2/2 (100.0%); worst residual 1.26e-16
+(densecol_kkt_300_0000); dense subset 1/1, worst 1.14e-15.
+No oracle timings.
 
 ```
 
@@ -275,6 +268,8 @@ tests/issue246_amf_quantization.rs
 tests/issue246_interrupt.rs
 tests/issue246_interrupt_threads.rs
 tests/issue249_memory_model.rs
+tests/issue257_interrupt_during_mc64_retry.rs
+tests/issue257_numeric_interrupt.rs
 tests/issue52_stats.rs
 tests/issue64_arrow_ordering.rs
 tests/issue65_mc64_fallback.rs

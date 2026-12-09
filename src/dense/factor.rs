@@ -755,7 +755,51 @@ pub struct BunchKaufmanParams {
     /// fronts (the FMA path is one ULP per accumulate off nofma; see
     /// `schur_kernel::fma_vs_nofma_panel_kernels_within_n_elim_ulps`).
     pub fma_min_front_rows: Option<usize>,
+
+    /// Cooperative interrupt for the numeric phase (issue #257, re-landing
+    /// the numeric half of the parked #194 / PR #195 on the 0.25
+    /// [`Interrupt`](crate::Interrupt)). `None` (default) never polls.
+    ///
+    /// When `Some`, the factorization checks
+    /// [`Interrupt::is_triggered`](crate::Interrupt::is_triggered) at every
+    /// supernode boundary in both multifrontal drivers and, inside a front,
+    /// at every dense panel boundary, and returns
+    /// [`FeralError::Interrupted`] (`stage` `"numeric"` or
+    /// `"numeric_front"`) at the first one that sees it triggered. The
+    /// overshoot past a deadline is therefore at most one panel, not one
+    /// front: a delayed-pivot cascade (issue #8) concentrates a whole
+    /// factorization into a few very wide fronts. A panel includes its
+    /// trailing update over the whole front, so on a tall, thin front (few
+    /// columns, many rows) one panel can still be long. The numeric
+    /// prologue (scaling, including any MC64 matching, and the value
+    /// permute) runs before the first poll. Polling changes no arithmetic,
+    /// so an armed interrupt that does not trigger leaves the factors
+    /// bit-identical.
+    ///
+    /// It lives here rather than on [`NumericParams`](crate::NumericParams)
+    /// because the dense frontal factor is handed only
+    /// `&BunchKaufmanParams`. `Solver::factor` copies the interrupt from
+    /// [`Solver::set_interrupt`](crate::Solver::set_interrupt) into this
+    /// field on every call, so through a `Solver` set it there, not here.
+    pub interrupt: Option<crate::Interrupt>,
 }
+
+impl BunchKaufmanParams {
+    /// True when [`interrupt`](Self::interrupt) is armed and has triggered.
+    /// Unarmed, this is one `Option` branch with no clock read and no
+    /// atomic load.
+    #[inline]
+    pub fn interrupt_triggered(&self) -> bool {
+        self.interrupt
+            .as_ref()
+            .is_some_and(crate::Interrupt::is_triggered)
+    }
+}
+
+/// Pivot steps between interrupt polls in the unblocked frontal factor
+/// (issue #257). Each step updates the whole trailing block, so 16 steps
+/// cost about as much as a quarter of a default 64-column panel.
+const SCALAR_INTERRUPT_STRIDE: usize = 16;
 
 /// Minimum trailing-update area `(nrow - j_start) * n_elim` below which
 /// the intra-front parallel Schur path stays serial even when
@@ -975,6 +1019,7 @@ impl Default for BunchKaufmanParams {
             static_pivot_floor: 0.0,
             intrafront_parallel: false,
             fma_min_front_rows: None,
+            interrupt: None,
         }
     }
 }
@@ -2086,10 +2131,27 @@ fn factor_frontal_in_place_with_scratch_impl(
     let two_phase = !may_delay && params.pivot_threshold > 0.0;
     let mut loop_may_delay = may_delay || two_phase;
     let mut allow_rook = true;
+    let mut scalar_steps_since_poll = 0usize;
     loop {
         // Factor only the first ncol columns. Pivot search is restricted
         // to [k, ncol_eff); `ncol_eff` shrinks as stuck columns are delayed.
         while k < ncol_eff {
+            // Issue #257: cooperative interrupt, every
+            // `SCALAR_INTERRUPT_STRIDE` pivot steps. Each step is a
+            // rank-1/rank-2 update of the trailing block, so the stride
+            // bounds the overshoot at a panel's worth of work while
+            // keeping the clock read off tiny fronts. Unarmed: one branch.
+            if params.interrupt.is_some() {
+                scalar_steps_since_poll += 1;
+                if scalar_steps_since_poll >= SCALAR_INTERRUPT_STRIDE {
+                    scalar_steps_since_poll = 0;
+                    if params.interrupt_triggered() {
+                        return Err(FeralError::Interrupted {
+                            stage: "numeric_front",
+                        });
+                    }
+                }
+            }
             match scalar_pivot_step(
                 a,
                 nrow,
@@ -2521,6 +2583,18 @@ pub(crate) fn factor_frontal_blocked_with_layout(
     let mut force_inline = false;
     loop {
         while k < ncol_eff {
+            // Issue #257: cooperative interrupt once per panel (or per
+            // scalar-tail pivot, of which there are fewer than
+            // `PANEL_MIN_NCOL` per pass). Every iteration does at least
+            // `O(nrow)` work and a panel far more, so this is one level out
+            // from the kernels, and it is what makes one very wide cascade
+            // front (issue #8) interruptible. Returning here drops the
+            // scratch taken above, as the other early error returns do.
+            if params.interrupt_triggered() {
+                return Err(FeralError::Interrupted {
+                    stage: "numeric_front",
+                });
+            }
             let remaining = ncol_eff - k;
             // Scalar tail engages when too few columns are left to amortize
             // the deferred-Schur dispatch. With W-1 the first panel may
@@ -7591,6 +7665,95 @@ mod issue_134f_pivot_order_tests {
                 (2, 1, 0),
                 "{name}"
             );
+        }
+    }
+}
+
+/// Issue #257: the panel-boundary interrupt polls in both dense frontal
+/// kernels. Control flow only; the oracle is "stops" vs "the unarmed run".
+#[cfg(test)]
+mod issue257_interrupt_tests {
+    use super::*;
+    use crate::dense::matrix::SymmetricMatrix;
+    use crate::Interrupt;
+    use std::time::{Duration, Instant};
+
+    /// Diagonally dominant, indefinite: Gershgorin gives `n/2` of each sign.
+    fn front(n: usize) -> SymmetricMatrix {
+        let mut m = SymmetricMatrix::zeros(n);
+        for j in 0..n {
+            for i in (j + 1)..n {
+                m.set(i, j, 0.01 * ((i * 7 + j * 3) % 11) as f64);
+            }
+            m.set(
+                j,
+                j,
+                if j % 2 == 0 {
+                    2.0 * n as f64
+                } else {
+                    -2.0 * n as f64
+                },
+            );
+        }
+        m
+    }
+
+    fn armed(interrupt: Interrupt) -> BunchKaufmanParams {
+        BunchKaufmanParams {
+            interrupt: Some(interrupt),
+            ..Default::default()
+        }
+    }
+
+    fn expired() -> Interrupt {
+        Interrupt::at(Instant::now() - Duration::from_secs(1))
+    }
+
+    #[test]
+    fn unblocked_kernel_stops_within_its_poll_stride() {
+        // 40 columns > SCALAR_INTERRUPT_STRIDE, so at least one poll runs.
+        let m = front(40);
+        match factor_frontal(&m, 40, false, &armed(expired())) {
+            Err(FeralError::Interrupted { stage }) => assert_eq!(stage, "numeric_front"),
+            other => panic!("expected Interrupted, got {:?}", other.map(|f| f.nelim)),
+        }
+        // Fewer columns than the stride never polls: no clock read on tiny fronts.
+        let small = front(SCALAR_INTERRUPT_STRIDE - 1);
+        assert!(factor_frontal(&small, small.n, false, &armed(expired())).is_ok());
+    }
+
+    #[test]
+    fn blocked_kernel_stops_at_a_panel_boundary() {
+        let m = front(200);
+        match factor_frontal_blocked(&m, 200, false, &armed(expired())) {
+            Err(FeralError::Interrupted { stage }) => assert_eq!(stage, "numeric_front"),
+            other => panic!("expected Interrupted, got {:?}", other.map(|f| f.nelim)),
+        }
+    }
+
+    #[test]
+    fn unexpired_interrupt_is_bit_identical_in_both_kernels() {
+        let m = front(120);
+        let far = armed(Interrupt::after(Duration::from_secs(3600)));
+        let plain = BunchKaufmanParams::default();
+        for blocked in [false, true] {
+            let run = |p: &BunchKaufmanParams| {
+                if blocked {
+                    factor_frontal_blocked(&m, 120, false, p)
+                } else {
+                    factor_frontal(&m, 120, false, p)
+                }
+            };
+            let (a, b) = match (run(&plain), run(&far)) {
+                (Ok(a), Ok(b)) => (a, b),
+                _ => panic!("both runs must succeed (blocked={blocked})"),
+            };
+            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&a.l), bits(&b.l), "blocked={blocked}");
+            assert_eq!(bits(&a.d_diag), bits(&b.d_diag), "blocked={blocked}");
+            assert_eq!(a.perm, b.perm);
+            assert_eq!(a.inertia, b.inertia);
+            assert_eq!((a.inertia.positive, a.inertia.negative), (60, 60));
         }
     }
 }
