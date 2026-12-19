@@ -988,7 +988,7 @@ impl Solver {
     /// workspace per worker; see `WorkEstimate::peak_bytes_parallel`. It
     /// ignores `NumericParams::early_assembly`, so
     /// `EarlyAssembly::WideParents` takes effect only where the sequential
-    /// driver runs: with `false`, or when the tree has too little task
+    /// driver runs: with `false`, on a one-worker pool, or when the tree has too little task
     /// parallelism and the parallel entry point hands it to the
     /// sequential driver. A wide tree whose leaves are heavy enough to be
     /// tasks of their own keeps the classic memory profile under `true`.
@@ -1010,10 +1010,9 @@ impl Solver {
     /// one can send a factorization to the sequential driver (same
     /// factors, see `WorkEstimate::peak_bytes_parallel`).
     ///
-    /// This does not turn parallelism on or off. With
-    /// [`with_parallel(false)`](Solver::with_parallel) the count is unused,
-    /// and `1` runs the parallel driver on one worker, which is slower
-    /// than `with_parallel(false)`.
+    /// With [`with_parallel(false)`](Solver::with_parallel) the count is
+    /// unused. A pool of one worker, requested or derived, runs the
+    /// sequential drivers on that worker.
     pub fn with_num_threads(mut self, num_threads: usize) -> Self {
         self.set_num_threads(num_threads);
         self
@@ -1742,7 +1741,10 @@ impl Solver {
     /// The numeric phase's pool-or-sequential dispatch (issue #154): run
     /// the parallel driver inside `pool.install` when `use_parallel` is on
     /// and a pool exists, otherwise the sequential driver — never the
-    /// parallel driver bare on the global rayon pool. The two drivers are
+    /// parallel driver bare on the global rayon pool. A one-worker pool
+    /// gets the sequential driver, which is faster there (pounce#965),
+    /// still inside `install` so that rayon code it reaches (the scaling
+    /// sweeps) sees one worker and not the caller's pool. The drivers are
     /// bit-exact, so this choice is scheduling only. An associated
     /// function (not `&mut self`) so callers can pass a `symbolic`
     /// borrowed from `self` next to `&mut self.workspace`.
@@ -1754,12 +1756,14 @@ impl Solver {
         symbolic: &SymbolicFactorization,
         params: &NumericParams,
     ) -> Result<(SparseFactors, Inertia), FeralError> {
-        if let (true, Some(p)) = (use_parallel, pool) {
-            p.install(|| {
+        match pool.filter(|_| use_parallel) {
+            Some(p) if p.current_num_threads() > 1 => p.install(|| {
                 factorize_multifrontal_parallel_with_workspace(matrix, symbolic, params, workspace)
-            })
-        } else {
-            factorize_multifrontal_with_workspace(matrix, symbolic, params, workspace)
+            }),
+            Some(p) => p.install(|| {
+                factorize_multifrontal_with_workspace(matrix, symbolic, params, workspace)
+            }),
+            None => factorize_multifrontal_with_workspace(matrix, symbolic, params, workspace),
         }
     }
 
@@ -2250,13 +2254,15 @@ impl Solver {
         // worker), and its prediction is a bound over every schedule. When
         // that bound exceeds the budget, run this factorization on the
         // sequential driver instead (same factors, bit-exact; issue #154's
-        // no-pool path), so the budget costs speed, not a refusal.
+        // no-pool path), so the budget costs speed, not a refusal. A
+        // one-worker pool runs the sequential driver anyway.
         let pool = match (pool, self.snode_params.max_factor_bytes) {
             (Some(p), Some(budget))
-                if symbolic
-                    .work_estimate()
-                    .peak_bytes_parallel(p.current_num_threads())
-                    > budget =>
+                if p.current_num_threads() > 1
+                    && symbolic
+                        .work_estimate()
+                        .peak_bytes_parallel(p.current_num_threads())
+                        > budget =>
             {
                 self.budget_forced_sequential = true;
                 None
@@ -3031,9 +3037,12 @@ impl Solver {
         // identically on every host; `use_parallel` and the pool now
         // choose only the execution strategy, which is bit-neutral.
         match (self.use_parallel, &self.parallel_pool) {
-            (true, Some(pool)) => pool.install(|| {
-                solve_sparse_refined_auto_into(matrix, factors, rhs, x_out, true, opts)
-            }),
+            (true, Some(pool)) => {
+                let parallel = pool.current_num_threads() > 1;
+                pool.install(|| {
+                    solve_sparse_refined_auto_into(matrix, factors, rhs, x_out, parallel, opts)
+                })
+            }
             _ => solve_sparse_refined_auto_into(matrix, factors, rhs, x_out, false, opts),
         }
     }
@@ -4656,7 +4665,7 @@ mod tests {
     #[test]
     fn solver_num_threads_sizes_its_own_pool() {
         // 2D grid Laplacian shifted to be indefinite: a branchy tree.
-        let g = 40usize;
+        let g = 160usize;
         let n = g * g;
         let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
         for i in 0..n {
@@ -4675,9 +4684,12 @@ mod tests {
         let rhs: Vec<f64> = (0..n).map(|i| 1.0 + (i % 5) as f64).collect();
         let workers = |s: &Solver| s.parallel_pool.as_ref().map(|p| p.current_num_threads());
 
-        // Force the tree driver past its flop gate.
+        // Force the tree driver past its flop gate; the telemetry shows
+        // that it ran.
+        let stats = std::sync::Arc::new(crate::numeric::factorize::AtomicLockStats::default());
         let np = NumericParams {
             min_parallel_flops: Some(0),
+            parallel_telemetry: Some(stats.clone()),
             ..NumericParams::default()
         };
         let solver =
@@ -4686,7 +4698,10 @@ mod tests {
         let mut a = solver().with_num_threads(2);
         let mut b = solver().with_num_threads(3);
         assert!(matches!(a.factor(&m, None), FactorStatus::Success));
+        let tasks = stats.snapshot().n_tasks;
+        assert!(tasks > 0, "grid too small for the task driver");
         assert!(matches!(b.factor(&m, None), FactorStatus::Success));
+        assert!(stats.snapshot().n_tasks > tasks);
         assert_eq!((workers(&a), workers(&b)), (Some(2), Some(3)));
         let xa = a.solve_refined(&m, &rhs).expect("solve");
         assert_eq!(xa, b.solve_refined(&m, &rhs).expect("solve"));
@@ -4711,6 +4726,68 @@ mod tests {
         a.set_num_threads(0);
         assert!(matches!(a.factor(&m, None), FactorStatus::Success));
         assert_eq!(workers(&a), Some(Solver::pool_num_threads()));
+    }
+
+    /// A one-worker pool runs the sequential driver: no task is spawned,
+    /// and a memory budget has nothing to send back to it. Same bits as
+    /// two workers.
+    #[test]
+    fn solver_with_one_thread_runs_the_sequential_driver() {
+        let g = 160usize;
+        let n = g * g;
+        let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..n {
+            rows.push(i);
+            cols.push(i);
+            vals.push(2.7 + 0.01 * (i % 7) as f64);
+            for (step, edge) in [(1, i % g + 1 < g), (g, i + g < n)] {
+                if edge {
+                    rows.push(i + step);
+                    cols.push(i);
+                    vals.push(-1.0);
+                }
+            }
+        }
+        let m = CscMatrix::from_triplets(n, &rows, &cols, &vals).expect("matrix");
+        let rhs: Vec<f64> = (0..n).map(|i| 1.0 + (i % 5) as f64).collect();
+
+        let run = |threads: usize, budget: Option<usize>| {
+            let stats = std::sync::Arc::new(crate::numeric::factorize::AtomicLockStats::default());
+            let np = NumericParams {
+                min_parallel_flops: Some(0),
+                parallel_telemetry: Some(stats.clone()),
+                ..NumericParams::default()
+            };
+            let mut s = Solver::with_params(np, SupernodeParams::default())
+                .with_parallel(true)
+                .with_num_threads(threads);
+            if let Some(b) = budget {
+                s = s.with_max_factor_bytes(Some(b));
+            }
+            assert!(matches!(s.factor(&m, None), FactorStatus::Success));
+            let x = s.solve_refined(&m, &rhs).expect("solve");
+            let bits: Vec<u64> = x.iter().map(|v| v.to_bits()).collect();
+            let est = s.last_symbolic.as_ref().expect("analysis").work_estimate();
+            (
+                bits,
+                stats.snapshot().n_tasks,
+                s.ran_sequential_for_budget(),
+                (est.peak_bytes, est.peak_bytes_parallel(1)),
+            )
+        };
+
+        let (x1, tasks1, _, (seq, par1)) = run(1, None);
+        let (x2, tasks2, _, _) = run(2, None);
+        assert_eq!(tasks1, 0, "one worker must not run the task driver");
+        assert!(tasks2 > 0, "two workers must");
+        assert_eq!(x1, x2);
+
+        // A budget between the two predictions is not what made it
+        // sequential.
+        assert!(par1 > seq);
+        let (x1b, _, for_budget, _) = run(1, Some(seq));
+        assert!(!for_budget);
+        assert_eq!(x1, x1b);
     }
 
     /// When `use_parallel` is false, the lazy pool must never be
