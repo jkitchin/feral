@@ -111,8 +111,8 @@ pub struct NumericParams {
     pub profiler: Option<Arc<Mutex<Profiler>>>,
     /// Optional lock-contention telemetry for the rayon-parallel
     /// multifrontal driver. When `Some`, the driver records the
-    /// wait+hold time spent on the shared `contrib_blocks` and
-    /// `node_factors_out` mutexes, plus a task count. When `None`
+    /// wait+hold time spent on the shared per-slot contribution and
+    /// `node_factors_out` stores, plus a task count. When `None`
     /// (default) the driver performs a single Option-is_none check
     /// per lock acquire — branch-predicted away in production.
     /// Diagnostic only; the values reported are not part of any
@@ -835,13 +835,17 @@ impl NumericParams {
 /// returns. See `NumericParams::parallel_telemetry`.
 #[derive(Default, Debug)]
 pub struct AtomicLockStats {
-    /// Cumulative time spent waiting to acquire `contrib_blocks`.
+    /// Cumulative time spent waiting on the per-slot locks that carry a
+    /// contribution block from one task to its parent task. Blocks that
+    /// stay inside a task take no lock and are not counted.
     pub contrib_wait_ns: std::sync::atomic::AtomicU64,
-    /// Cumulative time spent holding `contrib_blocks` (excluding wait).
+    /// Cumulative time spent holding those locks (excluding wait).
     pub contrib_hold_ns: std::sync::atomic::AtomicU64,
-    /// Cumulative time spent waiting to acquire `node_factors_out`.
+    /// Always 0: `node_factors_out` is one write-once cell per
+    /// supernode, so there is nothing to wait for. Kept because the
+    /// field is public.
     pub node_factors_wait_ns: std::sync::atomic::AtomicU64,
-    /// Cumulative time spent holding `node_factors_out` (excluding wait).
+    /// Cumulative time spent storing nodes into `node_factors_out`.
     pub node_factors_hold_ns: std::sync::atomic::AtomicU64,
     /// Cumulative time spent inside `factor_one_supernode` itself,
     /// excluding the lock brackets above. Aggregated across workers,
@@ -870,7 +874,7 @@ pub struct AtomicLockStats {
     /// `permuted.symmetric_pattern()`.
     pub phase_symmetric_pattern_ns: std::sync::atomic::AtomicU64,
     /// `is_root` + `parents` + `pending` atomic counters +
-    /// `contrib_blocks` / `node_factors_out` mutex setup.
+    /// `boundary_contribs` / `node_factors_out` slot setup.
     pub phase_tree_setup_ns: std::sync::atomic::AtomicU64,
     /// Per-worker `FactorWorkspace` provisioning, including
     /// `local_contribs.resize_with(n_snodes, ...)`.
@@ -1655,12 +1659,12 @@ pub struct FactorWorkspace {
     /// Left empty when ownership is temporarily borrowed by an
     /// in-flight `SymmetricMatrix`.
     dense_values: Vec<f64>,
-    /// Per-worker scratch for the parallel driver: a sparse Option
-    /// lookup keyed by supernode index. The parallel task drains its
-    /// children's `ContribBlock`s into this vec (under the shared
-    /// `contrib_blocks` mutex), passes it to `factor_one_supernode`,
-    /// then takes its own slot out into the shared store. All slots
-    /// are guaranteed `None` between tasks, so no clearing is needed.
+    /// Per-worker contribution store for the parallel driver, keyed by
+    /// supernode index. Blocks of the nodes a task factors inline live
+    /// here from the child's factor call to the parent's; blocks of child
+    /// tasks are moved in from the shared per-slot store first, and the
+    /// task node's own block is moved out to it last. A task that succeeds
+    /// leaves every slot `None`, so no clearing is needed.
     /// Pre-sized to `n_snodes` once per worker by the parallel driver;
     /// sequential drivers don't touch this field.
     local_contribs: Vec<Option<ContribBlock<Packed>>>,
@@ -3781,10 +3785,18 @@ pub fn factorize_multifrontal_supernodal_parallel_with_workspace(
         .collect();
 
     // Shared state: contrib blocks, result slots, first error.
-    let contrib_blocks: Mutex<Vec<Option<ContribBlock<Packed>>>> =
-        Mutex::new((0..n_snodes).map(|_| None).collect());
-    let node_factors_out: Mutex<Vec<Option<NodeFactors>>> =
-        Mutex::new((0..n_snodes).map(|_| None).collect());
+    //
+    // Both stores are per-slot, never one lock over the whole vector: with
+    // a global mutex every supernode took three acquisitions of a lock all
+    // workers share, and on trees of many tiny fronts waiting for it
+    // outweighed the factorization (pounce#965). `boundary_contribs[t]`
+    // carries only the block of a TASK node to its parent task, so each
+    // slot is written once and read once, ordered by `pending`; blocks
+    // whose parent is in the same task stay in that task's workspace.
+    let boundary_contribs: Vec<Mutex<Option<ContribBlock<Packed>>>> =
+        (0..n_snodes).map(|_| Mutex::new(None)).collect();
+    let node_factors_out: Vec<std::sync::OnceLock<NodeFactors>> =
+        (0..n_snodes).map(|_| std::sync::OnceLock::new()).collect();
     let first_error: Mutex<Option<FeralError>> = Mutex::new(None);
     if let (Some(t), Some(start)) = (telemetry, t_phase) {
         t.phase_tree_setup_ns
@@ -3805,9 +3817,9 @@ pub fn factorize_multifrontal_supernodal_parallel_with_workspace(
             let mut w = FactorWorkspace::new();
             w.row_map.resize(n, usize::MAX);
             w.build_seen.resize(n, false);
-            // Per-worker children-contrib lookup. Allocated once here
-            // instead of per-task; slots are always `None` after each
-            // task drains children + takes own (see run_parallel_task).
+            // Per-worker contribution store. Allocated once here instead
+            // of per-task; a task that succeeds leaves every slot `None`
+            // (see run_parallel_task).
             w.local_contribs.resize_with(n_snodes, || None);
             Mutex::new(w)
         })
@@ -3849,7 +3861,7 @@ pub fn factorize_multifrontal_supernodal_parallel_with_workspace(
                 params,
                 &plan,
                 &pending,
-                &contrib_blocks,
+                &boundary_contribs,
                 &node_factors_out,
                 &first_error,
                 &thread_ws,
@@ -3880,10 +3892,6 @@ pub fn factorize_multifrontal_supernodal_parallel_with_workspace(
     }
 
     // Collect node_factors in postorder (same order as sequential).
-    let nodes_vec = match node_factors_out.into_inner() {
-        Ok(v) => v,
-        Err(p) => p.into_inner(),
-    };
     let mut final_nodes: Vec<NodeFactors> = Vec::with_capacity(n_snodes);
     let mut total_inertia = Inertia {
         positive: 0,
@@ -3891,8 +3899,8 @@ pub fn factorize_multifrontal_supernodal_parallel_with_workspace(
         zero: 0,
     };
     let mut needs_refinement = false;
-    for opt in nodes_vec.into_iter() {
-        let node = match opt {
+    for slot in node_factors_out {
+        let node = match slot.into_inner() {
             Some(n) => n,
             None => {
                 return Err(FeralError::InvalidInput(
@@ -4236,8 +4244,8 @@ fn run_parallel_task<'a>(
     params: &'a NumericParams,
     plan: &'a TaskPlan,
     pending: &'a [std::sync::atomic::AtomicUsize],
-    contrib_blocks: &'a std::sync::Mutex<Vec<Option<ContribBlock<Packed>>>>,
-    node_factors_out: &'a std::sync::Mutex<Vec<Option<NodeFactors>>>,
+    boundary_contribs: &'a [std::sync::Mutex<Option<ContribBlock<Packed>>>],
+    node_factors_out: &'a [std::sync::OnceLock<NodeFactors>],
     first_error: &'a std::sync::Mutex<Option<FeralError>>,
     thread_ws: &'a [std::sync::Mutex<FactorWorkspace>],
     recycled_slots: &'a [std::sync::Mutex<Option<RecycledNode>>],
@@ -4298,7 +4306,7 @@ fn run_parallel_task<'a>(
             // onto the same worker — a re-entrant self-deadlock. Instead of
             // blocking (0 %-CPU hang, issue #102), fall back to a throwaway
             // workspace: the factor result is written to
-            // `contrib_blocks`/`node_factors_out`, not the workspace, so a
+            // `boundary_contribs`/`node_factors_out`, not the workspace, so a
             // fresh scratch is fully correct — only the pooled buffers differ.
             // Non-nested calls take the fast `Some` arm exactly as before.
             let mut fallback_ws: Option<FactorWorkspace> = None;
@@ -4325,19 +4333,19 @@ fn run_parallel_task<'a>(
             // Move the pooled local_contribs out of the workspace so
             // we can hand `&mut FactorWorkspace` and `&mut Vec<...>`
             // independently to `factor_one_supernode`. The vec returns
-            // to the workspace at the end of this block. All slots are
-            // guaranteed `None` going in (postcondition of the prior
-            // task on this worker took both children's slots and the
-            // own_contrib slot below).
+            // to the workspace at the end of this block. Every slot this
+            // task reads is written by this task first: an inline child's
+            // by its own factor call, a child task's by the staging below.
             let mut local_contribs = std::mem::take(&mut ws.local_contribs);
 
             // Issue #148: factor this task's inline subtree nodes in
             // postorder, then the task node itself. Each iteration is
             // the exact per-supernode body the per-supernode task graph
-            // ran — same staging order, same factor call, same deposit —
-            // so results are byte-identical; only the spawn/workspace
-            // amortisation changed. On error, stop the loop; the scope
-            // drains via the first_error fast-exit.
+            // ran — same factor call, children assembled in the same
+            // `snode.children` order — so results are byte-identical. On
+            // error, stop the loop; the scope drains via the first_error
+            // fast-exit.
+            let mut task_recycle_hits = 0usize;
             let mut task_res: Result<(), FeralError> = Ok(());
             for &snode_idx in plan.owned[task_idx]
                 .iter()
@@ -4353,27 +4361,27 @@ fn run_parallel_task<'a>(
                     break;
                 }
                 let snode = &symbolic.supernodes[snode_idx];
-                // Stage child contributions: shared lock held only for
-                // the drain, not across the factor body.
-                {
-                    let t_wait_start = telemetry.map(|_| std::time::Instant::now());
-                    let mut shared = match contrib_blocks.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    if let (Some(t), Some(start)) = (telemetry, t_wait_start) {
-                        t.contrib_wait_ns
-                            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    }
-                    let hold_start = telemetry.map(|_| std::time::Instant::now());
-                    for &c in &snode.children {
-                        if c < n_snodes {
-                            local_contribs[c] = shared[c].take();
+                // Stage the blocks that cross a task boundary. A child is
+                // its own task iff it has a parent task; any other child
+                // ran earlier in this loop and its block is already in
+                // `local_contribs`.
+                for &c in &snode.children {
+                    if c < n_snodes && plan.parent_task[c].is_some() {
+                        let t_wait_start = telemetry.map(|_| std::time::Instant::now());
+                        let mut slot = match boundary_contribs[c].lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        if let (Some(t), Some(start)) = (telemetry, t_wait_start) {
+                            t.contrib_wait_ns
+                                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         }
-                    }
-                    if let (Some(t), Some(start)) = (telemetry, hold_start) {
-                        t.contrib_hold_ns
-                            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        let hold_start = telemetry.map(|_| std::time::Instant::now());
+                        local_contribs[c] = slot.take();
+                        if let (Some(t), Some(start)) = (telemetry, hold_start) {
+                            t.contrib_hold_ns
+                                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
                     }
                 }
 
@@ -4383,7 +4391,7 @@ fn run_parallel_task<'a>(
                     .get(snode_idx)
                     .and_then(|slot| slot.lock().ok().and_then(|mut g| g.take()));
                 if recycled.is_some() {
-                    recycle_hits.fetch_add(1, Ordering::Relaxed);
+                    task_recycle_hits += 1;
                 }
                 let res = factor_one_supernode(
                     snode_idx,
@@ -4407,7 +4415,6 @@ fn run_parallel_task<'a>(
                     prof_ns = Some(start.elapsed().as_nanos() as u64);
                 }
 
-                let own = local_contribs[snode_idx].take();
                 match res {
                     Ok(node) => {
                         // N3: record this supernode's profiler timing
@@ -4429,9 +4436,12 @@ fn run_parallel_task<'a>(
                                 prof.timings.push(timing);
                             }
                         }
-                        {
+                        // Publish the task node's block for the parent
+                        // task. An inline node's block stays local: its
+                        // parent runs later in this loop.
+                        if snode_idx == task_idx {
                             let t_wait_start = telemetry.map(|_| std::time::Instant::now());
-                            let mut shared = match contrib_blocks.lock() {
+                            let mut slot = match boundary_contribs[snode_idx].lock() {
                                 Ok(g) => g,
                                 Err(p) => p.into_inner(),
                             };
@@ -4442,7 +4452,7 @@ fn run_parallel_task<'a>(
                                 );
                             }
                             let hold_start = telemetry.map(|_| std::time::Instant::now());
-                            shared[snode_idx] = own;
+                            *slot = local_contribs[snode_idx].take();
                             if let (Some(t), Some(start)) = (telemetry, hold_start) {
                                 t.contrib_hold_ns.fetch_add(
                                     start.elapsed().as_nanos() as u64,
@@ -4450,26 +4460,17 @@ fn run_parallel_task<'a>(
                                 );
                             }
                         }
-                        {
-                            let t_wait_start = telemetry.map(|_| std::time::Instant::now());
-                            let mut nf = match node_factors_out.lock() {
-                                Ok(g) => g,
-                                Err(p) => p.into_inner(),
-                            };
-                            if let (Some(t), Some(start)) = (telemetry, t_wait_start) {
-                                t.node_factors_wait_ns.fetch_add(
-                                    start.elapsed().as_nanos() as u64,
-                                    Ordering::Relaxed,
-                                );
-                            }
-                            let hold_start = telemetry.map(|_| std::time::Instant::now());
-                            nf[snode_idx] = Some(node);
-                            if let (Some(t), Some(start)) = (telemetry, hold_start) {
-                                t.node_factors_hold_ns.fetch_add(
-                                    start.elapsed().as_nanos() as u64,
-                                    Ordering::Relaxed,
-                                );
-                            }
+                        let store_start = telemetry.map(|_| std::time::Instant::now());
+                        let stored = node_factors_out[snode_idx].set(node);
+                        if let (Some(t), Some(start)) = (telemetry, store_start) {
+                            t.node_factors_hold_ns
+                                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        if stored.is_err() {
+                            task_res = Err(FeralError::InvalidInput(
+                                "parallel driver: supernode was processed twice".to_string(),
+                            ));
+                            break;
                         }
                     }
                     Err(e) => {
@@ -4479,11 +4480,19 @@ fn run_parallel_task<'a>(
                 }
             }
 
-            // Return the pooled vec to the workspace. On the success
-            // path all slots are `None` (children taken by their
-            // parents within this task; each own contrib deposited);
-            // on the error path stale slots are harmless — the whole
-            // factorization aborts and `thread_ws` does not outlive it.
+            // Counted per task, not per supernode: one shared counter
+            // bumped by every worker at every node is the same contention
+            // the per-slot stores remove.
+            if task_recycle_hits > 0 {
+                recycle_hits.fetch_add(task_recycle_hits, Ordering::Relaxed);
+            }
+
+            // Return the pooled vec to the workspace. On the success path
+            // all slots are `None` (children taken by their parents within
+            // this task; the task node's own block published). On the error
+            // path stale slots are harmless: a slot is read only by its
+            // supernode's parent, which is in this failed task, and
+            // `thread_ws` does not outlive the factorization.
             ws.local_contribs = local_contribs;
             task_res
         };
@@ -4508,7 +4517,7 @@ fn run_parallel_task<'a>(
                             params,
                             plan,
                             pending,
-                            contrib_blocks,
+                            boundary_contribs,
                             node_factors_out,
                             first_error,
                             thread_ws,

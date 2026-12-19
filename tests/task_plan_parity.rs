@@ -14,10 +14,12 @@
 //! the same process.
 
 use feral::numeric::factorize::{
-    factorize_multifrontal_parallel, factorize_multifrontal_supernodal, NumericParams,
+    factorize_multifrontal_parallel, factorize_multifrontal_supernodal, AtomicLockStats,
+    NumericParams,
 };
 use feral::sparse::csc::CscMatrix;
 use feral::symbolic::{symbolic_factorize, SupernodeParams};
+use std::sync::Arc;
 
 /// Small 2D grid Laplacian (branchy elimination tree → several seeds)
 /// plus a block-tridiagonal chain welded on (chain → lone-child tasks).
@@ -66,9 +68,22 @@ fn build_matrix() -> CscMatrix {
     CscMatrix::from_triplets(n, &rows, &cols, &vals).expect("csc build")
 }
 
-fn factor_bits(matrix: &CscMatrix, parallel: bool) -> (Vec<u64>, (usize, usize, usize)) {
+type FactorBits = (Vec<u64>, (usize, usize, usize));
+
+fn factor_bits(matrix: &CscMatrix, parallel: bool) -> FactorBits {
+    factor_bits_with(matrix, parallel, None)
+}
+
+fn factor_bits_with(
+    matrix: &CscMatrix,
+    parallel: bool,
+    telemetry: Option<Arc<AtomicLockStats>>,
+) -> FactorBits {
     let symbolic = symbolic_factorize(matrix, &SupernodeParams::default()).expect("symbolic");
-    let mut params = NumericParams::default();
+    let mut params = NumericParams {
+        parallel_telemetry: telemetry,
+        ..NumericParams::default()
+    };
     if parallel {
         // Force the parallel tree driver past the PAR_MIN_FLOPS gate so
         // this test exercises the task machinery, not the dispatcher's
@@ -145,4 +160,40 @@ fn task_coarsened_parallel_is_byte_identical_to_serial() {
             "FERAL_PAR_MIN_SEEDS={seeds} diverged from the sequential driver"
         );
     }
+
+    // A contribution block reaches its parent one of two ways: through a
+    // shared slot when the child is its own task, or inside the task's
+    // workspace when it is not. A mid-size cutoff gives a plan with both,
+    // and the task count checks that: more than one task, fewer tasks
+    // than supernodes. Run it at several worker counts, because one
+    // worker never exercises the hand-off between threads.
+    let n_snodes = symbolic_factorize(&matrix, &SupernodeParams::default())
+        .expect("symbolic")
+        .supernodes
+        .len();
+    for cutoff in ["2000", "20000"] {
+        // SAFETY: see the comment on the first set_var above. Each pool
+        // below is created after the write and dropped before the next.
+        unsafe { std::env::set_var("FERAL_PAR_TASK_MIN_FLOPS", cutoff) };
+        for threads in [1usize, 2, 4, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("pool");
+            let stats = Arc::new(AtomicLockStats::default());
+            let mixed = pool.install(|| factor_bits_with(&matrix, true, Some(stats.clone())));
+            let n_tasks = stats.snapshot().n_tasks as usize;
+            assert!(
+                n_tasks > 1 && n_tasks < n_snodes,
+                "cutoff {cutoff}: {n_tasks} tasks for {n_snodes} supernodes does not mix \
+                 inline and task children"
+            );
+            assert_eq!(
+                mixed, reference,
+                "cutoff {cutoff} at {threads} threads diverged from the sequential driver"
+            );
+        }
+    }
+    // SAFETY: see the comment on the first set_var above.
+    unsafe { std::env::remove_var("FERAL_PAR_TASK_MIN_FLOPS") };
 }
