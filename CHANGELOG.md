@@ -4,18 +4,27 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
-### Changed - the parallel driver takes no global lock per supernode (pounce#965)
+### Changed - no global lock per supernode in the parallel factorization or solve (pounce#965)
 
 - **The problem.** Contribution blocks and node factors sat in two vectors
   behind one mutex each, taken three times per supernode. On trees of many
-  tiny fronts, adding threads past about 4 made the factorization slower.
+  tiny fronts the factorization gained little from more threads, and the
+  pounce#965 reporter's cases were slower at 16 threads than at 4. The
+  tree-parallel solve locked one shared vector in the same way.
 - **The change.** Blocks that stay inside a task stay in its workspace. Only
   blocks crossing to a parent task use shared storage, one slot each. Node
-  factors have one write-once slot per supernode.
-- **Measured.** Synthetic radial network, n = 2.25M, 267,253 supernodes,
-  14-core M4 Pro under load, best of 6 interleaved rounds: 1 thread
-  412 → 417 ms, 2: 359 → 290, 4: 350 → 230, 8: 307 → 203, 14: 296 → 207.
-  Results are bit-identical.
+  factors have one write-once slot per supernode. The solve now keeps its
+  blocks the same way.
+- **Factorization, measured.** Synthetic radial network, n = 2.25M, 267,253
+  supernodes, 14-core M4 Pro under load, best of 6 interleaved rounds:
+  1 thread 412 → 417 ms, 2: 359 → 290, 4: 350 → 230, 8: 307 → 203,
+  14: 296 → 207. Results are bit-identical.
+- **Solve, measured.** The eight `issue175_cb_gate_calibration` fixtures on
+  the same loaded machine, best of 3 interleaved runs, parallel time over
+  serial time: at 4 workers 0.86-1.23 → 0.41-0.59, at 8 workers
+  0.77-1.33 → 0.36-0.60. The harness forces the parallel path. The gate that
+  chooses it (`MIN_COST_PER_FRONT`) is unchanged, so factors averaging under
+  64 work units per front still solve serially.
 - In the parallel telemetry, `node_factors_wait_ns` is now always 0.
 
 ### Added - per-`Solver` thread count (pounce#965)
@@ -26,6 +35,8 @@ All notable changes to FERAL will be documented in this file.
 - Changing the count keeps the analysis and the factors. Results are
   bit-identical at every count. A `max_factor_bytes` budget can still send a
   larger count to the sequential driver.
+- A pool of one worker, requested or derived, runs the sequential drivers,
+  which are faster there than the parallel one.
 
 ## [0.26.0] - 2026-12-08
 
