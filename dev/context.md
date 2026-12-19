@@ -1,69 +1,61 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-19T20:27:49Z
+Generated: 2026-12-19T21:11:45Z
 
 ## Latest Session
-File: dev/sessions/2026-12-19-02.md
+File: dev/sessions/2026-12-19-03.md
 ```
-# Session 2026-12-19-02
-
-**Benchmark note:** no regression. All p90 targets pass, including sparse
-small-front, which failed in one run of session 2026-12-19-01.
+# Session 2026-12-19-03
 
 ## Goal
-Fix the four points raised in the review of PR #260 (pounce#965).
+Stop the parallel back-solve from slowing down as threads are added on trees
+of many small fronts (pounce#965).
 
 ## Accomplished
-- Tree-parallel solve (`solve.rs`): no shared lock per front. Blocks that
-  stay in a task use the worker's own store; crossing blocks have one slot
-  per task root.
-- One-worker pools run the sequential factorization and solve.
-- Changelog: the benchmark showed poor scaling, not a slowdown past 4
-  threads. That slowdown is the reporter's. The journal of 2026-12-19-01 and
-  commit 8920fd3 still carry the old wording.
-- Contention diagnostic: dropped the always-zero `nf_wait_ms`, updated text.
-- `solver_num_threads_sizes_its_own_pool` never reached the parallel
-  factorization (grid too small). It now does, and asserts it.
-- New tests: `cb_run_parallel_matches_serial_across_plans_and_workers`,
-  `solver_with_one_thread_runs_the_sequential_driver`. Each fails under a
-  deliberate break of the code it covers.
-- `cargo test --workspace --release` with the corpus linked: 1392 passed,
+- Contribution blocks of the CB solve live in one flat reused buffer; no lock
+  and no allocation per front (`solve.rs`, c68fa7c).
+- New test `cb_workspace_reuse_ignores_stale_contributions`.
+- `cargo test --workspace --release` with the corpus linked: 1390 passed,
   0 failed, 27 ignored.
+- Refined solve, best ms, 0.26.0 -> branch, 3x3-block radial network,
+  n = 750,000: 1 thread 35.9 -> 34.1, 2: 38.4 -> 34.2, 4: 39.2 -> 27.1,
+  8: 52.8 -> 22.9, 14: 53.2 -> 23.2. Bit-identical.
+
+- Merged into PR #260's branch, where it replaces the per-task stores of
+  session 2026-12-19-02. That session's tests and one-worker dispatch are
+  kept. Combined: `cargo test --workspace --release` with the corpus, 1393
+  passed, 0 failed, 27 ignored.
 
 ## Benchmark Results
-Solve, parallel over serial time, eight calibration fixtures, 14-core M4 Pro
-under load, PR head -> now: 2 workers 0.85-1.24 -> 0.60-0.72,
-4: 0.86-1.23 -> 0.41-0.59, 8: 0.77-1.33 -> 0.36-0.60.
-
-Full local corpus, accuracy identical to the PR head:
+On the combined branch:
 ```
 Dense inertia match: 154429/154482, residual pass 154207/154482
 Sparse inertia vs MUMPS: 154531/154590, residual pass 154258/154590
 Worst residual: dense 2.46e-1 (POLAK6_0021), sparse 2.94e-4 (ERRINBAR_0824)
-p90 vs MUMPS      now (2 runs)     PR head (2 runs)
-dense small       1.55 1.45        1.50 1.45
-dense medium      2.16 2.16        2.00 2.12
-sparse small      1.57 1.67        1.61 1.70
-sparse medium     1.57 1.68        1.61 1.70
+p90 vs MUMPS: dense small 1.62, medium 2.21; sparse small 1.92, medium 1.93
+All four within target. Accuracy identical to the last checkpoint.
 ```
 
 ## Decisions Made
-- One-worker pools run the sequential drivers; `MIN_COST_PER_FRONT` stays at
-  64 for now (dev/decisions.md).
+- `MIN_COST_PER_FRONT` stays at 64. It is now conservative (see
+  `dev/research/cb-solve-flat-contribs.md`).
 
 ## Abandoned Approaches
 - None.
 
 ## Next Session Should
+1. Time the solve on the pounce#965 cases, which are not available here.
+2. Recalibrate `MIN_COST_PER_FRONT` end to end on `NARX_CFy`.
+3. Consider the serial residual, now about half of the refined solve.
 ```
 
 ## Git Status
 ```
-d7db095 session: 2026-12-19-01 checkpoint (pounce#965, parallel locks, thread count)
-8f203b0 feat(solver): per-Solver thread count, with_num_threads (pounce#965)
-8920fd3 perf(parallel): no global lock per supernode in the parallel driver (pounce#965)
-013e2c1 Merge pull request #259 from jkitchin/claude/release-0.26.0
-f1f6b1f session: 2026-12-08-02 checkpoint (PR #258 review, release 0.26.0 prep)
+22eadd3 session: 2026-12-19-02 checkpoint (PR #260 review fixes)
+df050f1 docs(changelog): correct the thread-scaling claim, add the solve change
+460027d test(solver): refresh the parallel contention diagnostic
+4b2a3c2 perf(solver): run the sequential drivers on a one-worker pool
+d961f01 perf(solve): drop the shared lock from the tree-parallel solve
 ```
 
 ## Test Status
@@ -72,41 +64,34 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test scaling::infnorm::tests::compute_infnorm_on_worker_matches_serial_issue_237 ... ok
-test numeric::factorize::tests::issue_5_mss1_zero_tol_sweep_diagnostic ... ok
+test symbolic::tests::choose_adaptive_rules ... ok
+test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
 test symbolic::tests::autorace_shared_mc64_selection_matches_independent_arms ... ok
-test numeric::factorize::tests::issue_5_mss1_pivot_threshold_sweep_diagnostic ... ok
-test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test dense::factor::contrib_layout_tests::packed_contribution_is_the_square_lower_triangle ... ok
+test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
+test numeric::solve::tests::cb_run_parallel_matches_serial_across_plans_and_workers ... ok
+test scaling::infnorm::tests::compute_infnorm_on_worker_matches_serial_issue_237 ... ok
 test numeric::solver::tests::max_factor_bytes_between_the_predictions_runs_sequential_issue_249 ... ok
-test scaling::tests::pick_scaling_strategy_routes_clnlbeam_to_infnorm ... ok
 test scaling::infnorm::tests::chunked_sweep_matches_serial_bitwise_issue_237 ... ok
 test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 test numeric::solve::tests::cb_core_profitable_matches_the_plan_gate ... ok
 test numeric::solver::tests::solver_num_threads_sizes_its_own_pool ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 508 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 3.61s
+test result: ok. 509 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 3.70s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-19-02.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-19-03.md)
 
-Solve, parallel over serial time, eight calibration fixtures, 14-core M4 Pro
-under load, PR head -> now: 2 workers 0.85-1.24 -> 0.60-0.72,
-4: 0.86-1.23 -> 0.41-0.59, 8: 0.77-1.33 -> 0.36-0.60.
-
-Full local corpus, accuracy identical to the PR head:
+On the combined branch:
 Dense inertia match: 154429/154482, residual pass 154207/154482
 Sparse inertia vs MUMPS: 154531/154590, residual pass 154258/154590
 Worst residual: dense 2.46e-1 (POLAK6_0021), sparse 2.94e-4 (ERRINBAR_0824)
-p90 vs MUMPS      now (2 runs)     PR head (2 runs)
-dense small       1.55 1.45        1.50 1.45
-dense medium      2.16 2.16        2.00 2.12
-sparse small      1.57 1.67        1.61 1.70
-sparse medium     1.57 1.68        1.61 1.70
+p90 vs MUMPS: dense small 1.62, medium 2.21; sparse small 1.92, medium 1.93
+All four within target. Accuracy identical to the last checkpoint.
 
 ```
 
@@ -238,8 +223,8 @@ tests/blocked_ldlt.rs
 tests/build_row_indices_trailing_invariant.rs
 tests/cb_core_choice_ignores_env.rs
 tests/cb_solve_parity.rs
-tests/column_renumbering_parity.rs
 tests/column_renumbering.rs
+tests/column_renumbering_parity.rs
 tests/common227/mod.rs
 tests/d4_solve_2x2_gate.rs
 tests/d6_contrib_uninit.rs
@@ -258,20 +243,6 @@ tests/fine_grained_delay.rs
 tests/fma_opt_in_roundtrip.rs
 tests/golden_bits.rs
 tests/growth_flag.rs
-tests/issue_15_cascade_arm_gate.rs
-tests/issue_17_robot_1600_cascade_off.rs
-tests/issue_18_narx_cfy_cascade_off.rs
-tests/issue_2_kkt_ls_init.rs
-tests/issue_215_delay_growth_cap.rs
-tests/issue_221_delay_chain_backstop.rs
-tests/issue_221_forced_front_parity.rs
-tests/issue_221_fully_summed_2x2_partner.rs
-tests/issue_221_quality_rung.rs
-tests/issue_221_tpp_tail.rs
-tests/issue_38_static_pivot.rs
-tests/issue_46_saddle_kkt_cascade.rs
-tests/issue_55_delay_budget.rs
-tests/issue_55_n_tiny_counter.rs
 tests/issue102_intrafront_deadlock.rs
 tests/issue102_ordering_escalation.rs
 tests/issue107_external_ordering.rs
@@ -289,8 +260,8 @@ tests/issue227_never_golden.rs
 tests/issue227_reanalysis.rs
 tests/issue237_infnorm_reuse.rs
 tests/issue246_amf_quantization.rs
-tests/issue246_interrupt_threads.rs
 tests/issue246_interrupt.rs
+tests/issue246_interrupt_threads.rs
 tests/issue249_memory_model.rs
 tests/issue257_interrupt_during_mc64_retry.rs
 tests/issue257_numeric_interrupt.rs
@@ -300,24 +271,38 @@ tests/issue65_mc64_fallback.rs
 tests/issue67_thin_ordering.rs
 tests/issue91_preprocess_misfire.rs
 tests/issue99_fma_front_gate.rs
+tests/issue_15_cascade_arm_gate.rs
+tests/issue_17_robot_1600_cascade_off.rs
+tests/issue_18_narx_cfy_cascade_off.rs
+tests/issue_215_delay_growth_cap.rs
+tests/issue_221_delay_chain_backstop.rs
+tests/issue_221_forced_front_parity.rs
+tests/issue_221_fully_summed_2x2_partner.rs
+tests/issue_221_quality_rung.rs
+tests/issue_221_tpp_tail.rs
+tests/issue_2_kkt_ls_init.rs
+tests/issue_38_static_pivot.rs
+tests/issue_46_saddle_kkt_cascade.rs
+tests/issue_55_delay_budget.rs
+tests/issue_55_n_tiny_counter.rs
 tests/kkt_hardening.rs
 tests/kkt_matrices.rs
 tests/large_matrix_smoke.rs
 tests/ldlt_compress.rs
 tests/lu_adversarial_inputs.rs
 tests/lu_default_ordering.rs
+tests/lu_dense.rs
 tests/lu_dense_bump.rs
 tests/lu_dense_update_bg.rs
-tests/lu_dense.rs
 tests/lu_ft_widebump.rs
 tests/lu_hyper_sparse.rs
-tests/lu_markowitz_golden.rs
 tests/lu_markowitz.rs
+tests/lu_markowitz_golden.rs
 tests/lu_real_bases.rs
 tests/lu_refactor_inplace.rs
 tests/lu_scaling.rs
-tests/lu_sparse_rhs.rs
 tests/lu_sparse.rs
+tests/lu_sparse_rhs.rs
 tests/lu_update_alloc_probe.rs
 tests/lu_update_casctanks.rs
 tests/maxfromm_parity.rs
@@ -330,13 +315,13 @@ tests/n4_mc64_retry_latch.rs
 tests/parallel_parity.rs
 tests/parity.rs
 tests/pivot_rejection.rs
-tests/pounce_interface.rs
 tests/pounce710_refine_cap_nrhs2.rs
+tests/pounce_interface.rs
 tests/profiler_smoke.rs
 tests/property_tests.rs
 tests/refined_solve_core_stability.rs
-tests/rook_rescue_kkt.rs
 tests/rook_rescue.rs
+tests/rook_rescue_kkt.rs
 tests/small_leaf_parity.rs
 tests/solver_with_ordering.rs
 tests/sparse_postorder.rs
@@ -348,5 +333,6 @@ tests/symbolic_profiler.rs
 tests/task_plan_parity.rs
 tests/threshold_consistency.rs
 tests/tiny_fast_path.rs
-
-(truncated from      353 lines to 350 line budget)
+tests/wide_star/mod.rs
+tests/wide_tree_memory.rs
+```

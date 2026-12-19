@@ -201,3 +201,7 @@ Two consequences:
 2. `MIN_COST_PER_FRONT = 64` is probably too high now: every fixture below
    it pays at 2 or more workers. It is left unchanged here. Re-derive it on
    an idle machine, with NARX_CFy itself if possible, before moving it.
+
+The per-task stores timed here were replaced the same day by one flat buffer,
+which takes no lock and allocates nothing per front. See
+`cb-solve-flat-contribs.md`.

@@ -13,18 +13,20 @@ All notable changes to FERAL will be documented in this file.
   tree-parallel solve locked one shared vector in the same way.
 - **The change.** Blocks that stay inside a task stay in its workspace. Only
   blocks crossing to a parent task use shared storage, one slot each. Node
-  factors have one write-once slot per supernode. The solve now keeps its
-  blocks the same way.
+  factors have one write-once slot per supernode. The solve keeps
+  all its blocks in one reused buffer, a separate range per front, with no
+  lock and no allocation per front. It holds all of them at once, where the
+  old code freed each one after its parent read it.
 - **Factorization, measured.** Synthetic radial network, n = 2.25M, 267,253
   supernodes, 14-core M4 Pro under load, best of 6 interleaved rounds:
   1 thread 412 → 417 ms, 2: 359 → 290, 4: 350 → 230, 8: 307 → 203,
   14: 296 → 207. Results are bit-identical.
-- **Solve, measured.** The eight `issue175_cb_gate_calibration` fixtures on
-  the same loaded machine, best of 3 interleaved runs, parallel time over
-  serial time: at 4 workers 0.86-1.23 → 0.41-0.59, at 8 workers
-  0.77-1.33 → 0.36-0.60. The harness forces the parallel path. The gate that
-  chooses it (`MIN_COST_PER_FRONT`) is unchanged, so factors averaging under
-  64 work units per front still solve serially.
+- **Solve, measured.** Refined solve, synthetic radial network, n = 750,000,
+  88,900 fronts, same machine under varying load, best times: 1 thread
+  35.9 → 34.1 ms, 2: 38.4 → 34.2, 4: 39.2 → 27.1, 8: 52.8 → 22.9,
+  14: 53.2 → 23.2. Results are bit-identical. The gate that chooses the
+  parallel path (`MIN_COST_PER_FRONT`) is unchanged, so factors averaging
+  under 64 work units per front still solve serially.
 - In the parallel telemetry, `node_factors_wait_ns` is now always 0.
 
 ### Added - per-`Solver` thread count (pounce#965)
