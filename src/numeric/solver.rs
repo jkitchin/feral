@@ -5444,19 +5444,20 @@ mod tests {
         eprintln!();
     }
 
-    /// Diagnostic: profile rayon-parallel lock contention across the
-    /// large-matrix corpus. Wires
+    /// Diagnostic: profile the parallel driver's shared storage across
+    /// the large-matrix corpus. Wires
     /// `NumericParams::parallel_telemetry` and reports per-matrix
-    /// wait/hold time on the two shared stores (the task-boundary
-    /// contribution slots and `node_factors_out`) plus the aggregate
+    /// wait/hold time on the task-boundary contribution slots and store
+    /// time on the write-once `node_factors_out` cells, plus the aggregate
     /// time spent inside `factor_one_supernode`. Aggregated body time
     /// across N workers can exceed wall time by up to N×, which
     /// reveals worker idleness when (body / N) < wall.
     ///
     /// Motivation: post-perf session 2026-05-12-01, cont-201 sits at
-    /// ~30% of its 4.83× node-level parallel ceiling. Two suspects
-    /// are global-mutex contention and rayon task-spawn overhead;
-    /// this test produces evidence for/against the mutex hypothesis.
+    /// ~30% of its 4.83× node-level parallel ceiling. The suspects were
+    /// two global mutexes and rayon task-spawn overhead. The mutexes are
+    /// gone (pounce#965), so the waits should be near zero; the test now
+    /// shows that and splits the rest of the time by phase.
     ///
     /// Ignored by default — same gating as
     /// `solver_parallel_threadcount_sweep`.
@@ -5511,14 +5512,14 @@ mod tests {
         };
 
         eprintln!(
-            "\n  Parallel lock-contention + phase breakdown (T={} threads)",
+            "\n  Parallel shared-storage + phase breakdown (T={} threads)",
             n_threads
         );
         eprintln!(
-            "  matrix                 wall_ms  body_ms_agg  body/T   contrib_wait_ms  contrib_hold_ms  nf_wait_ms  nf_hold_ms  n_tasks  body_frac  wait_frac"
+            "  matrix                 wall_ms  body_ms_agg  body/T   contrib_wait_ms  contrib_hold_ms  nf_store_ms  n_tasks  body_frac  wait_frac"
         );
         eprintln!(
-            "  ---------------------- -------- ----------- -------- ---------------- ---------------- ----------- ----------- -------- --------- ---------"
+            "  ---------------------- -------- ----------- -------- ---------------- ---------------- ----------- -------- --------- ---------"
         );
 
         for path in &paths {
@@ -5571,9 +5572,6 @@ mod tests {
                     .store(0, std::sync::atomic::Ordering::Relaxed);
                 stats
                     .contrib_hold_ns
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
-                stats
-                    .node_factors_wait_ns
                     .store(0, std::sync::atomic::Ordering::Relaxed);
                 stats
                     .node_factors_hold_ns
@@ -5630,7 +5628,7 @@ mod tests {
             } else {
                 0.0
             };
-            let total_wait_ms = (snap.contrib_wait_ns + snap.node_factors_wait_ns) as f64 / 1e6;
+            let total_wait_ms = snap.contrib_wait_ns as f64 / 1e6;
             let wait_frac_agg = if body_ms_agg > 0.0 {
                 total_wait_ms / body_ms_agg
             } else {
@@ -5638,14 +5636,13 @@ mod tests {
             };
 
             eprintln!(
-                "  {:22} {:8.1} {:11.1} {:8.1} {:16.3} {:16.3} {:11.3} {:11.3} {:8} {:8.2}× {:8.2}%",
+                "  {:22} {:8.1} {:11.1} {:8.1} {:16.3} {:16.3} {:11.3} {:8} {:8.2}× {:8.2}%",
                 name,
                 wall_ms,
                 body_ms_agg,
                 body_per_t,
                 snap.contrib_wait_ns as f64 / 1e6,
                 snap.contrib_hold_ns as f64 / 1e6,
-                snap.node_factors_wait_ns as f64 / 1e6,
                 snap.node_factors_hold_ns as f64 / 1e6,
                 snap.n_tasks,
                 body_frac,
@@ -5696,7 +5693,6 @@ mod tests {
             let rayon_idle = (scope_capacity - task_wall_agg).max(0.0);
             let in_task_locks = (snap.contrib_wait_ns
                 + snap.contrib_hold_ns
-                + snap.node_factors_wait_ns
                 + snap.node_factors_hold_ns
                 + snap.ws_lock_wait_ns) as f64
                 / 1e6;
