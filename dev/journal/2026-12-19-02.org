@@ -1,0 +1,18 @@
+#+TITLE: Session 2026-12-19-02 journal (pounce#965, parallel back-solve)
+
+* 14:50 :solve:parallel:pounce965:
+Profiled the sweeps of the CB solve on an 88,900-front radial tree. Forward
+sweep 12.2 ms serial, 21.1 at 2 threads, 26.8 at 14; backward 9.8, 8.3, 4.7.
+First guess was contention at high thread counts and a miscalibrated gate.
+Wrong: it already loses at 2 threads, on a tree well above the gate. The
+forward sweep alone locked a shared vector and allocated per front.
+
+* 15:05 :solve:unsafe:tsan:miri:
+First ThreadSanitizer run was meaningless: the toolchain lacked rust-src, so
+nothing was built. The second was clean, but two planted bugs (parent spawned
+early; Relaxed decrement) gave no report either. A write to the blocks after
+the parent is spawned is reported, so the tool does see this buffer. The
+early-spawn bug is caught by the new test, the Relaxed one by nothing.
+
+* 15:25 :bench:solve:
+Corpus bench: all p90 targets pass, accuracy unchanged.

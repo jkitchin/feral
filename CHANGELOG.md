@@ -4,6 +4,21 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed - the parallel back-solve no longer slows down with threads (pounce#965)
+
+- **The problem.** The forward sweep allocated each front's contribution
+  block and kept them all behind one mutex, locked once per child and once
+  per front. On trees of many small fronts, every added thread made the
+  solve slower.
+- **The change.** Block sizes are fixed by the factor, so the blocks now
+  share one reused buffer with a separate range per front. No lock and no
+  allocation per front. The buffer holds all blocks at once, where the old
+  code freed each one after its parent read it.
+- **Measured.** Refined solve, synthetic radial network, n = 750,000, 88,900
+  fronts, 14-core M4 Pro, best times: 1 thread 35.9 -> 34.1 ms, 2: 38.4 ->
+  34.2, 4: 39.2 -> 27.1, 8: 52.8 -> 22.9, 14: 53.2 -> 23.2. Results are
+  bit-identical.
+
 ## [0.26.0] - 2026-12-08
 
 A minor release: `BunchKaufmanParams` gains a public `interrupt` field, so

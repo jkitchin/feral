@@ -32,6 +32,20 @@ are too.
 Memory: the buffer holds every block at once (the sum of `nrow - nelim`),
 where the old code freed a block once its parent had read it.
 
+## Result
+
+Refined solve, best ms over 3 alternating runs of 15 calls, 0.26.0 -> this
+change, same machine. Load average was about 14 at the start and 100 at the
+end, so the last figures are the least reliable. The hash of the solution is
+the same at every thread count and in both versions.
+
+- 3x3 blocks, n = 750,000: serial 34.6 -> 33.7; 1 thread 35.9 -> 34.1;
+  2: 38.4 -> 34.2; 4: 39.2 -> 27.1; 8: 52.8 -> 22.9; 14: 53.2 -> 23.2
+- 5x5 blocks, n = 750,000: serial 42.1 -> 39.9; 1 thread 42.8 -> 40.2;
+  2: 40.7 -> 34.6; 4: 49.9 -> 34.6; 8: 54.3 -> 28.0; 14: 54.6 -> 27.3
+- 8x8 blocks, n = 720,000: serial 46.3 -> 43.9; 1 thread 46.9 -> 44.1;
+  2: 44.1 -> 40.0; 4: 43.6 -> 36.4; 8: 50.8 -> 32.6; 14: 60.0 -> 49.9
+
 ## Why the shared access is sound
 
 Blocks are disjoint. Front `j` belongs to exactly one task, which writes its
