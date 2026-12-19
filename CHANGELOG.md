@@ -4,6 +4,29 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed - the parallel driver takes no global lock per supernode (pounce#965)
+
+- **The problem.** Contribution blocks and node factors sat in two vectors
+  behind one mutex each, taken three times per supernode. On trees of many
+  tiny fronts, adding threads past about 4 made the factorization slower.
+- **The change.** Blocks that stay inside a task stay in its workspace. Only
+  blocks crossing to a parent task use shared storage, one slot each. Node
+  factors have one write-once slot per supernode.
+- **Measured.** Synthetic radial network, n = 2.25M, 267,253 supernodes,
+  14-core M4 Pro under load, best of 6 interleaved rounds: 1 thread
+  412 → 417 ms, 2: 359 → 290, 4: 350 → 230, 8: 307 → 203, 14: 296 → 207.
+  Results are bit-identical.
+- In the parallel telemetry, `node_factors_wait_ns` is now always 0.
+
+### Added - per-`Solver` thread count (pounce#965)
+
+- `Solver::with_num_threads(n)`, `set_num_threads(n)` and `num_threads()`
+  size one `Solver`'s own pool, ahead of `RAYON_NUM_THREADS` and the
+  hardware count. `0`, the default, derives the count as before.
+- Changing the count keeps the analysis and the factors. Results are
+  bit-identical at every count. A `max_factor_bytes` budget can still send a
+  larger count to the sequential driver.
+
 ## [0.26.0] - 2026-12-08
 
 A minor release: `BunchKaufmanParams` gains a public `interrupt` field, so
