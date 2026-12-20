@@ -243,8 +243,8 @@ pub(super) struct SuhlWork {
     cmax_ok: Vec<bool>,
     lscat: Vec<f64>,
     lmark: Vec<bool>,
-    seen: Vec<bool>,
-    seen_list: Vec<u32>,
+    /// `seen[r] == stamp`: row `r` met in the column being updated.
+    seen: Vec<u32>,
     lvec: Vec<(u32, f64)>,
     uvec: Vec<(u32, f64)>,
 }
@@ -308,7 +308,6 @@ pub(super) fn suhl_factor(
         lscat,
         lmark,
         seen,
-        seen_list,
         lvec,
         uvec,
     } = work;
@@ -493,7 +492,6 @@ pub(super) fn suhl_factor(
                 lscat,
                 lmark,
                 seen,
-                seen_list,
                 lvec,
                 uvec,
             },
@@ -531,8 +529,7 @@ struct KernelBufs<'a> {
     cmax_ok: &'a mut Vec<bool>,
     lscat: &'a mut Vec<f64>,
     lmark: &'a mut Vec<bool>,
-    seen: &'a mut Vec<bool>,
-    seen_list: &'a mut Vec<u32>,
+    seen: &'a mut Vec<u32>,
     lvec: &'a mut Vec<(u32, f64)>,
     uvec: &'a mut Vec<(u32, f64)>,
 }
@@ -578,7 +575,6 @@ fn kernel(
         lscat,
         lmark,
         seen,
-        seen_list,
         lvec,
         uvec,
     } = b;
@@ -625,8 +621,8 @@ fn kernel(
     refill(cmax_ok, nk, false);
     refill(lscat, nk, 0.0);
     refill(lmark, nk, false);
-    refill(seen, nk, false);
-    seen_list.clear();
+    refill(seen, nk, 0);
+    let mut stamp = 0u32;
     let mut alive_c = vec![true; nk];
     let mut alive_r = vec![true; nk];
 
@@ -837,25 +833,35 @@ fn kernel(
                 if uval == 0.0 {
                     continue;
                 }
+                stamp = stamp.wrapping_add(1);
+                if stamp == 0 {
+                    seen.fill(0);
+                    stamp = 1;
+                }
+                // The column walked as one slice of the pool; a cancelled
+                // entry is replaced by the last one (`swap_remove`).
+                let s0 = cols.start[jc];
+                let mut len = cols.len[jc] as usize;
                 let mut k = 0;
-                while k < cols.len(jc) {
-                    let e = cols.get(jc)[k];
+                while k < len {
+                    let e = cols.data[s0 + k];
                     let r = e.row as usize;
                     if lmark[r] {
+                        seen[r] = stamp;
                         let nv = e.val - uval * lscat[r];
-                        seen[r] = true;
-                        seen_list.push(e.row);
                         if nv == 0.0 {
-                            cols.swap_remove(jc, k);
+                            len -= 1;
+                            cols.data[s0 + k] = cols.data[s0 + len];
                             remove_from(rows, r, jc as u32);
                             continue;
                         }
-                        cols.get_mut(jc)[k].val = nv;
+                        cols.data[s0 + k].val = nv;
                     }
                     k += 1;
                 }
+                cols.len[jc] = len as u32;
                 for &(r, l) in lvec.iter() {
-                    if seen[r as usize] {
+                    if seen[r as usize] == stamp {
                         continue;
                     }
                     let nv = -uval * l;
@@ -864,10 +870,6 @@ fn kernel(
                         rows.push(r as usize, jc as u32);
                     }
                 }
-                for &r in seen_list.iter() {
-                    seen[r as usize] = false;
-                }
-                seen_list.clear();
                 cmax_ok[jc] = false;
             }
             for &(r, _) in lvec.iter() {

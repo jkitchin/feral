@@ -220,3 +220,15 @@ window: median 2.14-2.43, min 2.06-2.32. Fill 51,945 -> 51,783.
 callgrind per factorization: markowitz_into 43M -> 28.4M Ir; the new
 elimination 20.5M (stage 1 ~7.5M vs HiGHS buildSimple 10.0M, kernel
 ~5.5M vs buildKernel 2.7M), shared post ~8M vs buildFinish 3.3M.
+
+* 21:00 :issue-232:markowitz-suhl:benchmark:
+Fill vs Markowitz: 40 synthetic bases lower on all 40 (geomean 0.989,
+range 0.964-0.998); in-place time geomean 0.571x. Real bases (in place
+median, Markowitz -> Suhl, HiGHS): QPLIB_1157 8.14 -> 5.10 ms (fill
+51,254 -> 40,224), HiGHS 3.79; QPLIB_3852 0.161 -> 0.148, HiGHS 0.102;
+bchoco06 0.097 -> 0.061 (fill 2,459 -> 2,464), HiGHS 0.053.
+QPLIB_1157 profile: kernel update loop re-sliced the pool per entry
+(~20% of Ir) plus seen-list bookkeeping (~8%). One slice per column and a
+stamp array instead: output identical (piperout-d27, QPLIB_1157, 40
+seeds); QPLIB_1157 in place 5.16 -> 4.40 ms, piperout flat (2.91 vs
+3.03 median, 2.49 vs 2.42 min; noise).
