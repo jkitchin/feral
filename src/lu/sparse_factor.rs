@@ -314,8 +314,31 @@ impl SparseLu {
         }
     }
 
+    /// Issue #262: every stored L and U value must be finite.
+    fn check_factor_finite(&self) -> Result<(), FeralError> {
+        super::check_lu_factor_finite(
+            self.l_val
+                .iter()
+                .copied()
+                .chain(self.u_rows.iter().flat_map(|r| r.iter().map(|&(_, v)| v))),
+        )
+    }
+
     /// Factor `a` using the column ordering in `symbolic`.
     pub fn factor(
+        a: &SparseColMatrix,
+        symbolic: &SparseLuSymbolic,
+        params: LuParams,
+    ) -> Result<Self, FeralError> {
+        let lu = Self::factor_unchecked(a, symbolic, params)?;
+        // The Markowitz route has checked already, in `markowitz_into`.
+        if !lu.used_markowitz {
+            lu.check_factor_finite()?;
+        }
+        Ok(lu)
+    }
+
+    fn factor_unchecked(
         a: &SparseColMatrix,
         symbolic: &SparseLuSymbolic,
         params: LuParams,
@@ -757,7 +780,7 @@ impl SparseLu {
     /// `a` may have a different dimension from the previous factor.
     ///
     /// On `Err` (a singular basis under `LuSingularAction::Fail`, invalid
-    /// `params`, a scaling failure) `self` is left as it was: the previous
+    /// `params`, a scaling failure, an elimination that overflowed) `self` is left as it was: the previous
     /// factorization, updates included, is still valid and can still solve.
     pub fn refactor_markowitz(
         &mut self,
@@ -822,6 +845,15 @@ impl SparseLu {
         if !keep_work {
             self.markowitz_work = super::markowitz::MarkowitzWork::default();
         }
+
+        // Issue #262: checked here, on the elimination's own output, because
+        // an overflow is an `Err` like any other and must leave `self` alone.
+        super::check_lu_factor_finite(
+            mk.l_val
+                .iter()
+                .copied()
+                .chain(mk.u_ent.iter().map(|&(_, v)| v)),
+        )?;
 
         // ---- success: from here on `self` is overwritten ------------------
         let scale = match scale {

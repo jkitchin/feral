@@ -134,6 +134,7 @@ impl DenseLu {
         let a_max = packed.iter().fold(0.0_f64, |a, &x| a.max(x.abs()));
         let mut perm: Vec<usize> = (0..m).collect();
         factorize_packed(&mut packed, &mut perm, m, &params)?;
+        super::check_lu_factor_finite(packed.iter().copied())?;
         let (l, u) = split_packed(&packed, m);
         let u_max0 = umax(&u);
         let mut perm_inv = vec![0usize; m];
@@ -164,19 +165,25 @@ impl DenseLu {
     }
 
     /// Discard all pending updates and re-factor from scratch on fresh columns.
+    ///
+    /// On `Err` (a singular basis under `LuSingularAction::Fail`, invalid
+    /// input, or an elimination that overflowed) `self` is left as it was: the
+    /// previous factorization, updates included, can still solve.
     pub fn refactor(&mut self, cols: &[Vec<f64>]) -> Result<(), FeralError> {
         self.params.validate()?;
         let m = self.m;
         let (scale, scaled) = compute_scale(cols, m, self.params.scaling)?;
-        self.scale = scale;
         let factor_cols: &[Vec<f64>] = scaled.as_deref().unwrap_or(cols);
         let mut packed = vec![0.0; m * m];
         copy_columns_into(&mut packed, factor_cols, m)?;
-        self.a_max = packed.iter().fold(0.0_f64, |a, &x| a.max(x.abs()));
-        for (k, p) in self.perm.iter_mut().enumerate() {
-            *p = k;
-        }
-        factorize_packed(&mut packed, &mut self.perm, m, &self.params)?;
+        let a_max = packed.iter().fold(0.0_f64, |a, &x| a.max(x.abs()));
+        let mut perm: Vec<usize> = (0..m).collect();
+        factorize_packed(&mut packed, &mut perm, m, &self.params)?;
+        super::check_lu_factor_finite(packed.iter().copied())?;
+        // ---- success: from here on `self` is overwritten ------------------
+        self.scale = scale;
+        self.a_max = a_max;
+        self.perm = perm;
         let (l, u) = split_packed(&packed, m);
         self.u_max0 = umax(&u);
         self.l = l;

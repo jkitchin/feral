@@ -1,0 +1,55 @@
+#+TITLE: Session 2026-12-20-08
+#+DATE: 2026-12-20
+
+* 13:30 :review:overflow:refinement:
+PR #264 review fixes. Regression against main: s*[[1,1,-1],[1,-1,1],[-1,1,1]],
+b = s*[1,1,1], s = 1e308 (x = ones). main answers; the branch returned
+=InvalidInput("right-hand side entry 0 is non-finite (-inf)")= from dense and
+sparse solve_refined. Cause: the correction solve had become a checked solve,
+and the residual's partial sum s + s overflows. Same cause in the condition
+estimator: diag(1e-309, 1) gave NumericalOverflow, so
+solve_sparse_refined_with_diagnostics failed too. Fixed by unchecked
+correction solves and an =inf= estimate.
+
+* 13:35 :review:lu:refactor:
+refactor_markowitz checked for overflow after replacing self, so Err destroyed
+the previous factor (updates_since_refactor 0, expected 1).
+DenseLu::refactor replaced perm/scale before it could fail: after a failed
+refactor ftran gave Ok([0.5, 2.0, 1.0625]) for [1, 1, 1]. main gives
+[2.25, 2.0, -0.03125] on the same test, so that fault is older than #262.
+Both now check before the first write to self.
+
+* 13:45 :lu:dense:overflow:
+Dense LU multiplies by 1/pivot. For a pivot below about 5.6e-309 the reciprocal is inf
+and 0*inf = NaN, so DenseLu refuses diag(1e-309, 1) with zero_pivot_tol = 0
+although its L and U are representable; SparseLu factors it. The refusal is
+honest (the NaN was stored before #262). Not changed.
+
+* 14:30 :performance:overflow:
+The #262 checks cost too much as separate passes. Minimum time against main,
+7 rounds: lap2_300 +5.1/+11.3/+17.0% and kkt_150000 +10.3/+15.1/+17.5% at
+1/4/10 threads. Merged the finite check into the existing growth scan and
+dropped the redundant passes. Instructions retired (5 runs, minimum, against
+main) then still +1.4% on kkt_60 and +1.9% on lap2_30, all of it from the
+scan of each front on entry.
+
+* 14:30 :overflow:pivoting:testing:
+Is the entry scan needed? With it removed all 1456 tests passed, so nothing
+covered it. Random corrupted fronts showed a leak: 2356 of 400,000 accepted
+with finite factors. Cause: =v > max= is false for NaN, so a column holding
+only NaN takes the zero-column branch and is erased. Checking in
+=erase_finite=, where a column is zeroed, gives 0 of 4,000,000; kept as
+=non_finite_value_is_never_silently_dropped= (40,000 cases), which fails at
+case 198 with the check disabled. First version of the probe was weaker than
+it looked: =factor_frontal= validates its input, so a third of the cases
+never reached a kernel.
+
+* 14:30 :performance:overflow:dtoc2:
+Final cost against main, instructions retired: kkt_60 -0.96, kkt_600 -1.28,
+lap2_30 -1.08, lap2_300 -1.19, kkt_30000 -1.16, kkt_150000 -1.10, lap3_20
+-0.67, lap3_30 -0.32%. Wall time, 11 rounds on a machine under load: minimum
+-2.9 to +1.4%, median -2.0 to +0.4% except lap2_300 t10 at +3.8% (minimum
+-0.2%, range -3.7 to +17.6). No return of the 2026-05-17 dtoc2 hang: overflow
+planted in 2D/3D Laplacians and a KKT matrix (n up to 90,000, 1 and 10
+threads) is refused in all 20 runs, none slower than a clean factorization.
+main reports Success on 10 of the 20.

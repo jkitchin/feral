@@ -282,6 +282,26 @@ impl SparseLu {
         rhs: &[(usize, f64)],
         out: &mut Vec<(usize, f64)>,
     ) -> Result<(), FeralError> {
+        if let Some(&(i, v)) = rhs.iter().find(|(_, v)| !v.is_finite()) {
+            return Err(FeralError::InvalidInput(format!(
+                "LU right-hand side entry {i} is non-finite ({v})"
+            )));
+        }
+        self.ftran_sparse_unchecked(rhs, out)?;
+        match out.iter().find(|(_, v)| !v.is_finite()) {
+            Some(&(i, v)) => Err(FeralError::NumericalOverflow(format!(
+                "LU solve produced a non-finite value at entry {i} ({v}) from a finite \
+                 factor and right-hand side"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn ftran_sparse_unchecked(
+        &mut self,
+        rhs: &[(usize, f64)],
+        out: &mut Vec<(usize, f64)>,
+    ) -> Result<(), FeralError> {
         self.prepare_sparse_solve()?;
         let mut hw = std::mem::take(&mut self.hyper);
         hw.work = 0;
@@ -298,6 +318,26 @@ impl SparseLu {
     /// [`SparseLu::ftran_sparse`]; `rhs` is indexed by *column* of `B` and the
     /// result by *row*, matching [`SparseLu::btran`].
     pub fn btran_sparse(
+        &mut self,
+        rhs: &[(usize, f64)],
+        out: &mut Vec<(usize, f64)>,
+    ) -> Result<(), FeralError> {
+        if let Some(&(i, v)) = rhs.iter().find(|(_, v)| !v.is_finite()) {
+            return Err(FeralError::InvalidInput(format!(
+                "LU right-hand side entry {i} is non-finite ({v})"
+            )));
+        }
+        self.btran_sparse_unchecked(rhs, out)?;
+        match out.iter().find(|(_, v)| !v.is_finite()) {
+            Some(&(i, v)) => Err(FeralError::NumericalOverflow(format!(
+                "LU solve produced a non-finite value at entry {i} ({v}) from a finite \
+                 factor and right-hand side"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn btran_sparse_unchecked(
         &mut self,
         rhs: &[(usize, f64)],
         out: &mut Vec<(usize, f64)>,

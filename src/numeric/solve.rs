@@ -172,7 +172,47 @@ impl SolveWorkspace {
     }
 }
 
+/// Issue #262: refuse a non-finite right-hand side. Same contract as
+/// the input check in `Solver::factor`: garbage in is reported, not
+/// propagated into a solution that looks valid.
+fn check_rhs_finite(rhs: &[f64]) -> Result<(), FeralError> {
+    match crate::numeric::solver::first_non_finite(rhs) {
+        Some(i) => Err(FeralError::InvalidInput(format!(
+            "right-hand side entry {i} is non-finite ({})",
+            rhs[i]
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Issue #262: refuse a solution with a non-finite entry. The factor and
+/// the right-hand side are finite, so the substitution overflowed: the
+/// exact solution exceeds the double range, or the arithmetic did. Either
+/// way no representable answer is being returned.
+fn check_solution_finite(x: &[f64]) -> Result<(), FeralError> {
+    match crate::numeric::solver::first_non_finite(x) {
+        Some(i) => Err(FeralError::NumericalOverflow(format!(
+            "solve produced a non-finite value at solution entry {i} ({}) from a finite \
+             factor and right-hand side; the solution, or an intermediate in the \
+             substitution, exceeds the double range",
+            x[i]
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub(super) fn solve_sparse_into_ws(
+    factors: &SparseFactors,
+    rhs: &[f64],
+    x_out: &mut [f64],
+    ws: &mut SolveWorkspace,
+) -> Result<(), FeralError> {
+    check_rhs_finite(rhs)?;
+    solve_sparse_into_ws_unchecked(factors, rhs, x_out, ws)?;
+    check_solution_finite(x_out)
+}
+
+fn solve_sparse_into_ws_unchecked(
     factors: &SparseFactors,
     rhs: &[f64],
     x_out: &mut [f64],
@@ -1424,6 +1464,17 @@ pub fn solve_sparse_cb(
     rhs: &[f64],
     parallel: bool,
 ) -> Result<Vec<f64>, FeralError> {
+    check_rhs_finite(rhs)?;
+    let x = solve_sparse_cb_unchecked(factors, rhs, parallel)?;
+    check_solution_finite(&x)?;
+    Ok(x)
+}
+
+fn solve_sparse_cb_unchecked(
+    factors: &SparseFactors,
+    rhs: &[f64],
+    parallel: bool,
+) -> Result<Vec<f64>, FeralError> {
     let n = factors.n;
     if rhs.len() != n {
         return Err(FeralError::DimensionMismatch {
@@ -1535,6 +1586,18 @@ pub fn solve_sparse_many(
 /// same `nrhs` and `factors.n`; otherwise returns
 /// `FeralError::DimensionMismatch`.
 pub fn solve_sparse_many_into(
+    factors: &SparseFactors,
+    rhs: &[f64],
+    nrhs: usize,
+    x_out: &mut [f64],
+    ws: &mut SolveManyWorkspace,
+) -> Result<(), FeralError> {
+    check_rhs_finite(rhs)?;
+    solve_sparse_many_into_unchecked(factors, rhs, nrhs, x_out, ws)?;
+    check_solution_finite(x_out)
+}
+
+fn solve_sparse_many_into_unchecked(
     factors: &SparseFactors,
     rhs: &[f64],
     nrhs: usize,
@@ -2534,6 +2597,29 @@ fn solve_sparse_refined_core(
     core: SolveCore,
     opts: RefineOptions,
 ) -> Result<Option<RefinementDiagnostics>, FeralError> {
+    check_rhs_finite(rhs)?;
+    let diag = solve_sparse_refined_core_unchecked(
+        matrix,
+        factors,
+        rhs,
+        x_out,
+        with_diagnostics,
+        core,
+        opts,
+    )?;
+    check_solution_finite(x_out)?;
+    Ok(diag)
+}
+
+fn solve_sparse_refined_core_unchecked(
+    matrix: &CscMatrix,
+    factors: &SparseFactors,
+    rhs: &[f64],
+    x_out: &mut [f64],
+    with_diagnostics: bool,
+    core: SolveCore,
+    opts: RefineOptions,
+) -> Result<Option<RefinementDiagnostics>, FeralError> {
     let n = factors.n;
     if rhs.len() != n {
         return Err(FeralError::DimensionMismatch {
@@ -2686,7 +2772,11 @@ fn solve_sparse_refined_core(
 
         match (cb_ws.as_mut(), ws.as_mut()) {
             (Some(cb), _) => cb.solve_into(factors, &r, &mut dx, cb_parallel),
-            (None, Some(w)) => solve_sparse_into_ws(factors, &r, &mut dx, w)?,
+            // Unchecked, like the CB core: `A·x` can overflow in its
+            // partial sums although `A`, `b` and `x` are finite, so a
+            // non-finite `r` is not a bad right-hand side. Such a step
+            // never improves on `best_r_norm`; `x_out` keeps the best.
+            (None, Some(w)) => solve_sparse_into_ws_unchecked(factors, &r, &mut dx, w)?,
             (None, None) => unreachable!("exactly one solve workspace is built"),
         }
         for i in 0..n {
@@ -2802,6 +2892,19 @@ pub fn solve_sparse_many_refined_into(
     x_out: &mut [f64],
     opts: RefineOptions,
 ) -> Result<(), FeralError> {
+    check_rhs_finite(rhs)?;
+    solve_sparse_many_refined_into_unchecked(matrix, factors, rhs, nrhs, x_out, opts)?;
+    check_solution_finite(x_out)
+}
+
+fn solve_sparse_many_refined_into_unchecked(
+    matrix: &CscMatrix,
+    factors: &SparseFactors,
+    rhs: &[f64],
+    nrhs: usize,
+    x_out: &mut [f64],
+    opts: RefineOptions,
+) -> Result<(), FeralError> {
     let n = factors.n;
     if rhs.len() != n * nrhs {
         return Err(FeralError::DimensionMismatch {
@@ -2899,7 +3002,11 @@ pub fn solve_sparse_many_refined_into(
                 r_act[k * n + i] = rhs[c * n + i] - r_act[k * n + i];
             }
         }
-        let dx = solve_sparse_many(factors, &r_act[..n * na], na)?;
+        // Unchecked: a residual that overflowed must cost its own column a
+        // refinement step, not every column its answer.
+        let mut dx = vec![0.0; n * na];
+        let mut ws = SolveManyWorkspace::for_factors(factors, na);
+        solve_sparse_many_into_unchecked(factors, &r_act[..n * na], na, &mut dx, &mut ws)?;
 
         let mut still: Vec<usize> = Vec::with_capacity(na);
         for (k, &c) in active.iter().enumerate() {

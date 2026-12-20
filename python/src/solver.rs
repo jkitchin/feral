@@ -203,6 +203,7 @@ impl Solver {
             RustFactorStatus::FatalError(e) => Err(match e {
                 RustFeralError::NumericallyRankDeficient => SingularError::new_err(format!("{e}")),
                 RustFeralError::InvalidInput(s) => PyValueError::new_err(s),
+                RustFeralError::NumericalOverflow(s) => NumericFailure::new_err(s),
                 RustFeralError::SqdContractViolated { .. } => {
                     SqdContractViolated::new_err(format!("{e}"))
                 }

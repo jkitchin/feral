@@ -61,6 +61,12 @@ struct DominanceStats {
     min_diag: f64,
     /// Mean `|scaled diagonal|` over qualifying rows.
     mean_diag: f64,
+    /// `true` when every stored entry of `D · A · D` is finite,
+    /// counting the rows that do not qualify. Issue #262: a diagonal
+    /// that was zero when the scaling was computed carries no
+    /// constraint on its scaling factor, so a nonzero value there now
+    /// can overflow, and the qualifying-row statistics never see it.
+    all_finite: bool,
 }
 
 /// Baseline diagonal-dominance fingerprint of the matrix that
@@ -102,10 +108,14 @@ fn scaled_dominance_stats(
     let n = matrix.n;
     let mut diag = vec![0.0_f64; n];
     let mut off_max = vec![0.0_f64; n];
+    let mut all_finite = true;
     for j in 0..n {
         for k in matrix.col_ptr[j]..matrix.col_ptr[j + 1] {
             let i = matrix.row_idx[k];
             let v = (matrix.values[k] * scaling[i] * scaling[j]).abs();
+            if !v.is_finite() {
+                all_finite = false;
+            }
             if i == j {
                 diag[j] = v;
             } else {
@@ -157,6 +167,7 @@ fn scaled_dominance_stats(
         n_off_dominant,
         min_diag,
         mean_diag,
+        all_finite,
     }
 }
 
@@ -206,6 +217,7 @@ pub(crate) fn precompute_mc64_validity(matrix: &CscMatrix, scaling: &[f64]) -> M
             n_off_dominant: 0,
             min_diag: 0.0,
             mean_diag: 0.0,
+            all_finite: true,
         }
     };
     Mc64CacheValidity {
@@ -227,7 +239,10 @@ pub(crate) fn precompute_mc64_validity(matrix: &CscMatrix, scaling: &[f64]) -> M
 /// 2. the off-dominant row count grew past `GROWTH_COUNT · count₀`;
 /// 3. a qualifying scaled diagonal collapsed — below *both* the
 ///    absolute floor `EPS_DIAG · mean_diag₀` and the drift bound
-///    `DIAG_SHRINK · min_diag₀`.
+///    `DIAG_SHRINK · min_diag₀`;
+/// 4. any stored entry of `D · A · D` is not finite, in any row,
+///    qualifying or not (issue #262: a diagonal that was zero at
+///    baseline and is nonzero now can overflow under the old factors).
 ///
 /// A length mismatch (`scaling` or the stored mask not `matrix.n`)
 /// also returns `false` — recompute fresh, never index out of
@@ -255,7 +270,7 @@ pub(crate) fn mc64_value_bound_passes(
     // `min_diag == min_diag_0` exactly.
     let cond_diag = stats.min_diag >= EPS_DIAG * validity.mean_diag_0
         || stats.min_diag >= DIAG_SHRINK * validity.min_diag_0;
-    cond_ratio && cond_count && cond_diag
+    stats.all_finite && cond_ratio && cond_count && cond_diag
 }
 
 #[cfg(test)]
@@ -550,6 +565,44 @@ mod tests {
         assert!(
             mc64_value_bound_passes(&m, &s, &v),
             "ratio 5 <= GROWTH_FACTOR·r0 = 6 must pass"
+        );
+    }
+
+    /// Issue #262, condition 4 is the lone trigger. Baseline
+    /// `[[1, 1e-153], [1e-153, 0]]` under scaling `[1, 1e153]`: row 1
+    /// does not qualify (zero diagonal). By hand, the scaled baseline
+    /// is `[[1, 1], [1, 0]]`: max_ratio 1 over row 0, no off-dominant
+    /// row, min = mean = 1. The new (1,1) entry -1000 scales to
+    /// `-1000 · 1e306`, which overflows to `-inf`; row 0's statistics
+    /// are unchanged, so conditions 1-3 pass and only the finiteness
+    /// check rejects.
+    #[test]
+    fn value_bound_rejects_overflow_in_non_qualifying_row() {
+        let s = [1.0, 1e153];
+        let base = CscMatrix::from_triplets(2, &[0, 1, 1], &[0, 0, 1], &[1.0, 1e-153, 0.0])
+            .expect("valid CSC");
+        let v = precompute_mc64_validity(&base, &s);
+        assert_eq!(v.qualifying, vec![true, false]);
+        assert!(mc64_value_bound_passes(&base, &s, &v), "baseline passes");
+        let new = CscMatrix::from_triplets(2, &[0, 1, 1], &[0, 0, 1], &[1.0, 1e-153, -1000.0])
+            .expect("valid CSC");
+        let st = scaled_dominance_stats(&new, &s, &v.qualifying);
+        assert!(!st.all_finite, "scaled (1,1) overflows");
+        assert!(st.max_ratio <= 2.0 * v.r0, "condition 1 alone would pass");
+        assert!(
+            !mc64_value_bound_passes(&new, &s, &v),
+            "an overflowing scaled entry must reject"
+        );
+    }
+
+    /// A NaN scaled entry (`0 · inf`) also rejects.
+    #[test]
+    fn value_bound_rejects_nan_scaled_entry() {
+        let m = CscMatrix::from_triplets(2, &[0, 1], &[0, 1], &[1.0, 0.0]).expect("valid CSC");
+        let v = precompute_mc64_validity(&m, &[1.0, 1.0]);
+        assert!(
+            !mc64_value_bound_passes(&m, &[1.0, f64::INFINITY], &v),
+            "0 · inf = NaN must reject"
         );
     }
 

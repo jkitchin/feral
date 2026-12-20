@@ -42,6 +42,10 @@ pub(crate) fn map_feral_err(e: RustFeralError) -> PyErr {
             SingularError::new_err("matrix is numerically rank-deficient")
         }
         RustFeralError::InvalidInput(s) => PyValueError::new_err(s),
+        // Issue #262: the factorization or solve arithmetic overflowed
+        // although the input was finite. A numeric failure, not a usage
+        // error, so it maps to the existing `NumericFailure`.
+        RustFeralError::NumericalOverflow(s) => NumericFailure::new_err(s),
         RustFeralError::DimensionMismatch { expected, got } => SolveError::new_err(format!(
             "dimension mismatch: expected {expected}, got {got}"
         )),

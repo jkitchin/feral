@@ -172,3 +172,50 @@ def test_repr():
     assert "n=3" in repr(A)
     solver = feral.Solver()
     assert "Solver(" in repr(solver)
+
+
+def test_factor_overflow_raises_numeric_failure():
+    """Issue #262: s * [[1,0,1],[0,1,1],[1,1,-1]] at s = 1e308 with no
+    scaling overflows in the elimination (D3 = -3s). It must raise, not
+    return SUCCESS with a wrong solution."""
+    s = 1e308
+    A = feral.CscMatrix.from_dense(
+        s * np.array([[1.0, 0.0, 1.0], [0.0, 1.0, 1.0], [1.0, 1.0, -1.0]])
+    )
+    solver = feral.Solver(scaling="none")
+    with pytest.raises(feral.NumericFailure, match="numerical overflow|non-finite"):
+        solver.factor(A)
+    # Nothing was stored.
+    with pytest.raises(feral.SolveError):
+        solver.solve(np.ones(3))
+
+
+def test_factor_overflow_solved_with_rescaling():
+    """Same matrix with the default rescaling. Hand oracle: M @ [1/4]*3 =
+    [1/2, 1/2, 1/4], so b = s * [1/2, 1/2, 1/4] has x = [1/4]*3."""
+    s = 1e308
+    M = np.array([[1.0, 0.0, 1.0], [0.0, 1.0, 1.0], [1.0, 1.0, -1.0]])
+    A = feral.CscMatrix.from_dense(s * M)
+    solver = feral.Solver()
+    status, _ = solver.factor(A)
+    assert status == feral.FactorStatus.SUCCESS
+    b = s * np.array([0.5, 0.5, 0.25])
+    x = solver.solve(b)
+    np.testing.assert_allclose(x, [0.25, 0.25, 0.25], rtol=1e-12)
+
+
+def test_solve_overflow_raises_numeric_failure():
+    """diag(1, 1e-10) with b = [1, 1e300]: x2 = 1e310 overflows."""
+    A = feral.CscMatrix.from_dense(np.diag([1.0, 1e-10]))
+    solver = feral.Solver(scaling="none")
+    status, _ = solver.factor(A)
+    assert status == feral.FactorStatus.SUCCESS
+    with pytest.raises(feral.NumericFailure):
+        solver.solve(np.array([1.0, 1e300]))
+
+
+def test_solve_nonfinite_rhs_raises_value_error():
+    solver = feral.Solver()
+    solver.factor(spd_3x3())
+    with pytest.raises(ValueError):
+        solver.solve(np.array([1.0, np.nan, 3.0]))

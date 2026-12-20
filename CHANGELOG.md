@@ -4,6 +4,75 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed - overflow inside a factorization or solve is an error, never `Success` (#262)
+
+**API addition:** `FeralError::NumericalOverflow(String)`. `FeralError` is not
+`#[non_exhaustive]`, so an exhaustive `match` on it needs a new arm.
+
+Every input was already checked for non-finite values, but the arithmetic
+itself could overflow with finite input: an elimination step, an assembly sum
+of contributions, or a substitution whose exact answer exceeds the double
+range. Release builds then returned `Success` or `Ok` with `inf`, `NaN` or a
+wrong answer, and debug builds panicked on an internal assertion. For example,
+`s · [[1,0,1],[0,1,1],[1,1,-1]]` with `s = 1e308` under
+`ScalingStrategy::Identity` returned `Success` and x = `[0.5, 0.5, 0]` where the
+answer is `[0.25, 0.25, 0.25]`. Now:
+
+- `Solver::factor` and `factorize_multifrontal_with_schur` refuse, with
+  `NumericalOverflow`, a factorization whose assembly or elimination
+  overflowed, and a Schur block with a non-finite entry. A
+  refused factorization stores nothing, so `solve()` returns `NoFactor`
+  instead of using an older factor.
+- Every solve (`Solver::solve*`, `solve_sparse*`, the dense `solve` and
+  `solve_refined`, and LU `ftran`/`btran` in all variants) returns
+  `InvalidInput` for a non-finite right-hand side and `NumericalOverflow` for a
+  non-finite result. For `*_into` and the in-place LU solves the output buffer
+  then holds a partial result.
+- `DenseLu` and `SparseLu` factor and refactor refuse a non-finite L or U with
+  `NumericalOverflow`. Before, an overflowing basis factored "successfully"
+  and the next `ftran` reported a misleading `SingularBasis`.
+- The dense `factor`/`factor_single_front` refuse non-finite factors (their
+  equilibration keeps the known cases in range; this is a backstop).
+- The 2x2-pivot non-finite check now reports `NumericalOverflow` instead of
+  `InvalidInput`.
+- An LU `refactor` or `refactor_markowitz` that fails, on overflow or on a
+  singular basis, leaves the previous factor and its updates usable.
+  `DenseLu::refactor` did not before: its next `ftran` could return a wrong
+  answer as `Ok`.
+- An overflow inside iterative refinement's own residual is not an error. The
+  refined solves return the best finite solution so far; the refined LU solves
+  returned `NaN` there before.
+- Condition estimates return `inf` when the inverse norm exceeds the double
+  range.
+
+The rescaling strategies (`Auto`, `InfNorm`, `Mc64Symmetric`, and
+`LuScaling::InfNorm`) factor and solve the overflow examples correctly; the
+checks only fire where the arithmetic leaves the double range.
+
+Cost: none measurable on sparse factorization. The check shares the pass that
+already looked for growth in `L`; on 2D/3D Laplacians and banded KKT matrices
+(n = 60-150,000) the solver executes 0.3-1.3% fewer instructions than before.
+See the last entries of `dev/journal/2026-12-20-08.org`.
+
+### Fixed - reused MC64 scaling no longer overflows silently (#262)
+
+`Solver::factor` could reuse cached MC64 scaling factors that overflow on the
+new matrix. This happened when a diagonal entry that was zero when the factors
+were computed became nonzero later, such as a regularization shift on a KKT
+constraint block. An optimized build reported `Success` and returned a wrong
+solution; a debug build panicked. The reuse check now rejects the cached
+factors when any scaled entry is not finite, in any row, and computes MC64
+fresh instead. This affects `Mc64Symmetric` and `Auto` with the MC64 cache on
+(the default).
+
+`factor()` now also checks the scaled matrix `D·A·D` for every scaling
+strategy except `Identity`, and returns `FatalError(InvalidInput)` when a
+scaling factor is zero or not finite, or when a scaled entry is not finite.
+Before, an `External` scaling such as `[1, 1e160]` on `diag(1, -1000)`
+returned `Success` with x = `[0, -0]`. The check is one pass over the
+stored entries, about 1% of factor time on a 2D Laplacian with
+n = 250,000.
+
 ### Changed - faster sparse LU storage and solves; MarkowitzSuhl dense tail (issue #232)
 
 - `SparseLu` keeps U and its column index in one packed buffer each

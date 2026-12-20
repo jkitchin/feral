@@ -8593,3 +8593,72 @@ session checkpoints 2026-12-20-01..04 were renumbered 2026-12-20-03..06
 and its journal 2026-12-20-01.org became 2026-12-20-03.org, because main's
 0.26.1 release sessions had taken those numbers. "Journal 2026-12-20-01"
 in the two entries above means dev/journal/2026-12-20-03.org.
+
+## 2026-12-20: refuse a non-finite scaled matrix (#262)
+
+- `compute_scaling_with_cache` returns `InvalidInput` when a non-Identity
+  scaling has a zero or non-finite factor, or makes an entry of `D·A·D`
+  non-finite. A refusal, not a silent fallback to identity scaling: the
+  caller supplied or triggered the bad scaling and should know, and the
+  dense kernels' finiteness invariant already panics on it in debug builds.
+  No matrix in the test suite trips it (1104 passed). Cost about 1% of
+  factor time on a n = 250,000 2D Laplacian.
+- The MC64 reuse check (`mc64_value_bound_passes`) rejects a non-finite
+  scaled entry first, so a stale cache recomputes MC64 rather than
+  erroring.
+
+## 2026-12-20: overflow during factorization or solve is a `NumericalOverflow` error (#262)
+
+- New variant `FeralError::NumericalOverflow(String)`, distinct from
+  `InvalidInput`: the input was finite and feral's own arithmetic left the
+  double range. A caller can react differently (rescale, regularize) than to
+  bad input. Accepted cost: `FeralError` is not `#[non_exhaustive]`, so
+  exhaustive matches downstream break; the crate is pre-1.0.
+- Checks at three layers, each a vectorized exponent scan:
+  1. each frontal matrix before its pivot search (replaces a `debug_assert`
+     whose invariant, "fronts are finite by construction", was false: finite
+     assembly sums overflow). Early refusal also keeps `inf` out of the pivot
+     search, which looped on `inf` column maxima before (dtoc2, 2026-05-17);
+  2. the stored factor after the driver returns (overflow inside a front's
+     own elimination; one check in `Solver::factor_impl` covers every
+     driver), and LU's L/U;
+  3. right-hand side on entry and solution on exit of every public solve.
+- A refusal, not a silent fallback (e.g. retrying with a rescaling): under
+  `Identity` the caller asked for no scaling, and under the rescaling
+  strategies no case is known to reach the checks. The error message names
+  the fix.
+- Solve outputs: an exact solution beyond the double range has no correct
+  representable answer, so an error is right even then.
+
+## 2026-12-20: where an overflow is not a `NumericalOverflow` error (#262)
+
+- Refinement's residual. `A·x` can overflow in its partial sums although `A`,
+  `b` and `x` are finite. The correction solves inside the refinement loops
+  are therefore unchecked; the loops return the best finite iterate and the
+  public entry point checks that. Layer 3 of the entry above applies to the
+  caller's right-hand side and the returned solution, not to solves feral
+  makes on the way.
+- Condition estimates. A probe solve that overflows means the inverse norm is
+  at or beyond the double range, so the estimate is `inf`.
+- A failed LU refactor, whatever the error, leaves `self` unchanged. A new
+  check in a refactor path goes before the first write to `self`.
+- Numbering: this branch's session and journal 2026-12-20-03 became -07 when
+  main was merged, because main's #232 sessions had taken the number.
+
+## 2026-12-20: front overflow is checked where a value could be lost, not on entry (#262)
+
+- Supersedes layers 1 and 2 of "overflow during factorization or solve is a
+  `NumericalOverflow` error" above. Those were separate passes over every
+  front and over the stored factor, and cost 3-17% of factor time.
+- Now: (1) the growth scan each kernel already made over `L` at exit also
+  finds non-finite values, in the same pass; (2) a pivot column is checked
+  when it is about to be zeroed (`erase_finite`). Everywhere else a
+  non-finite value carries into `L`, `D` or the contribution block; a column
+  maximum ignores NaN, so zeroing is the one place it could vanish.
+- The contribution block is not scanned: each of its rows is fully summed in
+  an ancestor. Kept rows of a Schur factorization are not, so the returned
+  complement is scanned.
+- `D A D` is scanned entry by entry only if its infinity norm, computed
+  anyway, is not finite.
+- Consequence: a first factorization that overflows returns its error before
+  the MC64 zero-pivot retry (#65) is considered.

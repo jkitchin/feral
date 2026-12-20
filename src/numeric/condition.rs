@@ -78,8 +78,18 @@ pub trait HagerHighamOperator {
 /// the two solve callbacks — one solve per iteration in the symmetric case, two
 /// in the unsymmetric case.
 ///
-/// Returns `Ok(0.0)` for `n == 0`.
+/// Returns `Ok(0.0)` for `n == 0`, and `Ok(f64::INFINITY)` when a solve
+/// reports [`FeralError::NumericalOverflow`]: the probe vectors have entries
+/// of magnitude at most 2, so `‖A⁻¹‖₁` is at or beyond the double range and
+/// `inf` is the estimate, not a failure to produce one (issue #262).
 pub fn hager_higham_inverse_norm_1<O: HagerHighamOperator>(op: &mut O) -> Result<f64, FeralError> {
+    match hager_higham_iterate(op) {
+        Err(FeralError::NumericalOverflow(_)) => Ok(f64::INFINITY),
+        r => r,
+    }
+}
+
+fn hager_higham_iterate<O: HagerHighamOperator>(op: &mut O) -> Result<f64, FeralError> {
     let n = op.dim();
     if n == 0 {
         return Ok(0.0);

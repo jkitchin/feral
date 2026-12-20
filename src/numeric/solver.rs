@@ -334,7 +334,7 @@ struct PatternFingerprint {
 /// bits (all-ones exponent ⇔ non-finite) and only walks a chunk entry by
 /// entry once it is known to hold a bad value, so the index reported is
 /// the same as the early-exit loop's.
-fn first_non_finite(values: &[f64]) -> Option<usize> {
+pub(crate) fn first_non_finite(values: &[f64]) -> Option<usize> {
     const CHUNK: usize = 1024;
     const EXP: u64 = 0x7ff0_0000_0000_0000;
     for (c, chunk) in values.chunks(CHUNK).enumerate() {
@@ -2628,6 +2628,13 @@ impl Solver {
         if let Some(s) = self.last_symbolic.as_mut() {
             s.cached_mc64 = None;
         }
+        // Issue #262: the dense kernels refuse a front whose assembly or
+        // elimination overflowed, so an `Ok` factor is finite. That used to be stored and reported as `Success`, with
+        // an inertia counted from non-finite pivots. The `Err` arm below
+        // clears the stored factor so `solve()` cannot use a previous one.
+        debug_assert!(result
+            .as_ref()
+            .map_or(true, |(f, _)| f.first_non_finite_entry().is_none()));
         match result {
             Ok((factors, inertia)) => {
                 // Step 5: stash; PartialSingular maps to Singular.
@@ -2867,6 +2874,12 @@ impl Solver {
                             _ => (partial_singular, inertia),
                         }
                     };
+                // Issue #262: an adopted trial factor came through the same
+                // kernels, so it is finite too.
+                debug_assert!(self
+                    .last_factors
+                    .as_ref()
+                    .is_none_or(|f| f.first_non_finite_entry().is_none()));
                 if partial_singular {
                     FactorStatus::Singular
                 } else if let Some(expected) = check_inertia {
