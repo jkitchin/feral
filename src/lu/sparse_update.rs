@@ -40,6 +40,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use super::row_store::RowStore;
 use super::sparse_factor::{FtEta, FtOp, SparseLu};
 use super::sparse_symbolic::SparseLuSymbolic;
 use super::RefactorCause;
@@ -249,8 +250,12 @@ impl SparseLu {
                     // (a) Column `r`'s holders = spike support minus `r`. `supp`
                     //     is already sorted+deduped and `p != r` preserves order,
                     //     so the list stays sorted.
-                    self.u_above[r].clear();
-                    self.u_above[r].extend(supp.iter().copied().filter(|&p| p != r));
+                    self.u_above.clear_row(r);
+                    for &p in supp.iter() {
+                        if p != r {
+                            self.u_above.push(r, p);
+                        }
+                    }
                     // (b) Row `r` changed its column set: drop `r` from its old
                     //     columns' holder lists and add it to the new ones. (Both
                     //     skip column `r` itself — that is the diagonal, not a
@@ -264,9 +269,7 @@ impl SparseLu {
                         .map(|(_, b)| b.as_slice())
                         .unwrap_or(&[]);
                     self.unindex_above(r, old_row_r);
-                    let new_row_r = std::mem::take(&mut self.u_rows[r]);
-                    self.index_above(r, &new_row_r);
-                    self.u_rows[r] = new_row_r;
+                    index_above(&mut self.u_above, r, &self.u_rows[r]);
                 } else {
                     // The pivot search rewrote the displaced rows' column sets
                     // wholesale (each took the working row's full support), so
@@ -305,7 +308,8 @@ impl SparseLu {
         r_rank: usize,
     ) {
         for (i, row) in saved.drain(..) {
-            self.u_rows[i] = row;
+            self.u_rows.set(i, &row);
+            self.saved_pool.push(row);
         }
         self.saved_scratch = saved;
         for (off, &pos) in saved_uperm_inv.iter().enumerate() {
@@ -328,7 +332,7 @@ impl SparseLu {
         a: &SparseColMatrix,
         symbolic: &SparseLuSymbolic,
     ) -> Result<(), FeralError> {
-        if self.params.pivoting == super::LuPivoting::Markowitz {
+        if self.params.pivoting.is_markowitz() {
             // The checks `factor` makes before its Markowitz dispatch, in the
             // same order, so both routes report the same error.
             self.params.validate()?;
@@ -449,13 +453,13 @@ impl SparseLu {
     /// `r`'s own column-`r` value is the spike diagonal `w[r]`, consumed directly
     /// by [`Self::eliminate_pivot_row`], so row `r` is not touched here.
     fn set_column_r(&mut self, r: usize, w: &[f64], supp: &[usize]) {
-        let old_holders = self.u_above[r].clone();
+        let old_holders = self.u_above[r].to_vec();
         for &i in old_holders.iter() {
-            remove_offdiag(&mut self.u_rows[i], r);
+            remove_offdiag(&mut self.u_rows, i, r);
         }
         for &p in supp.iter() {
             if p != r {
-                insert_offdiag(&mut self.u_rows[p], r, w[p]);
+                insert_offdiag(&mut self.u_rows, p, r, w[p]);
             }
         }
     }
@@ -538,7 +542,8 @@ impl SparseLu {
 
         // Seed: row r off-diagonals (column `r` excluded — its value is `diag0`),
         // pushing the sub-diagonal columns onto the heap.
-        let row_r = std::mem::take(&mut self.u_rows[r]);
+        let mut row_r = self.row_pool.pop().unwrap_or_default();
+        self.u_rows.take_into(r, &mut row_r);
         *work += row_r.len();
         for &(c, v) in row_r.iter() {
             if c == r {
@@ -630,7 +635,11 @@ impl SparseLu {
                 }
                 rw[c] = 0.0;
                 comp[c] = 0.0;
-                let old_c = std::mem::replace(&mut self.u_rows[c], new_c);
+                let mut old_c = self.saved_pool.pop().unwrap_or_default();
+                old_c.clear();
+                old_c.extend_from_slice(&self.u_rows[c]);
+                self.u_rows.set(c, &new_c);
+                self.row_pool.push(new_c);
                 *work += old_c.len();
                 for &(cc, v) in old_c.iter() {
                     if cc == c {
@@ -721,7 +730,8 @@ impl SparseLu {
             .collect();
         offdiag.sort_unstable_by_key(|&(c, _)| c);
         new_row.extend_from_slice(&offdiag);
-        self.u_rows[r] = new_row;
+        self.u_rows.set(r, &new_row);
+        self.row_pool.push(new_row);
 
         // Clear the dense scatter and hand the pools back.
         self.restore_elim_pools(rw, comp, rw_touched, queued, touch_mark);
@@ -783,7 +793,7 @@ impl SparseLu {
         }
         for (c, (exp, idx)) in expect.iter_mut().zip(self.u_above.iter()).enumerate() {
             exp.sort_unstable();
-            let mut got = idx.clone();
+            let mut got = idx.to_vec();
             got.sort_unstable();
             debug_assert_eq!(
                 &got, exp,
@@ -798,18 +808,7 @@ impl SparseLu {
         for &(c, _) in old_row.iter() {
             if c != i {
                 if let Ok(pos) = self.u_above[c].binary_search(&i) {
-                    self.u_above[c].remove(pos);
-                }
-            }
-        }
-    }
-
-    /// Add row `i`'s off-diagonal entries to the `u_above` column index.
-    fn index_above(&mut self, i: usize, new_row: &[(usize, f64)]) {
-        for &(c, _) in new_row.iter() {
-            if c != i {
-                if let Err(pos) = self.u_above[c].binary_search(&i) {
-                    self.u_above[c].insert(pos, i);
+                    self.u_above.remove(c, pos);
                 }
             }
         }
@@ -821,18 +820,35 @@ impl SparseLu {
     /// ascending position, so each holder list comes out sorted (the
     /// `unindex_above`/`index_above` binary-search invariant).
     fn rebuild_u_above(&mut self) {
-        let mut above = std::mem::take(&mut self.u_above);
-        for col in above.iter_mut() {
-            col.clear();
-        }
+        let mut cnt = vec![0usize; self.m];
         for (i, row) in self.u_rows.iter().enumerate() {
             for &(c, _) in row.iter() {
                 if c != i {
-                    above[c].push(i);
+                    cnt[c] += 1;
                 }
             }
         }
-        self.u_above = above;
+        self.u_above.reset_with_caps(&cnt);
+        for (i, row) in self.u_rows.iter().enumerate() {
+            for &(c, _) in row.iter() {
+                if c != i {
+                    self.u_above.push(c, i);
+                }
+            }
+        }
+    }
+}
+
+/// Add row `i`'s off-diagonal entries to the `u_above` column index. A free
+/// function over the index alone, so the row can be borrowed straight out of
+/// `u_rows` while the index is updated.
+fn index_above(u_above: &mut RowStore<usize>, i: usize, new_row: &[(usize, f64)]) {
+    for &(c, _) in new_row.iter() {
+        if c != i {
+            if let Err(pos) = u_above[c].binary_search(&i) {
+                u_above.insert(c, pos, i);
+            }
+        }
     }
 }
 
@@ -915,38 +931,39 @@ fn get_col(row: &[(usize, f64)], c: usize) -> Option<f64> {
 
 /// Remove off-diagonal column `c` from a diagonal-first row, if present. Never
 /// removes the diagonal (`row[0]`).
-fn remove_offdiag(row: &mut Vec<(usize, f64)>, c: usize) {
+fn remove_offdiag(u: &mut RowStore<(usize, f64)>, i: usize, c: usize) {
+    let row = &u[i];
     if row.len() <= 1 {
         return;
     }
     if let Ok(pos) = row[1..].binary_search_by_key(&c, |&(col, _)| col) {
-        row.remove(1 + pos);
+        u.remove(i, 1 + pos);
     }
 }
 
-/// Insert/replace off-diagonal column `c` = `v` in a diagonal-first row (the tail
-/// `row[1..]` stays column-sorted); remove it if `v == 0`. `c` must not be the
-/// row's own diagonal column.
-fn insert_offdiag(row: &mut Vec<(usize, f64)>, c: usize, v: f64) {
+/// Insert/replace off-diagonal column `c` = `v` in diagonal-first row `i`
+/// (the tail `row[1..]` stays column-sorted); remove it if `v == 0`. `c` must
+/// not be the row's own diagonal column.
+fn insert_offdiag(u: &mut RowStore<(usize, f64)>, i: usize, c: usize, v: f64) {
     // Empty row (no diagonal) should not occur for a valid pivot position, but be
     // defensive: fall back to a plain insert.
-    if row.is_empty() {
+    if u[i].is_empty() {
         if v != 0.0 {
-            row.push((c, v));
+            u.push(i, (c, v));
         }
         return;
     }
-    match row[1..].binary_search_by_key(&c, |&(col, _)| col) {
+    match u[i][1..].binary_search_by_key(&c, |&(col, _)| col) {
         Ok(pos) => {
             if v != 0.0 {
-                row[1 + pos].1 = v;
+                u[i][1 + pos].1 = v;
             } else {
-                row.remove(1 + pos);
+                u.remove(i, 1 + pos);
             }
         }
         Err(pos) => {
             if v != 0.0 {
-                row.insert(1 + pos, (c, v));
+                u.insert(i, 1 + pos, (c, v));
             }
         }
     }
@@ -1224,17 +1241,19 @@ mod tests {
     #[test]
     fn diagonal_first_row_helpers() {
         // Row for position 5: diagonal at column 5, off-diagonals at 2 and 8.
-        let mut row = vec![(5usize, 3.0)];
-        super::insert_offdiag(&mut row, 8, 7.0);
-        super::insert_offdiag(&mut row, 2, -1.0);
-        assert_eq!(super::get_col(&row, 5), Some(3.0)); // diagonal
-        assert_eq!(super::get_col(&row, 2), Some(-1.0)); // below diagonal column
-        assert_eq!(super::get_col(&row, 8), Some(7.0));
-        assert_eq!(super::get_col(&row, 4), None);
+        let mut u: super::RowStore<(usize, f64)> = super::RowStore::default();
+        u.assign_csr(&[0, 1], &mut vec![(5usize, 3.0)]);
+        super::insert_offdiag(&mut u, 0, 8, 7.0);
+        super::insert_offdiag(&mut u, 0, 2, -1.0);
+        let row = &u[0];
+        assert_eq!(super::get_col(row, 5), Some(3.0)); // diagonal
+        assert_eq!(super::get_col(row, 2), Some(-1.0)); // below diagonal column
+        assert_eq!(super::get_col(row, 8), Some(7.0));
+        assert_eq!(super::get_col(row, 4), None);
         assert_eq!(row[0], (5, 3.0), "diagonal stays first");
-        super::remove_offdiag(&mut row, 2);
-        assert_eq!(super::get_col(&row, 2), None);
-        assert_eq!(row[0], (5, 3.0), "diagonal still first after remove");
+        super::remove_offdiag(&mut u, 0, 2);
+        assert_eq!(super::get_col(&u[0], 2), None);
+        assert_eq!(u[0][0], (5, 3.0), "diagonal still first after remove");
     }
 
     use crate::error::FeralError;

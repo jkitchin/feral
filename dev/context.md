@@ -1,149 +1,166 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-20T14:30:21Z
+Generated: 2026-12-20T17:51:17Z
 
 ## Latest Session
-File: dev/sessions/2026-12-20-02.md
+File: dev/sessions/2026-12-20-06.md
 ```
-# Session 2026-12-20-02
+# Session 2026-12-20-06
 
 ## Goal
-Fix the two review points left open in session 2026-12-20-01 before 0.26.1
-ships.
+Issue #232, continued: close the remaining gap between
+`LuPivoting::MarkowitzSuhl` refactorization and HiGHS `HFactor::build`
+after 2026-12-20-05 (piperout ~1.1-1.25x, QPLIB_1157 1.16x).
 
 ## Accomplished
-- The solution vector of the parallel solve is held in relaxed atomics
-  (`SharedF64`), so tasks no longer hold overlapping `&mut` slices.
-- The parent order is checked when the solve workspace is built; a bad tree
-  falls back to the serial driver.
-- Three new tests. Three comments in `factorize.rs` corrected: an empty
-  supernode leaves its children's blocks in the worker's store, harmlessly.
-- `cargo test --workspace --release` with the corpus: 1396 passed, 0 failed,
-  27 ignored. Solve bits and times are unchanged. Race checks and timings are
-  in `dev/research/cb-solve-flat-contribs.md`.
+- 5eeb045: U rows and the column index of U (`u_rows`, `u_above`) are
+  each one packed buffer (`src/lu/row_store.rs`, start/len/cap per row,
+  relocation and compaction) instead of a `Vec` per row. Factor
+  output is written flat (`u_ptr`/`u_ent`) and the remap pass runs over it;
+  the outgoing factor's buffers are reused by the next in-place
+  refactor. Pivots and factors bit-identical (all digests unchanged).
+  Cache-sim (11 refactors): Suhl Ir 264.2M -> 253.3M, LL misses
+  1.93M -> 1.77M; Markowitz LL misses 3.68M -> 2.69M. Piperout median /
+  min ms: Suhl in place 3.31/2.41 -> 2.75/2.32, fresh 4.14/3.25 ->
+  3.08/2.48; Markowitz in place 5.46/4.26 -> 4.33/3.50.
+- 88348b6: scale-is-identity computed once per factor, not per solve;
+  scratch vectors resized, not zeroed, at factor time. Piperout ftran
+  min 58.9-59.4 -> 35.2-36.9 us, btran 63.2-63.4 -> 39.3-40.6 us.
+- 66331c2: MarkowitzSuhl dense tail: once the live kernel holds
+  >= 0.5 d^2 entries (16 <= d <= 2048) it is finished by dense partial
+  pivoting, sparsest column first. QPLIB_1157 in place 4.21-4.38 ->
+  3.30-3.46 ms (HiGHS 3.68-3.83), fill 40,224 -> 41,725. Other real
+  bases do not switch (bit-identical). 3 new tests.
+- Reading A's values once in setup: no gain, reverted (journal 20:10).
+- Tests: `cargo test --release --workspace` 1416 passed, 0 failed,
+  27 ignored.
+
+Results, in place median, interleaved with HiGHS on the same machine:
+
+| basis | MarkowitzSuhl (03) | MarkowitzSuhl (now) | HiGHS |
+|---|---|---|---|
+| piperout-d27 | 2.70 ms | 2.45-2.76 ms | 2.25-2.59 ms |
+| QPLIB_1157 | 4.40 ms | 3.30-3.46 ms | 3.68-3.83 ms |
+
+**Unfavourable:**
+- piperout still 5-10% behind HiGHS. Phase split (ms): setup 0.43,
+  stage1 0.66, kernel 0.74, remapU 0.30, uabove 0.24, rest ~0.3; no
+  single phase carries the gap.
+- QPLIB_1157 fill +3.7% from the dense tail (partial pivoting).
+- `lu_update_alloc_probe` fails under `--features lu-ft-invariant-check`
+  (the checker allocates); it fails identically on 1795fd7. Passes
+  without the feature (10.2 allocs/update).
 
 ## Benchmark Results
-One full-corpus run, accuracy identical to 0.26.0:
+Corpus not linked in this container; the bench does not exercise the LU.
 ```
-dense  inertia 154429/154482, residual 154207/154482, worst 2.46e-1 (POLAK6_0021)
-sparse inertia 154531/154590, residual 154258/154590, worst 2.94e-4 (ERRINBAR_0824)
-dense  small-frontal (<200)     147982     1.41     <= 2.0     PASS
-dense  medium (<500)            152145     1.91     <= 3.0     PASS
-sparse  small-frontal (<200)     153455     1.67     <= 2.0     PASS
-sparse  medium (<500)            153560     1.67     <= 3.0     PASS
-```
-
-## Decisions Made
-- Atomics rather than checking every row index, which cost about 11 ms per
-  refined solve at n = 750,000.
-
-## Abandoned Approaches
-- `cb_schedule_is_sound`, the full row check, for that cost.
-
-## Next Session Should
-1. Recalibrate `MIN_COST_PER_FRONT`.
+KKT summary: 2 matrices (1 dense-eligible n <= 1000, 1 skipped n > 1000, 0 parse-skipped)
 ```
 
 ## Git Status
 ```
-3d2aca9 session: 2026-12-20-01 checkpoint (release 0.26.1 prep)
-5f454ca release: bump feral to 0.26.1
-8e12343 Merge pull request #260 from jkitchin/parallel-slot-stores-num-threads
-a187619 Merge branch 'parallel-solve-local-contribs' into parallel-slot-stores-num-threads
-4d477bc session: 2026-12-19-02 checkpoint (pounce#965, parallel back-solve)
+a08e427 dev logs: renumber this branch's 2026-12-20 sessions after main's
+ee04a49 MinHeap4: iterate children over a slice (clippy 1.100 needless_range_loop)
+e8a9ae4 session: 2026-12-20-04 checkpoint (#232 flat U, solve flag, dense tail)
+66331c2 MarkowitzSuhl: finish a kernel that has filled in with dense elimination
+88348b6 SparseLu: compute scale-is-identity once per factor, not per solve
 ```
 
 ## Test Status
 ```
+test symbolic::tests::schur_symbolic_tail_invariant_reversed_user_order ... ok
+test symbolic::tests::schur_symbolic_tail_invariant_user_order ... ok
+test symbolic::tests::symbolic_factorize_amf_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_auto_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_default_uses_amf_for_small_matrices ... ok
+test symbolic::tests::symbolic_factorize_external_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_kahip_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_metis_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_scotch_produces_valid_perm ... ok
 test symbolic::tests::test_contrib_sizes_nonnegative ... ok
 test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
 test symbolic::tests::autorace_shared_mc64_selection_matches_independent_arms ... ok
-test numeric::solve::tests::cb_run_parallel_matches_serial_across_plans_and_workers ... ok
-test scaling::infnorm::tests::compute_infnorm_on_worker_matches_serial_issue_237 ... ok
-test dense::factor::contrib_layout_tests::packed_contribution_is_the_square_lower_triangle ... ok
-test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
-test numeric::solver::tests::max_factor_bytes_between_the_predictions_runs_sequential_issue_249 ... ok
-test scaling::infnorm::tests::chunked_sweep_matches_serial_bitwise_issue_237 ... ok
-test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
-test numeric::solve::tests::cb_core_profitable_matches_the_plan_gate ... ok
-test numeric::solver::tests::solver_num_threads_sizes_its_own_pool ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
+test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 
-test result: ok. 512 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 2.43s
+test result: ok. 517 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 3.47s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-20-02.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-20-06.md)
 
-One full-corpus run, accuracy identical to 0.26.0:
-dense  inertia 154429/154482, residual 154207/154482, worst 2.46e-1 (POLAK6_0021)
-sparse inertia 154531/154590, residual 154258/154590, worst 2.94e-4 (ERRINBAR_0824)
-dense  small-frontal (<200)     147982     1.41     <= 2.0     PASS
-dense  medium (<500)            152145     1.91     <= 3.0     PASS
-sparse  small-frontal (<200)     153455     1.67     <= 2.0     PASS
-sparse  medium (<500)            153560     1.67     <= 3.0     PASS
+Corpus not linked in this container; the bench does not exercise the LU.
+KKT summary: 2 matrices (1 dense-eligible n <= 1000, 1 skipped n > 1000, 0 parse-skipped)
+  Inertia match: 1/1 (100.0%)
+  Residual pass: 1/1 (100.0%)
+  Worst residual: 1.14e-15 (densecol_kkt_300_0000)
+
+Sparse solver: 2/2 total
+  Inertia match vs MUMPS: 2/2 (100.0%)
+  Residual pass: 2/2 (100.0%)
+  Worst residual: 1.26e-16 (densecol_kkt_300_0000)
+Identical to 2026-12-20-05.
 
 ```
 
 ## Recent Decisions
-of the 2026-11-12 packing decision, not a requirement. The pool's
-`reserve` reuse let a block keep a larger buffer's capacity, which no
-schedule-free bound could cover. The parallel bound is loose (1.7× on AMF,
-3.0× on AMD), so refusing on it would reject jobs that fit. Falling back
-to the bit-exact sequential driver costs only time.
+0.989). tests/lu_markowitz_suhl.rs; tests/lu_refactor_inplace.rs under
+both rules; golden test unchanged. Journal 2026-12-20-01.
 
-**Evidence.** `dev/research/issue-249-memory-gap.md` and journal
-2026-11-24-03. Primal2, sequential: AMF predicted 4.92 vs measured
-4.86 GB (old 3.53); AMD 8.58 vs 8.56 (old 8.30). AMF parallel, 4
-threads: 7.63 → 5.89 GB, wall 69 → 60 s. `tests/issue249_memory_model.rs`: the prediction bounds the
-measured heap peak on grids and a KKT, within 1.03–1.08× sequential and
-1.20–1.25× parallel. Stored terms equal the factors' real buffer lengths.
-`peak_contrib_bytes` keeps its classic square meaning (tried-and-rejected
-2026-11-12).
+## 2026-12-20: MarkowitzSuhl dense tail; packed U storage in SparseLu
 
-## 2026-12-19-02: a one-worker pool runs the sequential drivers; the solve gate constant stays at 64 (pounce#965)
+**Decision.** (1) `LuPivoting::MarkowitzSuhl` switches to dense
+right-looking elimination with partial pivoting by rows once the live
+kernel has d rows, 16 <= d <= 2048, and at least 0.5 d^2 live entries;
+the next pivot column is the sparsest remaining one whose maximum exceeds
+the zero tolerance. (2) `SparseLu` stores U rows and the column index of
+U in `RowStore` (one buffer, start/len/cap per row) instead of
+`Vec<Vec<_>>`.
 
-- **One worker.** When a `Solver`'s pool has one worker, requested or
-  derived, the factorization and the refined solve run their sequential
-  drivers inside `pool.install`. Factors and solutions are bit-identical.
-  Evidence: 479 vs 433 ms and 24 vs 19 ms for the parallel driver on one
-  worker against the sequential one (journal 2026-12-19-01). `install` is
-  kept so that the scaling sweeps see one worker when the caller is itself
-  inside a larger rayon pool. `ran_sequential_for_budget` stays `false`
-  there, since the budget is not the reason.
-- **Solve gate.** The tree-parallel solve no longer takes a shared lock per
-  front, which is what `MIN_COST_PER_FRONT = 64` was calibrated against. The
-  constant is left alone because the only new timings come from a heavily
-  loaded machine. They suggest it is too high
-  (`dev/research/issue-175-cb-solve-gate-overhead.md`, addendum).
+**Why.** (1) QPLIB_1157's kernel reaches 55% density at d = 101; the
+sparse kernel's list and pattern work dominated there. 0.5 was the best
+of a sweep (journal 2026-12-20-01 19:30): in place 4.3 -> 3.3 ms, fill
++3.7%. Partial pivoting satisfies the threshold test for any u <= 1.
+(2) Per-row allocations and scattered rows cost ~25% of LL misses on
+piperout-d27; the flat layout cut in-place refactor 3.31 -> 2.75 ms
+with bit-identical output.
+
+**Consequences.** MarkowitzSuhl pivot order changes on bases that reach
+the switch (it carries no order contract). `Markowitz` is unaffected in
+order and output.
+
+Note (2026-12-20, merge of main into the #232 branch): this branch's
+session checkpoints 2026-12-20-01..04 were renumbered 2026-12-20-03..06
+and its journal 2026-12-20-01.org became 2026-12-20-03.org, because main's
+0.26.1 release sessions had taken those numbers. "Journal 2026-12-20-01"
+in the two entries above means dev/journal/2026-12-20-03.org.
 
 ## Recent Tried-and-Rejected
-  old `clear()+reserve(len)` reuse, a block's capacity is
-  `max(pool capacity, 2·len)` by induction. That is bounded by twice the
-  largest block ever seen, not by twice its own length. The 2× allowance
-  also doubled the frontier term (Primal2 AMD parallel bound 45.5 GB).
-  Replaced by changing the recycle rule (close fit only), which bounds
-  every block by `len + max(len/8, 512)`.
-- **A postorder contribution model that ignored the pool's capacities**
-  (lengths only). It under-predicted Primal2 AMD sequential by 0.5%
-  (9.317 vs 9.364 GB measured), because recycled buffers kept larger
-  capacities.
+  key order, so live candidates are read in place instead of popped and
+  re-pushed; stale keys met by the walk are removed after it. Pivots stay
+  exact: piperout-d27 digest 31399b05c1410d43 and the 40-seed sweep
+  unchanged.
+- Slower: piperout-d27 interleaved 6 x 200, in place median 4.32 -> 6.11 ms,
+  min 3.65 -> 5.37; fresh median 6.63 -> 8.42. callgrind 690M -> 911M Ir
+  (5 reps). B-tree search and node inserts cost ~300 Ir per elimination
+  push, more than the pops they replace. An exact in-place walk needs a
+  structure whose insert is as cheap as a 4-ary heap push.
 
-## 2026-11-24 — issue #249: close-fit-only contribution recycling (PR #251 review)
+## 2026-12-20: MarkowitzSuhl dense tail in kernel column order (issue #232)
 
-- **Recycling a pooled block buffer only when `len ≤ cap ≤ len +
-  max(len/8, 512)`.** Maintainer's A/B (61 parity KKTs, default `Solver`, 4
-  cores): 1.164× geomean refactor time vs main, max 1.70× (SSI_2597), 29/61
-  over 15% slower; 1.019× with main's reuse restored. Not reproduced in the
-  authoring container (0.96–0.98×, identical allocation counts), but
-  replaced by a rule that is main's for blocks under 64 KiB:
-  `RECYCLE_SMALL = 8192` entries and in-place growth for small blocks.
+- First cut of the dense tail took columns in kernel order (the first
+  remaining column with max > ztol) with partial pivoting by rows.
+  QPLIB_1157 (kernel 611, dense from step ~420) fill 40,224 -> 52,630
+  (+31%) switching at density 0.3, 44,702 (+11%) at 0.5, 41,722 (+3.7%)
+  at 0.7; in-place time 4.45 -> 3.19-3.79 ms. Every solve walks the
+  fill, so +11% to +31% was not acceptable. Replaced by taking the
+  remaining column with the fewest live entries (counts kept in the
+  update pass): 41,725 (+3.7%) at 0.5 with the same time gain.
 
 ## Source Files
 ```
@@ -174,7 +191,9 @@ src/lu/dense_matrix.rs
 src/lu/dense_solve.rs
 src/lu/dense_update.rs
 src/lu/markowitz.rs
+src/lu/markowitz_suhl.rs
 src/lu/mod.rs
+src/lu/row_store.rs
 src/lu/scaling.rs
 src/lu/sparse_factor.rs
 src/lu/sparse_hyper.rs
@@ -294,6 +313,7 @@ tests/lu_ft_widebump.rs
 tests/lu_hyper_sparse.rs
 tests/lu_markowitz.rs
 tests/lu_markowitz_golden.rs
+tests/lu_markowitz_suhl.rs
 tests/lu_real_bases.rs
 tests/lu_refactor_inplace.rs
 tests/lu_scaling.rs
@@ -328,7 +348,5 @@ tests/stress_tests.rs
 tests/symbolic_profiler.rs
 tests/task_plan_parity.rs
 tests/threshold_consistency.rs
-tests/tiny_fast_path.rs
-tests/wide_star/mod.rs
-tests/wide_tree_memory.rs
-```
+
+(truncated from 354 lines to 350 line budget)
