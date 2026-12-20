@@ -254,6 +254,17 @@ impl MinHeap4 {
         self.data
     }
 
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Drop every key `keep` rejects and re-heapify, in place.
+    fn retain(&mut self, keep: impl FnMut(&u64) -> bool) {
+        let mut data = std::mem::take(&mut self.data);
+        data.retain(keep);
+        *self = Self::from_vec(data);
+    }
+
     #[inline]
     fn peek(&self) -> Option<u64> {
         self.data.first().copied()
@@ -406,6 +417,7 @@ pub(super) struct MarkowitzWork {
     uvec: Vec<(usize, f64)>,
     upos: Vec<usize>,
     scanned: Vec<usize>,
+    heap_cnt: Vec<u32>,
 }
 
 /// `v` becomes `n` copies of `x`, keeping its allocation.
@@ -464,6 +476,7 @@ pub(super) fn markowitz_factor(
         mut uvec,
         mut upos,
         mut scanned,
+        mut heap_cnt,
     } = std::mem::take(work);
     let m = a.m;
 
@@ -558,6 +571,15 @@ pub(super) fn markowitz_factor(
     cheap_log.clear();
     cheap_log.extend((0..m).map(|j| ckey(ccnt[j], j)));
     row_counts.reset(&rcnt);
+    // `heap_cnt[j]`: entries of column `j` in `cheap` once it is built;
+    // `dead_in_heap`: entries of eliminated columns still in it. Those are
+    // skipped on every pop and a dead column never comes back, so dropping
+    // them changes nothing the search sees. On piperout-d27 they were 22k of
+    // the 22.6k stale pops, each a full sift-down of a ~13k-entry heap
+    // (issue #232); they are now removed in bulk once they are half the
+    // heap, at O(1) amortised each.
+    refill(&mut heap_cnt, m, 0);
+    let mut dead_in_heap = 0usize;
     let mut cheap = MinHeap4::from_vec({
         let mut v = cheap_storage;
         v.clear();
@@ -639,6 +661,9 @@ pub(super) fn markowitz_factor(
             let mut v = std::mem::take(&mut cheap).into_vec();
             v.clear();
             v.extend(cheap_log.drain(..).filter(|&k| alive_c[ckey_col(k)]));
+            for &k in v.iter() {
+                heap_cnt[ckey_col(k)] += 1;
+            }
             cheap = MinHeap4::from_vec(v);
             heaps_built = true;
         }
@@ -655,6 +680,10 @@ pub(super) fn markowitz_factor(
         let mut singular_col: Option<usize> = None;
         scanned.clear();
         let mut examined = 0usize;
+        if fast.is_none() && dead_in_heap > 64 && 2 * dead_in_heap > cheap.len() {
+            cheap.retain(|&k| alive_c[ckey_col(k)]);
+            dead_in_heap = 0;
+        }
         while fast.is_none() {
             let Some(key) = cheap.peek() else {
                 break;
@@ -662,6 +691,10 @@ pub(super) fn markowitz_factor(
             let (c, j) = (ckey_count(key), ckey_col(key));
             if !alive_c[j] || ccnt[j] != c {
                 cheap.pop();
+                heap_cnt[j] -= 1;
+                if !alive_c[j] {
+                    dead_in_heap -= 1;
+                }
                 continue;
             }
             if let Some((bc, _, _, _)) = best {
@@ -670,6 +703,7 @@ pub(super) fn markowitz_factor(
                 }
             }
             cheap.pop();
+            heap_cnt[j] -= 1;
             // A column with several live copies is scanned once per copy and
             // each scan counts against `max_search`: see the heap comment above
             // for why that is kept.
@@ -710,6 +744,7 @@ pub(super) fn markowitz_factor(
         for &j in scanned.iter() {
             if alive_c[j] {
                 cheap.push(ckey(ccnt[j], j));
+                heap_cnt[j] += 1;
             }
         }
 
@@ -743,6 +778,7 @@ pub(super) fn markowitz_factor(
                                 // Reached only with no fast pivot, so the
                                 // heaps are built.
                                 cheap.push(ckey(ccnt[col], col));
+                                heap_cnt[col] += 1;
                                 row_counts.set(row, rcnt[row]);
                             }
                         }
@@ -786,6 +822,9 @@ pub(super) fn markowitz_factor(
         alive_r[pi] = false;
         row_counts.remove(pi);
         alive_c[pj] = false;
+        if heaps_built {
+            dead_in_heap += heap_cnt[pj] as usize;
+        }
         perm.push(pi);
         qcol.push(pj);
 
@@ -891,6 +930,7 @@ pub(super) fn markowitz_factor(
             // reported singular.
             if heaps_built {
                 cheap.push(ckey(ccnt[j], j));
+                heap_cnt[j] += 1;
             } else {
                 cheap_log.push(ckey(ccnt[j], j));
             }
@@ -936,6 +976,7 @@ pub(super) fn markowitz_factor(
         uvec,
         upos,
         scanned,
+        heap_cnt,
     };
 
     Ok(MarkowitzFactor {

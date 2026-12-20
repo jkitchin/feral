@@ -65,3 +65,16 @@ median 6.25 / min 5.35 ms, branch 5.31 / 4.67; HiGHS HFactor::build
 2.35 / 2.08 in the same window. Fresh median flat (7.84 vs 7.96), min
 6.18 -> 5.65. cargo test --release --workspace: 1393 passed, 0 failed,
 27 ignored. ~2.2x to HiGHS remains; next levers in the session file.
+
+* 15:05 :issue-232:heap:
+Stale pops split by cause (temporary counters): piperout-d27 22,066 of
+22,622 stale pops are entries of eliminated columns, 556 count changes;
+heap max 19,665 entries, mean 13,307 at pop. Synthetic seeds: ~1,440
+dead of ~1,950. Dead entries can never become live (a dead column never
+returns) and the search only skips them, so removing them is exact.
+Now: per-column entry counts (heap_cnt), dead_in_heap += heap_cnt[pj]
+at each elimination, and when dead entries exceed half the heap (and
+64) retain+heapify. Digests identical on piperout-d27, 3 seeds and the
+40-seed sweep. callgrind 832.9M -> 737.8M Ir. Interleaved 8 x 150:
+in place median 4.96 -> 4.57, min 4.50 -> 4.18 ms; fresh median 6.72 ->
+6.12, min 5.35 -> 5.13.
