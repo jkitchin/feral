@@ -8541,6 +8541,59 @@ measured heap peak on grids and a KKT, within 1.03–1.08× sequential and
   loaded machine. They suggest it is too high
   (`dev/research/issue-175-cb-solve-gate-overhead.md`, addendum).
 
+## 2026-12-20 — A second Markowitz rule, `LuPivoting::MarkowitzSuhl`, with no pivot-order contract (issue #232)
+
+**Decision.** `LuPivoting` gains `MarkowitzSuhl`: the same threshold test,
+cost, search budget, zero tolerance, singular handling and `SparseLu`
+output as `Markowitz`, organised as Suhl and Suhl (1990) do for LP bases
+(count-only triangular peel on the input, then a kernel searched through
+count linked lists). Its pivot order is explicitly not a compatibility
+promise and may change between releases. `Markowitz` stays the default
+and keeps its 0.22 order (2026-11-13 entry, pounce). Both share
+`assemble_into`, so the in-place refactor equals a fresh factor under
+either rule. `LuPivoting::is_markowitz()` is the dispatch test.
+
+**Why.** The 0.22 order ties `Markowitz` to a lazy count heap and per-entry
+list mutation; the gap to HiGHS `HFactor::build` was spread over every
+phase of that layout (~43M vs 15.9M Ir per factorization on
+piperout-d27). discopt's simplex needs refactorization speed, not that
+order. Decided with the maintainer; the alternative, changing
+`Markowitz` itself, would break pounce's contract.
+
+**Evidence.** piperout-d27 in place median 4.22 -> 2.70 ms (HiGHS
+2.14-2.43 in the same window); QPLIB_1157 8.14 -> 4.40 ms (HiGHS 3.79),
+fill 51,254 -> 40,224; fill lower on all 40 synthetic bases (geomean
+0.989). tests/lu_markowitz_suhl.rs; tests/lu_refactor_inplace.rs under
+both rules; golden test unchanged. Journal 2026-12-20-01.
+
+## 2026-12-20: MarkowitzSuhl dense tail; packed U storage in SparseLu
+
+**Decision.** (1) `LuPivoting::MarkowitzSuhl` switches to dense
+right-looking elimination with partial pivoting by rows once the live
+kernel has d rows, 16 <= d <= 2048, and at least 0.5 d^2 live entries;
+the next pivot column is the sparsest remaining one whose maximum exceeds
+the zero tolerance. (2) `SparseLu` stores U rows and the column index of
+U in `RowStore` (one buffer, start/len/cap per row) instead of
+`Vec<Vec<_>>`.
+
+**Why.** (1) QPLIB_1157's kernel reaches 55% density at d = 101; the
+sparse kernel's list and pattern work dominated there. 0.5 was the best
+of a sweep (journal 2026-12-20-01 19:30): in place 4.3 -> 3.3 ms, fill
++3.7%. Partial pivoting satisfies the threshold test for any u <= 1.
+(2) Per-row allocations and scattered rows cost ~25% of LL misses on
+piperout-d27; the flat layout cut in-place refactor 3.31 -> 2.75 ms
+with bit-identical output.
+
+**Consequences.** MarkowitzSuhl pivot order changes on bases that reach
+the switch (it carries no order contract). `Markowitz` is unaffected in
+order and output.
+
+Note (2026-12-20, merge of main into the #232 branch): this branch's
+session checkpoints 2026-12-20-01..04 were renumbered 2026-12-20-03..06
+and its journal 2026-12-20-01.org became 2026-12-20-03.org, because main's
+0.26.1 release sessions had taken those numbers. "Journal 2026-12-20-01"
+in the two entries above means dev/journal/2026-12-20-03.org.
+
 ## 2026-12-20: refuse a non-finite scaled matrix (#262)
 
 - `compute_scaling_with_cache` returns `InvalidInput` when a non-Identity

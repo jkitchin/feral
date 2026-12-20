@@ -1,85 +1,337 @@
-#+TITLE: Session 2026-12-20-03
-#+DATE: 2026-12-20
+#+TITLE: Session 2026-12-20-01 journal
 
-* Issue #262: reused MC64 scaling overflows on a formerly-zero diagonal :mc64:scaling:correctness:
-- Reproduced with the 2x2 from the issue as an integration test
-  (tests/issue262_mc64_reuse_overflow.rs). Before the fix, release build:
-  =reuse=true: x2 = -0 (expected -1e-3)=. Oracle by hand:
-  x2 = 1/(-1000 - 1e-306) = -1e-3, x1 = 1e-156.
-- Cause as reported: =scaled_dominance_stats= aggregates over qualifying rows
-  only, so a row whose diagonal was zero at baseline is never checked, and its
-  MC64 factor (about 1e153 here) is unconstrained. -1000 * 1e306 = -inf.
-- Fix: the same sweep now records whether every stored scaled entry is finite
-  (all rows); =mc64_value_bound_passes= rejects when one is not. No extra pass.
-  Auto reaches the same cache after pinning, so it is covered too.
-- First version used =!(v < INFINITY)=; clippy rejects it
-  (neg_cmp_op_on_partial_ord). Replaced by =!v.is_finite()=.
-- Not covered: a finite but near-overflow scaled matrix. The issue's 342-pair
-  sweep found wrong answers only in the 3 overflow cases.
+* 13:35 :issue-232:lu:markowitz:benchmark:
+Real piperout-d27 basis100 fetched from discopt commit b155b355
+(docs/dev/data/highs-parity/rootgap/factor_bench/). HiGHS 1.15.1 built
+here (Release, static), issue's hfactor_bench.cpp: HFactor::build median
+2.46 / 2.59 / 2.46 ms (min 2.25-2.33) over three runs. feral HEAD
+(8e12343), examples/lu_markowitz_triangular, 300 reps: fresh median
+6.7 ms, in place 5.3 ms, digest 31399b05c1410d43. Gap on one machine:
+2.2x in place, 2.7x fresh. discopt already calls refactor_markowitz
+(linsolve.rs on its branch), so in-place is the number that matters.
+The VM is noisy (medians move by 20-30% between runs); comparisons below
+use min over interleaved runs.
 
-* Adjacent weaknesses probed :scaling:correctness:
-- Release build, one-off probe (not committed):
-  - =External([1, 1e160])= on diag(1, -1000): =Success=, x = [0, -0];
-    correct is [0, -1e-3]. Same class as #262: user scaling is checked
-    for length only, never for finiteness of s or of D*A*D.
-  - =External([1, NaN])=: =Success=, x = [NaN, NaN].
-  - Identity scaling, [[1e-10, 1e300], [1e300, 1]]: inertia (1,1) and
-    x = [1e-300, 1e-300], both correct (2x2 pivot). Not a bug.
-- InfNorm reuse (#237) is safe against overflow: =rows_within_ratio=
-  bounds every row max above, so an inf entry rejects.
-- Root of the class: the finite-front invariant in =dense/factor.rs= is a
-  =debug_assert=. Input is scanned for non-finite values (Step 0 in
-  =Solver::factor=), but the scaled matrix is not. Left for a follow-up.
+* 13:45 :issue-232:profile:
+Temporary phase timers (removed before commit), in place, min of 300:
+setup 0.64 ms, singleton peel 1.43, kernel (1542 steps) 1.69,
+post-processing (remap, sort U, assemble) 0.89. Kernel search is 1.5 of
+the kernel's 2.1 ms (timer-inflated): 31 844 heap pops, 22 622 of them
+stale, 9 222 examined. callgrind's memset share (7.6% Ir) is rep stosb
+counted per byte: ~2 MB zeroed per call, not a real hotspot.
 
-* Follow-up: release-mode finiteness check on D*A*D :scaling:correctness:
-- User asked to fix the External route and add the general check.
-- =compute_scaling_with_cache= now validates every non-Identity result:
-  each factor finite and nonzero, each stored D*A*D entry finite, else
-  =InvalidInput= naming the strategy and the entry. Every factor path goes
-  through it, so the cache, fresh MC64, InfNorm, Auto and External are all
-  covered. A refusal, not a fallback to identity: the dense invariant
-  already panics in debug, and no test-suite matrix trips it.
-- tests/issue262_scaled_matrix_finite.rs: 4 failed before (all returned
-  Success), 5 pass after. Full suite 1104 passed, 0 failed.
-- Cost, n=250,000 2D Laplacian, nnz=749,000, 6 timed runs, load 2.1:
-  scaling+check 2.55 +- 0.13 ms vs factor 268.6 +- 27.7 ms (0.95%),
-  an upper bound since it includes cloning the vector.
-- Remaining: assembly sums of finite scaled entries can still overflow in
-  principle; not checked in release.
+* 13:55 :issue-232:heap:
+4-ary min-heap (MinHeap4) replaces BinaryHeap<Reverse<u64>>. Pop sequence
+is determined by the multiset for totally ordered keys, so the search is
+unchanged; digest 31399b05c1410d43 and all three synthetic seeds identical.
+Min of 6 interleaved runs x 200 reps: fresh 6.09 -> 5.83 ms, in place
+5.10 -> 4.77 ms. Instruction count goes UP (callgrind, 5 reps: 749M ->
+863M Ir); the gain is fewer levels / cache misses. Unit test against
+std BinaryHeap as oracle.
+Reverse-order U-row pool push (so pivot k reuses row k's buffer): no
+measurable change (in place 4.77 vs 4.76), reverted.
 
-* Final layer: overflow inside the arithmetic itself :correctness:overflow:
-- User asked to fix the remaining gap "as robustly and thoroughly as you can".
-- Probe (release): s*[[1,0,1],[0,1,1],[1,1,-1]], s=1e308, Identity:
-  =Success=, D3=-inf, x=[0.5,0.5,0] (exact [0.25]*3). Auto/InfNorm/MC64
-  correct. Two probe bugs of my own on the way, both rhs overflows
-  (2.0*1e308, then s*199/4 evaluated left to right); the new rhs check
-  would have refused both.
-- Hang check: dense random +-1.7e308, n=10..600, Identity: no hang (<20 ms),
-  but n<=200 =Success= with 10-220 non-finite factor entries and inertia
-  (1,n-1,0); n=600 =InvalidInput= from the 2x2 classifier.
-- Other public entries probed: dense =solve= Ok([1,inf]) and Ok(NaN) for NaN
-  rhs; LU ftran/btran Ok with inf/NaN (dense ftran turned exact x1=1 into
-  NaN); LU factor of an overflowing basis Ok, then ftran =SingularBasis=.
-- Fix in three layers (decisions.md 2026-12-20). The front check replaced
-  the =debug_assert= in the in-place kernel: in a debug build the Schur
-  overflow test panicked there before the change.
-- Tests: tests/issue262_nonfinite_factor_solve.rs (8),
-  tests/issue262_dense_lu_schur_overflow.rs (7), unit test for the dense
-  factor check. Baseline with only the error variant: 5 of 7 and 7 of 8
-  fail; the 2+1 passing are correctness controls.
+* 14:00 :issue-232:rejected:singleton-peel:
+Deferred column removals in the singleton phase (replay pending removals
+per column in pivot-step order, swap_remove semantics, U values from a
+row-wise copy). Digests identical (31399b05c1410d43 + 3 seeds) but no
+gain: Ir 863M -> 902M; in-place min 4.94 -> 5.15 ms, fresh 6.00 -> 6.10.
+The 561k "scanned entries" figure that motivated it summed whole column
+lengths; position() stops at the match on contiguous data. Lesson: count
+work the way the code does it before building on the count. Recorded in
+tried-and-rejected.md; reverted.
 
-* Overhead of the arithmetic checks :performance:overflow:
-- Interleaved end-to-end A/B, base worktree at cfbf9b3 vs new, markers
-  verified (has_262_marker false/true), 6 rounds: lap3_20 factor
-  40.2+-1.7 vs 44.7+-2.9 ms (+11%), kkt_banded_150 32.1+-1.9 vs 35.6+-2.7
-  (+11%); lap2_300 and an LU m=3000 basis within noise.
-- Attribution via toggles, 10 rounds x 20 reps: too noisy to split
-  (sd 4-9 ms); all-on vs all-off +5.3% and +8.2%.
-- Direct timing with Instant inside each check (instrumentation removed
-  afterwards; grep for ZZ_ empty): front check 2.8-3.8%, factor scan
-  1.4-5.6%, D.A.D 0-0.5%; total 4.3-9.9% of factor time on lap2_300,
-  lap3_20, lap3_30, kkt_banded_150. A real regression, recorded in the
-  session file. Not optimized this session; the fused per-front scan is
-  the next step.
-- An LU m=20000 random basis in the first harness ran >10 min: cubic
-  fill-in, base and new matched at m<=4000, so not a hang.
+* 14:10 :issue-232:assemble:
+Post-processing walked the 17k separately allocated U rows four times
+(remap+sort 0.26 ms, u_above count + fill 0.33, max|U| 0.18; min of 300,
+temporary timers). The Markowitz path now gathers the u_above counts and
+max|U| in its remap/sort pass and hands them to assemble_into (UStats);
+other callers compute them in one fused pass instead of two. max over
+|v| is order-independent, counts exact: digests identical. Interleaved
+6 x 200: in place min 4.95 -> 4.65 ms, fresh 5.90 -> 6.00 (noise);
+Ir 863.2M -> 852.6M. All 16 tests/lu_* and lib lu:: tests pass.
+
+* 14:20 :issue-232:setup:
+Column lists are now a straight copy of the input (Lists::reset_filled)
+instead of a zero-filled buffer plus one push per entry. Digests
+identical. callgrind 852.6M -> 832.9M Ir. Wall clock is at the noise
+floor here: two interleaved runs gave in-place min 4.99 -> 5.42 ms and
+then 4.97 -> 4.69 ms (10 x 150), so this VM's run-to-run noise on the
+min is about +-0.3 ms; Ir is the evidence for changes this size.
+
+* 14:45 :issue-232:benchmark:checkpoint:
+Final interleaved (10 x 150), piperout-d27, in place: base 8e12343
+median 6.25 / min 5.35 ms, branch 5.31 / 4.67; HiGHS HFactor::build
+2.35 / 2.08 in the same window. Fresh median flat (7.84 vs 7.96), min
+6.18 -> 5.65. cargo test --release --workspace: 1393 passed, 0 failed,
+27 ignored. ~2.2x to HiGHS remains; next levers in the session file.
+
+* 15:05 :issue-232:heap:
+Stale pops split by cause (temporary counters): piperout-d27 22,066 of
+22,622 stale pops are entries of eliminated columns, 556 count changes;
+heap max 19,665 entries, mean 13,307 at pop. Synthetic seeds: ~1,440
+dead of ~1,950. Dead entries can never become live (a dead column never
+returns) and the search only skips them, so removing them is exact.
+Now: per-column entry counts (heap_cnt), dead_in_heap += heap_cnt[pj]
+at each elimination, and when dead entries exceed half the heap (and
+64) retain+heapify. Digests identical on piperout-d27, 3 seeds and the
+40-seed sweep. callgrind 832.9M -> 737.8M Ir. Interleaved 8 x 150:
+in place median 4.96 -> 4.57, min 4.50 -> 4.18 ms; fresh median 6.72 ->
+6.12, min 5.35 -> 5.13.
+
+* 15:40 :issue-232:profile:gather:
+Per-line profile via callgrind --dump-instr + addr2line -i (outermost
+markowitz.rs frame; script in scratchpad). Hot lines in
+markowitz_factor: live heap pop 12.6%, gather's position search in the
+column 11.3%, row-list build in setup 5.9%, stale pop 4.0%, swap_remove
+2.8%, heap push 2.4%.
+Change: column entries carry the slot of their record in the row list
+(CEnt {row, rslot, val}, still 16 bytes) and row records carry the
+entry's position in the column ((u32, u32)). swap_remove updates the moved
+entry's record; fill pushes write both. The gather reads cols[j][cpos]
+and checks the row; a stale record (entry removed by cancellation) fails
+the check and falls back to the search. A column holds each row at most
+once, so the result is the search's. Digests identical (piperout-d27, 3
+seeds, 40-seed sweep). Ir only 737.8M -> 728.3M, but wall clock moved:
+in place median 4.38 -> 3.92 / 4.93 -> 4.26 ms, min 4.17 -> 3.65 /
+4.10 -> 3.56 (two 8 x 150 runs, opposite order). The search cost was
+cache misses reading whole columns, not instructions. This also explains
+the rejected deferred-removal attempt: it removed the same search but
+added flush passes over the same columns.
+
+* 16:20 :issue-232:setup:cache:
+callgrind --cache-sim per line (addr2line attribution): setup's two row
+scatters (rfill increments in the column copy, then row_cols.push through
+three header arrays) were ~40% of the elimination's simulated D1 misses;
+the gather ~20%. Merged into one pass: row records written at
+start[i] + rfill[i] directly (Lists::reset_full replaces reset_filled;
+reset now test-only as the oracle). Digests identical (piperout-d27, 3
+seeds, 40-seed sweep). Ir 729.3M -> 707.1M. Wall clock flat: in place
+median 3.94 -> 3.90 and 4.22 -> 3.98 ms, min 3.62 -> 3.57 / 3.68 ->
+3.69. Simulated L1 misses that hit L2 are cheap on this VM; the
+simulator overstates them.
+
+* 16:50 :issue-232:heap:
+Live heap pop was the hottest line (13.7% of elimination Ir, ~480 Ir
+per pop): the heap keeps old larger counts of live columns (a fill can
+revive them, so they cannot be dropped). CountBuckets: one MinHeap4 per
+count; keys order by count first, so the lowest non-empty bucket's min is
+the global min and the pop sequence is the single heap's. Unit test vs
+BinaryHeap with push/pop/retain. Digests identical (piperout-d27, 3
+seeds, 40 seeds). Ir 707.1M -> 690.0M; in place median 4.84 -> 4.72,
+min 3.80 -> 3.68 ms (8 x 150, VM busier than earlier runs).
+
+* 17:10 :issue-232:rejected:u-storage:
+Flat U staging buffer in the elimination (sequential remap/sort, one copy
+into pooled Vec rows): digests identical, Ir +20M, in place flat (3.89 ->
+3.96 median, 12 x 150), fresh worse (5.47 -> 5.79). Rejected; recorded in
+tried-and-rejected.md.
+
+* 17:40 :issue-232:inline:rejected:
+#[inline(always)] on col_swap_remove / col_push: digests identical
+(piperout-d27, 40 seeds), Ir 690.0M -> 688.7M (-0.2%), wall clock within
+noise (in place median 4.65 vs 4.98 ms, the wrong way). Not committed;
+too small to record in tried-and-rejected.
+
+* 17:55 :issue-232:benchmark:
+Session close. cargo test --release --workspace: 1394 passed, 0 failed,
+27 ignored. Final 8 x 200 interleaved, base 8e12343 vs head 944abb8:
+in place median 5.54 -> 4.28 ms, min 4.96 -> 3.63; fresh median 7.61 ->
+6.03, min 5.99 -> 4.77. HiGHS HFactor::build same window: median 2.10 /
+2.12 / 2.47, min 2.06 ms. Gap in place: ~2.0x on median, ~1.76x on min.
+Ir 749.5M (base) -> 690.0M.
+
+* 18:30 :issue-232:discopt:refactor-policy:highs:
+Stepped back from line-level tuning. Per factorization, callgrind: feral
+~40M Ir (markowitz_into, 14 calls = 601.6M) vs HiGHS HFactor::build
+15.9M Ir (795.6M / 50 builds; its setup, 5.3M per build, is outside the
+timed region). HiGHS split: buildSimple 10.0M, buildKernel 2.7M,
+buildFinish 3.3M. feral's kernel phase (1,543 pivots after the heap is
+built) measured with temporary counters: only ~20.5k entries scanned by
+the search and ~20.5k walked by updates, yet search 0.74 ms, elimination
+0.50 ms, heap build 0.16 ms. The cost is per-pivot overhead (heap pop +
+re-push of every examined column), not arithmetic.
+Bigger lever, outside the factor: discopt's dual simplex refactors every
+48 FT updates unconditionally (dual.rs refac_interval_default, 48).
+HiGHS refactors only when its synthetic solve-cost clock since the last
+build exceeds the build's own cost, with a minimum of 50 updates and a
+limit of 5000 (HEkk::updateFactor, kSyntheticTickReinversionMinUpdateCount
+= 50, simplex_update_limit default 5000). discopt's own doc on
+refac_interval_default reports FtUpdate 1.9% vs LuNumeric 72.6% of LP wall
+over 19 LPs, and that the work-budget gate never fires because the cap
+of 48 trips first. Even matching HiGHS's factor speed exactly would save
+~half the refactor time; refactoring less often scales the whole 7 s.
+The basis is 76% slack columns (13,217 of 17,470 have one entry).
+
+* 19:10 :issue-232:rejected:search:
+Ordered-map (BTreeMap) walk of the column-count multiset instead of
+pop/re-push: digests identical (piperout-d27 + 40 seeds), so the
+pop/re-push is provably a no-op on the multiset for live entries, but
+in place median 4.32 -> 6.11 ms and 690M -> 911M Ir. Recorded in
+tried-and-rejected.md.
+Per-factor Ir attribution (callgrind --dump-instr, markowitz.rs line
+ranges, 14 factorizations): setup 4.4M, heap structs 4.0M (heap pop line
+alone 2.9M, ~233 Ir per pop), gather 3.9M, search loop 3.2M, update loop
+2.7M, list helpers 2.4M, U/L output 2.0M, heap build 1.0M, stacks 1.0M.
+Heap + search together ~8M of ~31M in markowitz.rs.
+
+* 19:40 :issue-232:discopt:refactor-policy:
+Filed jkitchin/discopt#2705: discopt refactors on a fixed 48 updates
+(dual loop has no other trigger besides FT failure); HiGHS uses a cost
+clock (min 50, max 5000). discopt#1008's 100/200/500 sweep could not run
+past 64 updates: discopt's LinSolver::params() keeps
+LuParams::default(), whose max_updates is 64 (src/lu/mod.rs). Its
+"arms identical above ~100" and 776 FT-fail refactors fit feral's
+UpdateBudget cause, not update degradation. Not measured here.
+
+* 19:45 :issue-232:highs:architecture:
+Per-factorization Ir, feral vs HiGHS on piperout-d27: total ~43M
+(markowitz_into incl. post) vs 15.9M. The gap is spread, about 2-3x in
+each phase: triangular peel + setup ~20M vs buildSimple 10.0M; kernel
+heap/search ~8M vs buildKernel 2.7M; post ~8M vs buildFinish 3.3M. No
+single hot spot; the overhead is representational (back-pointer lists
+mutated per removal, lazy count heap required by the 0.22 pivot-order
+contract, Vec-per-row U). Parity likely needs a HiGHS-style layout
+(count-only triangular pass on static arrays, kernel-only active matrix
+with count linked lists, flat U). The linked-list search cannot
+reproduce the 0.22 heap multiset, so it needs a separate pivot rule or a
+change to decisions.md 2026-11-13 (pounce contract).
+
+* 20:30 :issue-232:markowitz-suhl:decision:
+User chose a separate pivot rule for discopt, leaving `Markowitz` (and
+pounce) on the 0.22 order. Research note
+dev/research/lu-markowitz-suhl-2026-12-20.md, plan
+dev/plans/lu-markowitz-suhl.md. Implemented LuPivoting::MarkowitzSuhl in
+src/lu/markowitz_suhl.rs: count-only triangular peel on the input (column
+singletons, then row singletons with the threshold test), then a kernel
+renumbered 0..nk with count linked lists for rows and columns. Shares
+assemble_into, so in-place == fresh holds by construction (checked:
+tests/lu_refactor_inplace.rs now runs under both rules).
+Tests (tests/lu_markowitz_suhl.rs, 15): reconstruction, |L| <= 1/u,
+solves vs known x and vs the Markowitz factor, singular column 7 as the
+reference reports, PerturbToEps, cancellation dropped, explicit zeros,
+m = 0/1, routing, scaling, FT updates, real bases (fill <= 1.5x ref).
+One test bug found: a random entering column made the basis singular
+(fresh factor fails too; both rules refuse the update identically).
+cargo test --release --workspace: 1409 passed, 0 failed, 27 ignored.
+piperout-d27, 8 x 200 interleaved: Markowitz in place median 4.22 / min
+3.61 ms, MarkowitzSuhl 2.70 / 2.43, fresh 5.97 -> 3.53. HiGHS same
+window: median 2.14-2.43, min 2.06-2.32. Fill 51,945 -> 51,783.
+callgrind per factorization: markowitz_into 43M -> 28.4M Ir; the new
+elimination 20.5M (stage 1 ~7.5M vs HiGHS buildSimple 10.0M, kernel
+~5.5M vs buildKernel 2.7M), shared post ~8M vs buildFinish 3.3M.
+
+* 21:00 :issue-232:markowitz-suhl:benchmark:
+Fill vs Markowitz: 40 synthetic bases lower on all 40 (geomean 0.989,
+range 0.964-0.998); in-place time geomean 0.571x. Real bases (in place
+median, Markowitz -> Suhl, HiGHS): QPLIB_1157 8.14 -> 5.10 ms (fill
+51,254 -> 40,224), HiGHS 3.79; QPLIB_3852 0.161 -> 0.148, HiGHS 0.102;
+bchoco06 0.097 -> 0.061 (fill 2,459 -> 2,464), HiGHS 0.053.
+QPLIB_1157 profile: kernel update loop re-sliced the pool per entry
+(~20% of Ir) plus seen-list bookkeeping (~8%). One slice per column and a
+stamp array instead: output identical (piperout-d27, QPLIB_1157, 40
+seeds); QPLIB_1157 in place 5.16 -> 4.40 ms, piperout flat (2.91 vs
+3.03 median, 2.49 vs 2.42 min; noise).
+
+* 16:15 :issue-232:markowitz-suhl:profile:
+Continued toward HiGHS parity. Interleaved in-place medians (3 rounds):
+piperout 2.48-3.13 ms vs HiGHS 2.18-2.32; QPLIB_1157 4.33-4.42 vs
+3.60-3.92; QPLIB_3852 0.099-0.139 vs 0.092-0.140; bchoco06 0.058-0.063
+vs 0.051-0.068. Small bases are at parity; the gap is on the two large
+ones. Phase timers (temporary, not committed) on piperout in place:
+setup 0.39, stage1 0.67, kernel 0.72, remapU 0.32, uabove 0.19, lrowidx
+0.08, refill 0.06, other ~0.13 ms. QPLIB_1157: kernel 3.37, remapU 0.30,
+remapL 0.19. callgrind note: memset (rep stosb) is counted per byte, so
+its Ir share (11%) overstates its cost. Fresh factor: 172k
+Vec<(usize,f64)> grow_one calls over 14 factors (every U row allocated).
+Next: flat U storage in SparseLu (plan dev/plans/lu-flat-u.md).
+
+* 17:40 :issue-232:lu:flat-u:benchmark:
+SparseLu now stores U and u_above in one buffer each (src/lu/row_store.rs,
+RowStore: per-row start/len/cap, a row that outgrows its slot moves to
+the end, compaction when dead > live slots). Both Markowitz rules write U
+flat (CSR in pivot order) straight into it; the outgoing factor's perm,
+qcol, L and U buffers are reused by the next in-place refactor; rcol/rval,
+perm_inv, qcol_inv and scale_rperm_inv are resized, not zeroed (every slot
+is overwritten); the identity scale is reused. Entry order inside rows is
+unchanged, so arithmetic is identical: digests unchanged on piperout,
+QPLIB_1157, QPLIB_3852, bchoco06 under both rules; 40-seed sweep output
+identical (md5 636cde76... Markowitz, a2ca3655... Suhl).
+Finding on the way: wall time here is memory-bound. callgrind with a 2 MB
+LL (this CPU's L2): in-place Suhl refactor had ~175k L2 misses per call,
+60% of them writes (zeroing, fresh buffers, per-row Vec pushes). After:
+Suhl Ir 264.2M -> 253.3M (11 refactors), LL misses 1.93M -> 1.77M;
+Markowitz Ir 416.7M -> 415.8M, LL misses 3.68M -> 2.69M.
+Interleaved 8 x 200 on piperout (median / min, ms): Suhl in place 3.31 /
+2.41 -> 2.75 / 2.32, fresh 4.14 / 3.25 -> 3.08 / 2.48; Markowitz in place
+5.46 / 4.26 -> 4.33 / 3.50, fresh 8.20 / 5.23 -> 5.50 / 3.93. HiGHS same
+window 2.53-2.86 / 2.28-2.68. A first cut that only flattened U was a
+wash on time (remap still memory-bound); skipping sorts of already-sorted
+rows changed nothing (0.32 ms either way) and was kept as harmless.
+Tests: cargo test --release --workspace 1413 passed, 0 failed; LU tests
+with lu-ft-invariant-check 124 passed. lu_update_alloc_probe fails with
+that feature on both HEAD and this change (the checker itself allocates
+~1566/update); without it, 10.2 allocs/update.
+
+* 18:20 :issue-232:lu:solve:benchmark:
+Solve cost on piperout-d27 (scratch bench: factor with MarkowitzSuhl,
+then ftran of an A column and btran of e_i, 3000 each): ftran ~60 us,
+btran ~65 us, i.e. one refactor (2.5 ms) costs ~40 solves. callgrind:
+SparseLu::ftran/btran called scale.is_identity() on every solve, which
+reads rperm, d_row and d_col in full when the scale is the identity (the
+default, LuScaling::None): 367k of ~1.02M Ir per ftran. Cached as
+SparseLu::scale_identity at assemble time. Also stopped zeroing scratch,
+scratch_b/c/d at factor time (the solves overwrite or take_zeroed them;
+the FT buffers that must stay zero are still refilled). Result, 3 rounds
+(median / min us): ftran 59.7-96.5 / 58.9-59.4 -> 38.6-57.8 / 35.2-36.9;
+btran 65.4-105.1 / 63.2-63.4 -> 46.3-67.0 / 39.3-40.6. Checksums equal.
+Remaining per-solve O(m): ReachWork::seed scans the dense RHS (~122k Ir)
+and one length-m buffer is zeroed (~140 KB) - inherent to the dense-vector
+interface. cargo test --release --workspace: 1413 passed, 0 failed.
+
+* 19:30 :issue-232:markowitz-suhl:dense-tail:benchmark:
+QPLIB_1157 kernel instrumented (scratch copy): nk = 611, density 2.5% at
+the start, 19% at step 420 (d = 191), 55% at d = 101, 100% at d = 11.
+Added a dense tail (plan dev/plans/lu-suhl-dense-tail.md): live entries
+tracked incrementally; at d in [16, 2048] with live >= 0.5 d^2 the live
+block goes to a column-major buffer and is eliminated right-looking,
+partial pivoting by rows, sparsest remaining column first, singular rule
+as the sparse kernel's. Threshold sweep on QPLIB_1157 (fill / in-place
+min ms), kernel-order columns: none 40,224 / 4.45; 0.9 40,440 / 4.07;
+0.7 41,722 / 3.79; 0.5 44,702 / 3.19; 0.3 52,630 / 3.39 (rejected, see
+tried-and-rejected). Sparsest-column order: 0.7 40,531 / 3.80; 0.5
+41,725 / 3.27; 0.4 43,001 / 3.28; 0.3 45,143 / 3.28; 0.2 48,817 / 3.58.
+Chose 0.5. Other bases: piperout, QPLIB_3852, bchoco06 bit-identical
+(no switch); 40 seeds: 30 changed, fill geomean +0.016%, max +0.058%.
+Interleaved 4 rounds x 150, in place median: QPLIB_1157 4.21-4.38 ->
+3.30-3.46 ms, HiGHS 3.68-3.83; piperout unchanged 2.48-2.79 vs HiGHS
+2.33-2.61. Tests: 3 new (dense blocks n = 15..64 incl. the switch
+bound, filling kernels that switch part-way, singular in the dense
+tail; a scratch build printing each switch confirmed every case but
+n = 15 and the 6x6 singular test takes the tail). cargo test --release
+--workspace: 1416 passed, 0 failed.
+
+* 20:10 :issue-232:markowitz-suhl:benchmark:negative:
+Phase profile on piperout after 66331c2, 3 runs x 200 in place (ms):
+setup 0.43-0.46, stage1 0.66-0.69, kernel 0.74-0.75, remapU 0.30-0.31,
+uabove 0.24-0.25, lrowidx 0.08, refill 0.08-0.10, inv/remapL/pool
+~0.1 together. Tried reading A's values once (a_max folded into the
+count pass, slice-zipped loops in count and scatter): setup 0.39-0.41
+before vs 0.43-0.50 after, in place median 2.43 vs 2.47 ms over 6
+interleaved rounds - no gain, reverted. Interleaved with HiGHS, 5 rounds
+x 200: feral in place median 2.45-2.76 (min 2.35-2.61), HiGHS 2.25-2.59
+(min 2.14-2.46), about 5-10% behind. The remaining time is spread over
+memory-bound passes of 0.1-0.7 ms each; no single phase carries the gap.
+
+* 20:40 :ci:clippy:issue-232:
+CI "check" failed on every commit of this branch since 5c82ff0: the
+pre-commit step runs stable clippy 1.100, which flags needless_range_loop
+in MinHeap4::sift_down (src/lu/markowitz.rs:323); local clippy 1.97 does
+not. Because pre-commit fails first, the test jobs were skipped, so CI never
+ran the tests on this branch. Rewrote the loop over a slice with
+enumerate (same first-minimum rule). With clippy 1.100: fmt, clippy -D
+warnings, diagnostics --all-targets, workspace --all-targets all clean.
+cargo test: 1116 passed, 0 failed, 25 ignored; cargo test --examples 2
+passed. Markowitz digests unchanged (piperout 31399b05c1410d43,
+QPLIB_1157 94782c15ef88618e). Lesson: lint with the toolchain CI uses
+(rustup run stable) before pushing.

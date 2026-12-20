@@ -17,6 +17,8 @@ pub mod dense_matrix;
 pub mod dense_solve;
 pub mod dense_update;
 pub(crate) mod markowitz;
+pub(crate) mod markowitz_suhl;
+pub(crate) mod row_store;
 pub mod scaling;
 pub mod sparse_factor;
 pub(crate) mod sparse_hyper;
@@ -108,6 +110,12 @@ pub enum LuScaling {
 ///   `|a_ij| >= markowitz_threshold * max_k |a_kj|`, so the ordering responds
 ///   to the fill the factorization actually creates.
 ///
+/// - [`MarkowitzSuhl`](LuPivoting::MarkowitzSuhl) is the same threshold
+///   rule and cost, organised as Suhl and Suhl (1990) do for LP bases: a
+///   count-only peel of the triangular part, then a kernel searched through
+///   count lists. Faster on near-triangular bases, with a different pivot
+///   order from `Markowitz`.
+///
 /// **`Markowitz` ignores the `symbolic` argument**, because it does not use a
 /// precomputed column order. Code that compares orderings must therefore pin
 /// `GilbertPeierls` explicitly, and [`SparseLu::used_markowitz`] reports which
@@ -117,7 +125,32 @@ pub enum LuPivoting {
     /// Caller-supplied column order (AMD/METIS/AMF/...) + partial pivoting.
     GilbertPeierls,
     /// Threshold-Markowitz: the column order is chosen during factorization.
+    ///
+    /// Its pivot order is held bit-identical to 0.22 (pounce's active-set QP
+    /// uses this factorization as a rank-reveal probe), which is what keeps
+    /// its search on a lazy heap.
     Markowitz,
+    /// Threshold-Markowitz in the Suhl-Suhl layout (issue #232): column and
+    /// row singletons peeled by counts on the input, then the remaining
+    /// kernel factored with the rows and columns in linked lists by count.
+    ///
+    /// Same threshold test (`markowitz_threshold`), cost
+    /// `(r_i - 1)(c_j - 1)`, search budget (`markowitz_max_search`, here
+    /// counting rows and columns), zero tolerance and singular handling as
+    /// [`LuPivoting::Markowitz`], and the same `SparseLu` output. The search
+    /// order and tie-breaks differ, so the pivot order and fill differ.
+    /// **Its pivot order carries no compatibility promise**: it may change
+    /// between releases. Use it where refactorization speed matters (simplex
+    /// bases); keep `Markowitz` where the pivot sequence itself is relied on.
+    MarkowitzSuhl,
+}
+
+impl LuPivoting {
+    /// Whether this rule chooses its pivots during the factorization
+    /// (either Markowitz rule), and so ignores a `SparseLuSymbolic` order.
+    pub fn is_markowitz(self) -> bool {
+        matches!(self, LuPivoting::Markowitz | LuPivoting::MarkowitzSuhl)
+    }
 }
 
 /// Tuning parameters for the LU factorization and its updates.

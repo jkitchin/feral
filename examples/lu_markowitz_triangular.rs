@@ -18,7 +18,7 @@
 //! (`reps = 0`: digest and fill only; `FERAL_SEEDS=n`: n synthetic bases).
 
 use feral::lu::sparse_matrix::SparseColMatrix;
-use feral::lu::{LuParams, SparseLu};
+use feral::lu::{LuParams, LuPivoting, SparseLu};
 use std::time::Instant;
 
 struct Rng(u64);
@@ -167,7 +167,15 @@ fn digest(lu: &mut SparseLu) -> u64 {
 }
 
 fn run(name: &str, a: &SparseColMatrix, reps: usize) {
-    let params = LuParams::default();
+    // `FERAL_LU_RULE=suhl` times `LuPivoting::MarkowitzSuhl`; default is
+    // the 0.22 `Markowitz` rule.
+    let params = match std::env::var("FERAL_LU_RULE").as_deref() {
+        Ok("suhl") => LuParams {
+            pivoting: LuPivoting::MarkowitzSuhl,
+            ..LuParams::default()
+        },
+        _ => LuParams::default(),
+    };
     let mut lu = SparseLu::factor_markowitz(a, params.clone()).expect("factor");
     let d = digest(&mut lu);
 

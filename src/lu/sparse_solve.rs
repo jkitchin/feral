@@ -203,7 +203,7 @@ impl SparseLu {
     fn ftran_unchecked(&mut self, rhs: &mut [f64]) -> Result<(), FeralError> {
         let m = self.m;
         check_len(rhs.len(), m)?;
-        if self.scale.is_identity() {
+        if self.scale_identity {
             return self.ftran_core(rhs);
         }
         let mut bt = take_zeroed(&mut self.scratch_b, m);
@@ -231,7 +231,7 @@ impl SparseLu {
     fn btran_unchecked(&mut self, rhs: &mut [f64]) -> Result<(), FeralError> {
         let m = self.m;
         check_len(rhs.len(), m)?;
-        if self.scale.is_identity() {
+        if self.scale_identity {
             return self.btran_core(rhs);
         }
         let mut bt = take_zeroed(&mut self.scratch_b, m);

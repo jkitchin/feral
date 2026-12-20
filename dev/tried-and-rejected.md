@@ -6463,3 +6463,54 @@ gate it on a golden pivot test, not on fill.
   authoring container (0.96–0.98×, identical allocation counts), but
   replaced by a rule that is main's for blocks under 64 KiB:
   `RECYCLE_SMALL = 8192` entries and in-place growth for small blocks.
+
+## 2026-12-20 — issue #232: deferred column removals in the singleton peel
+
+- **Leaving the pivot row's removals from other columns pending during the
+  singleton phase**, taking U-row values from a row-wise copy of the input,
+  and replaying each column's removals (in pivot-step order, swap_remove
+  semantics, via a row-to-position map) when the column is next read or
+  when the heaps are built. Correct: digests identical on piperout-d27
+  (31399b05c1410d43) and three synthetic seeds. Not faster: callgrind
+  863M -> 902M Ir (5 reps), in-place min 4.94 -> 5.15 ms, fresh 6.00 ->
+  6.10 ms (interleaved, 6 x 200 reps). The motivating count (561k column
+  entries "scanned" by the gather's position search) summed full column
+  lengths; the search stops at the match and reads contiguous memory, so
+  it was a few percent of the peel, less than the flushes, the extra
+  `row_val0` array and the per-step checks cost. Diff kept out of tree.
+
+## 2026-12-20 — issue #232: flat U buffer inside the Markowitz elimination
+
+- **Writing U rows back to back in one buffer during the elimination**, then
+  remapping/sorting/gathering stats sequentially and copying each row into a
+  recycled `Vec` once. Digests identical (piperout-d27, 3 seeds, 40-seed
+  sweep). Not faster: callgrind 690.0M -> 710.4M Ir (the extra copy);
+  piperout-d27 interleaved 12 x 150: in-place median 3.89 -> 3.96 ms, min
+  3.63 -> 3.67; fresh median 5.47 -> 5.79, min 4.78 -> 5.08. The per-row
+  buffers are touched once either way; the gain from sequential remap did
+  not cover the copy. A real gain here needs `SparseLu` itself to store U
+  flat (FT update, solves), not a staging buffer.
+
+## 2026-12-20: ordered-map walk for the Markowitz column search (issue #232)
+
+- Replaced the per-count heaps with a `BTreeMap<key, copies>` walked in
+  key order, so live candidates are read in place instead of popped and
+  re-pushed; stale keys met by the walk are removed after it. Pivots stay
+  exact: piperout-d27 digest 31399b05c1410d43 and the 40-seed sweep
+  unchanged.
+- Slower: piperout-d27 interleaved 6 x 200, in place median 4.32 -> 6.11 ms,
+  min 3.65 -> 5.37; fresh median 6.63 -> 8.42. callgrind 690M -> 911M Ir
+  (5 reps). B-tree search and node inserts cost ~300 Ir per elimination
+  push, more than the pops they replace. An exact in-place walk needs a
+  structure whose insert is as cheap as a 4-ary heap push.
+
+## 2026-12-20: MarkowitzSuhl dense tail in kernel column order (issue #232)
+
+- First cut of the dense tail took columns in kernel order (the first
+  remaining column with max > ztol) with partial pivoting by rows.
+  QPLIB_1157 (kernel 611, dense from step ~420) fill 40,224 -> 52,630
+  (+31%) switching at density 0.3, 44,702 (+11%) at 0.5, 41,722 (+3.7%)
+  at 0.7; in-place time 4.45 -> 3.19-3.79 ms. Every solve walks the
+  fill, so +11% to +31% was not acceptable. Replaced by taking the
+  remaining column with the fewest live entries (counts kept in the
+  update pass): 41,725 (+3.7%) at 0.5 with the same time gain.

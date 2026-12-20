@@ -43,7 +43,7 @@ checks only fire where the arithmetic leaves the double range.
 
 Cost: the checks add about 4-10% to sparse factor time (measured 4.3-9.9% on
 2D/3D Laplacians and a banded KKT matrix, n = 8,000-90,000); see
-`dev/sessions/2026-12-20-03.md`.
+`dev/sessions/2026-12-20-07.md`.
 
 ### Fixed - reused MC64 scaling no longer overflows silently (#262)
 
@@ -63,6 +63,53 @@ Before, an `External` scaling such as `[1, 1e160]` on `diag(1, -1000)`
 returned `Success` with x = `[0, -0]`. The check is one pass over the
 stored entries, about 1% of factor time on a 2D Laplacian with
 n = 250,000.
+
+### Changed - faster sparse LU storage and solves; MarkowitzSuhl dense tail (issue #232)
+
+- `SparseLu` keeps U and its column index in one packed buffer each
+  instead of a `Vec` per row, and an in-place refactor reuses the
+  previous factor's buffers. Pivots and factors are bit-identical.
+  piperout-d27 in-place refactor: `MarkowitzSuhl` 3.31 -> 2.75 ms,
+  `Markowitz` 5.46 -> 4.33 ms (median).
+- `ftran`/`btran` no longer test the scaling for identity on every solve:
+  piperout-d27 ftran 59 -> 36 us, btran 63 -> 40 us.
+- `MarkowitzSuhl` finishes a kernel that has filled to half density
+  (16 to 2048 rows left) with dense partial pivoting. QPLIB_1157 in place
+  4.3 -> 3.4 ms (HiGHS `HFactor::build` 3.7 ms), fill +3.7%. Bases that
+  never fill that far are unchanged.
+
+### Added - `LuPivoting::MarkowitzSuhl`, a faster threshold-Markowitz rule for LP bases (issue #232)
+
+- A second Markowitz pivot rule, selected with `LuParams::pivoting`. It
+  peels the triangular part of the basis by counts on the input, then
+  factors the remaining kernel with rows and columns in linked lists by
+  count (Suhl and Suhl 1990). Same threshold test, cost, search budget,
+  singular handling and `SparseLu` output as `Markowitz`, including the
+  in-place `refactor_markowitz`. Its pivot order differs and carries no
+  compatibility promise; `Markowitz` stays the default and keeps the 0.22
+  order. `LuPivoting::is_markowitz()` reports either rule.
+- **Measured** (in-place refactor, median): discopt's piperout-d27 basis
+  4.22 -> 2.70 ms against 2.14-2.43 ms for HiGHS 1.15.1 `HFactor::build`
+  on the same machine; QPLIB_1157 8.14 -> 4.40 ms (HiGHS 3.79) with 22%
+  less fill. Fill is lower than `Markowitz` on all 40 synthetic
+  near-triangular bases tested.
+- `LuPivoting` is not `#[non_exhaustive]`, so an exhaustive `match` on it
+  outside feral needs the new arm.
+
+### Changed - faster threshold-Markowitz sparse LU refactorization (issue #232)
+
+- Speed-ups to `SparseLu::factor_markowitz` / `refactor_markowitz`, with
+  pivots and factors bit-identical (the golden pivot-order test is
+  unchanged). The column-count heap is split into one 4-ary heap per
+  count. Dead columns' heap entries are dropped in bulk. Column and row
+  lists point at each other, so the pivot row is read without searching
+  columns. Both lists are built in one pass. The `U` rows are walked twice
+  after the elimination instead of four times.
+- **Measured** on discopt's piperout-d27 basis (m = 17,470), 8 interleaved
+  rounds of 200 on one noisy VM. In-place refactor: median 5.54 -> 4.28 ms,
+  min 4.96 -> 3.63 ms. Fresh factor: median 7.61 -> 6.03 ms. HiGHS 1.15.1
+  `HFactor::build` on the same machine and basis: 2.10 ms median,
+  2.06 ms min, so about 1.8-2.0x remains.
 
 ## [0.26.1] - 2026-12-20
 

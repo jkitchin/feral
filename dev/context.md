@@ -1,69 +1,69 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-20T17:50:50Z
+Generated: 2026-12-20T17:51:17Z
 
 ## Latest Session
-File: dev/sessions/2026-12-20-03.md
+File: dev/sessions/2026-12-20-06.md
 ```
-# Session 2026-12-20-03
+# Session 2026-12-20-06
 
 ## Goal
-Fix issue #262: a reused MC64 scaling can overflow on a diagonal entry that
-was zero when it was computed, and `factor()` reports `Success` with a wrong
-solution.
+Issue #232, continued: close the remaining gap between
+`LuPivoting::MarkowitzSuhl` refactorization and HiGHS `HFactor::build`
+after 2026-12-20-05 (piperout ~1.1-1.25x, QPLIB_1157 1.16x).
 
 ## Accomplished
-- `scaled_dominance_stats` records whether every stored entry of `D·A·D` is
-  finite, in every row; `mc64_value_bound_passes` rejects when one is not.
-  Same sweep, no extra pass. `Auto` reaches the same cache and is covered.
-- `tests/issue262_mc64_reuse_overflow.rs`: the issue's 2x2, hand oracle
-  x = [1e-156, -1e-3]. Failed before the fix in release
-  (`reuse=true: x2 = -0`), passes after in release and debug. Also checks the
-  cache still hits on an unchanged matrix, and `Auto`.
-- Two unit tests in `value_bound.rs`: the finiteness condition as the lone
-  trigger, and a NaN scaled entry.
-- `cargo test --release`: 1099 passed, 0 failed. fmt and clippy clean.
-- Follow-up (user request): `compute_scaling_with_cache` refuses any
-  non-Identity scaling with a zero or non-finite factor, or a non-finite
-  entry of `D·A·D` (`InvalidInput`). Closes the `External` hole found by
-  probing. `tests/issue262_scaled_matrix_finite.rs`: 4 failed before, 5 pass
-  after. Full suite 1104 passed, 0 failed. Cost about 1% of factor time on a
-  n = 250,000 Laplacian (2.55 vs 268.6 ms).
+- 5eeb045: U rows and the column index of U (`u_rows`, `u_above`) are
+  each one packed buffer (`src/lu/row_store.rs`, start/len/cap per row,
+  relocation and compaction) instead of a `Vec` per row. Factor
+  output is written flat (`u_ptr`/`u_ent`) and the remap pass runs over it;
+  the outgoing factor's buffers are reused by the next in-place
+  refactor. Pivots and factors bit-identical (all digests unchanged).
+  Cache-sim (11 refactors): Suhl Ir 264.2M -> 253.3M, LL misses
+  1.93M -> 1.77M; Markowitz LL misses 3.68M -> 2.69M. Piperout median /
+  min ms: Suhl in place 3.31/2.41 -> 2.75/2.32, fresh 4.14/3.25 ->
+  3.08/2.48; Markowitz in place 5.46/4.26 -> 4.33/3.50.
+- 88348b6: scale-is-identity computed once per factor, not per solve;
+  scratch vectors resized, not zeroed, at factor time. Piperout ftran
+  min 58.9-59.4 -> 35.2-36.9 us, btran 63.2-63.4 -> 39.3-40.6 us.
+- 66331c2: MarkowitzSuhl dense tail: once the live kernel holds
+  >= 0.5 d^2 entries (16 <= d <= 2048) it is finished by dense partial
+  pivoting, sparsest column first. QPLIB_1157 in place 4.21-4.38 ->
+  3.30-3.46 ms (HiGHS 3.68-3.83), fill 40,224 -> 41,725. Other real
+  bases do not switch (bit-identical). 3 new tests.
+- Reading A's values once in setup: no gain, reverted (journal 20:10).
+- Tests: `cargo test --release --workspace` 1416 passed, 0 failed,
+  27 ignored.
+
+Results, in place median, interleaved with HiGHS on the same machine:
+
+| basis | MarkowitzSuhl (03) | MarkowitzSuhl (now) | HiGHS |
+|---|---|---|---|
+| piperout-d27 | 2.70 ms | 2.45-2.76 ms | 2.25-2.59 ms |
+| QPLIB_1157 | 4.40 ms | 3.30-3.46 ms | 3.68-3.83 ms |
+
+**Unfavourable:**
+- piperout still 5-10% behind HiGHS. Phase split (ms): setup 0.43,
+  stage1 0.66, kernel 0.74, remapU 0.30, uabove 0.24, rest ~0.3; no
+  single phase carries the gap.
+- QPLIB_1157 fill +3.7% from the dense tail (partial pivoting).
+- `lu_update_alloc_probe` fails under `--features lu-ft-invariant-check`
+  (the checker allocates); it fails identically on 1795fd7. Passes
+  without the feature (10.2 allocs/update).
 
 ## Benchmark Results
-The full corpus is not present in this container
-(`data/benchmark-config.toml ... not found`), so only the built-in set ran.
-Not comparable with the previous session's corpus numbers.
+Corpus not linked in this container; the bench does not exercise the LU.
 ```
-spd_10 .. kkt_100_30: 8 matrices, inertia correct
-KKT summary: inertia 1/1, residual 1/1, worst 1.14e-15
-Sparse: inertia vs MUMPS 2/2, residual 2/2, worst 1.26e-16
-```
-
-## Decisions Made
-- A non-finite scaled matrix is refused with `InvalidInput`, not silently
-  replaced by identity scaling (appended to `dev/decisions.md`).
-
-## Abandoned Approaches
-- None. (`!(v < INFINITY)` replaced by `!v.is_finite()` for clippy; same
-  behaviour.)
-
-## Follow-up 2: overflow inside the arithmetic (user request)
-- New error `FeralError::NumericalOverflow` (API addition; `FeralError` is
-  not `#[non_exhaustive]`, so an exhaustive `match` downstream must add an
-  arm).
-- Inputs: `Identity` now scans the matrix values too (other strategies
-  were already covered by the D·A·D check); every solve entry point
-  refuses a non-finite right-hand side (`InvalidInput`).
+KKT summary: 2 matrices (1 dense-eligible n <= 1000, 1 skipped n > 1000, 0 parse-skipped)
 ```
 
 ## Git Status
 ```
-73c8f18 fix(numeric): overflow inside factorization or solve is an error (#262)
-7bd4b2e session: 2026-12-20-03 follow-up (scaled-matrix finiteness check)
-cd7148f fix(scaling): refuse a non-finite scaled matrix in release builds (#262)
-c9759f6 session: 2026-12-20-03 checkpoint (#262 MC64 reuse overflow)
-76b8304 fix(scaling): reject a reused MC64 scaling that overflows (#262)
+a08e427 dev logs: renumber this branch's 2026-12-20 sessions after main's
+ee04a49 MinHeap4: iterate children over a slice (clippy 1.100 needless_range_loop)
+e8a9ae4 session: 2026-12-20-04 checkpoint (#232 flat U, solve flag, dense tail)
+66331c2 MarkowitzSuhl: finish a kernel that has filled in with dense elimination
+88348b6 SparseLu: compute scale-is-identity once per factor, not per solve
 ```
 
 ## Test Status
@@ -82,80 +82,85 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
+test symbolic::tests::autorace_shared_mc64_selection_matches_independent_arms ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 
-test result: ok. 513 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 5.04s
+test result: ok. 517 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 3.47s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-20-03.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-20-06.md)
 
-The full corpus is not present in this container
-(`data/benchmark-config.toml ... not found`), so only the built-in set ran.
-Not comparable with the previous session's corpus numbers.
-spd_10 .. kkt_100_30: 8 matrices, inertia correct
-KKT summary: inertia 1/1, residual 1/1, worst 1.14e-15
-Sparse: inertia vs MUMPS 2/2, residual 2/2, worst 1.26e-16
+Corpus not linked in this container; the bench does not exercise the LU.
+KKT summary: 2 matrices (1 dense-eligible n <= 1000, 1 skipped n > 1000, 0 parse-skipped)
+  Inertia match: 1/1 (100.0%)
+  Residual pass: 1/1 (100.0%)
+  Worst residual: 1.14e-15 (densecol_kkt_300_0000)
+
+Sparse solver: 2/2 total
+  Inertia match vs MUMPS: 2/2 (100.0%)
+  Residual pass: 2/2 (100.0%)
+  Worst residual: 1.26e-16 (densecol_kkt_300_0000)
+Identical to 2026-12-20-05.
 
 ```
 
 ## Recent Decisions
-  caller supplied or triggered the bad scaling and should know, and the
-  dense kernels' finiteness invariant already panics on it in debug builds.
-  No matrix in the test suite trips it (1104 passed). Cost about 1% of
-  factor time on a n = 250,000 2D Laplacian.
-- The MC64 reuse check (`mc64_value_bound_passes`) rejects a non-finite
-  scaled entry first, so a stale cache recomputes MC64 rather than
-  erroring.
+0.989). tests/lu_markowitz_suhl.rs; tests/lu_refactor_inplace.rs under
+both rules; golden test unchanged. Journal 2026-12-20-01.
 
-## 2026-12-20: overflow during factorization or solve is a `NumericalOverflow` error (#262)
+## 2026-12-20: MarkowitzSuhl dense tail; packed U storage in SparseLu
 
-- New variant `FeralError::NumericalOverflow(String)`, distinct from
-  `InvalidInput`: the input was finite and feral's own arithmetic left the
-  double range. A caller can react differently (rescale, regularize) than to
-  bad input. Accepted cost: `FeralError` is not `#[non_exhaustive]`, so
-  exhaustive matches downstream break; the crate is pre-1.0.
-- Checks at three layers, each a vectorized exponent scan:
-  1. each frontal matrix before its pivot search (replaces a `debug_assert`
-     whose invariant, "fronts are finite by construction", was false: finite
-     assembly sums overflow). Early refusal also keeps `inf` out of the pivot
-     search, which looped on `inf` column maxima before (dtoc2, 2026-05-17);
-  2. the stored factor after the driver returns (overflow inside a front's
-     own elimination; one check in `Solver::factor_impl` covers every
-     driver), and LU's L/U;
-  3. right-hand side on entry and solution on exit of every public solve.
-- A refusal, not a silent fallback (e.g. retrying with a rescaling): under
-  `Identity` the caller asked for no scaling, and under the rescaling
-  strategies no case is known to reach the checks. The error message names
-  the fix.
-- Solve outputs: an exact solution beyond the double range has no correct
-  representable answer, so an error is right even then.
+**Decision.** (1) `LuPivoting::MarkowitzSuhl` switches to dense
+right-looking elimination with partial pivoting by rows once the live
+kernel has d rows, 16 <= d <= 2048, and at least 0.5 d^2 live entries;
+the next pivot column is the sparsest remaining one whose maximum exceeds
+the zero tolerance. (2) `SparseLu` stores U rows and the column index of
+U in `RowStore` (one buffer, start/len/cap per row) instead of
+`Vec<Vec<_>>`.
+
+**Why.** (1) QPLIB_1157's kernel reaches 55% density at d = 101; the
+sparse kernel's list and pattern work dominated there. 0.5 was the best
+of a sweep (journal 2026-12-20-01 19:30): in place 4.3 -> 3.3 ms, fill
++3.7%. Partial pivoting satisfies the threshold test for any u <= 1.
+(2) Per-row allocations and scattered rows cost ~25% of LL misses on
+piperout-d27; the flat layout cut in-place refactor 3.31 -> 2.75 ms
+with bit-identical output.
+
+**Consequences.** MarkowitzSuhl pivot order changes on bases that reach
+the switch (it carries no order contract). `Markowitz` is unaffected in
+order and output.
+
+Note (2026-12-20, merge of main into the #232 branch): this branch's
+session checkpoints 2026-12-20-01..04 were renumbered 2026-12-20-03..06
+and its journal 2026-12-20-01.org became 2026-12-20-03.org, because main's
+0.26.1 release sessions had taken those numbers. "Journal 2026-12-20-01"
+in the two entries above means dev/journal/2026-12-20-03.org.
 
 ## Recent Tried-and-Rejected
-  old `clear()+reserve(len)` reuse, a block's capacity is
-  `max(pool capacity, 2·len)` by induction. That is bounded by twice the
-  largest block ever seen, not by twice its own length. The 2× allowance
-  also doubled the frontier term (Primal2 AMD parallel bound 45.5 GB).
-  Replaced by changing the recycle rule (close fit only), which bounds
-  every block by `len + max(len/8, 512)`.
-- **A postorder contribution model that ignored the pool's capacities**
-  (lengths only). It under-predicted Primal2 AMD sequential by 0.5%
-  (9.317 vs 9.364 GB measured), because recycled buffers kept larger
-  capacities.
+  key order, so live candidates are read in place instead of popped and
+  re-pushed; stale keys met by the walk are removed after it. Pivots stay
+  exact: piperout-d27 digest 31399b05c1410d43 and the 40-seed sweep
+  unchanged.
+- Slower: piperout-d27 interleaved 6 x 200, in place median 4.32 -> 6.11 ms,
+  min 3.65 -> 5.37; fresh median 6.63 -> 8.42. callgrind 690M -> 911M Ir
+  (5 reps). B-tree search and node inserts cost ~300 Ir per elimination
+  push, more than the pops they replace. An exact in-place walk needs a
+  structure whose insert is as cheap as a 4-ary heap push.
 
-## 2026-11-24 — issue #249: close-fit-only contribution recycling (PR #251 review)
+## 2026-12-20: MarkowitzSuhl dense tail in kernel column order (issue #232)
 
-- **Recycling a pooled block buffer only when `len ≤ cap ≤ len +
-  max(len/8, 512)`.** Maintainer's A/B (61 parity KKTs, default `Solver`, 4
-  cores): 1.164× geomean refactor time vs main, max 1.70× (SSI_2597), 29/61
-  over 15% slower; 1.019× with main's reuse restored. Not reproduced in the
-  authoring container (0.96–0.98×, identical allocation counts), but
-  replaced by a rule that is main's for blocks under 64 KiB:
-  `RECYCLE_SMALL = 8192` entries and in-place growth for small blocks.
+- First cut of the dense tail took columns in kernel order (the first
+  remaining column with max > ztol) with partial pivoting by rows.
+  QPLIB_1157 (kernel 611, dense from step ~420) fill 40,224 -> 52,630
+  (+31%) switching at density 0.3, 44,702 (+11%) at 0.5, 41,722 (+3.7%)
+  at 0.7; in-place time 4.45 -> 3.19-3.79 ms. Every solve walks the
+  fill, so +11% to +31% was not acceptable. Replaced by taking the
+  remaining column with the fewest live entries (counts kept in the
+  update pass): 41,725 (+3.7%) at 0.5 with the same time gain.
 
 ## Source Files
 ```
@@ -186,7 +191,9 @@ src/lu/dense_matrix.rs
 src/lu/dense_solve.rs
 src/lu/dense_update.rs
 src/lu/markowitz.rs
+src/lu/markowitz_suhl.rs
 src/lu/mod.rs
+src/lu/row_store.rs
 src/lu/scaling.rs
 src/lu/sparse_factor.rs
 src/lu/sparse_hyper.rs
@@ -273,10 +280,6 @@ tests/issue246_interrupt_threads.rs
 tests/issue249_memory_model.rs
 tests/issue257_interrupt_during_mc64_retry.rs
 tests/issue257_numeric_interrupt.rs
-tests/issue262_dense_lu_schur_overflow.rs
-tests/issue262_mc64_reuse_overflow.rs
-tests/issue262_nonfinite_factor_solve.rs
-tests/issue262_scaled_matrix_finite.rs
 tests/issue52_stats.rs
 tests/issue64_arrow_ordering.rs
 tests/issue65_mc64_fallback.rs
@@ -310,6 +313,7 @@ tests/lu_ft_widebump.rs
 tests/lu_hyper_sparse.rs
 tests/lu_markowitz.rs
 tests/lu_markowitz_golden.rs
+tests/lu_markowitz_suhl.rs
 tests/lu_real_bases.rs
 tests/lu_refactor_inplace.rs
 tests/lu_scaling.rs
@@ -344,7 +348,5 @@ tests/stress_tests.rs
 tests/symbolic_profiler.rs
 tests/task_plan_parity.rs
 tests/threshold_consistency.rs
-tests/tiny_fast_path.rs
-tests/wide_star/mod.rs
-tests/wide_tree_memory.rs
-```
+
+(truncated from 354 lines to 350 line budget)

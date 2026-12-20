@@ -29,7 +29,10 @@
 //! row-wise *index-only* list (`row_cols[i]`) that is allowed to carry stale and
 //! duplicate entries and is deduplicated with a mark array when a pivot row is
 //! gathered. Both are packed into one buffer each ([`Lists`]) rather than one
-//! `Vec` per column or row (issue #232).
+//! `Vec` per column or row (issue #232). Each column entry knows the slot of
+//! its record in its row's list, and each row record the entry's position in
+//! its column, so gathering a pivot row reads its entries directly instead
+//! of searching each column for them ([`CEnt`]).
 //!
 //! The count heaps that drive the general pivot search are built only when the
 //! singleton stacks first run dry, from a log of what they would have held, so
@@ -54,8 +57,6 @@
 use super::sparse_matrix::SparseColMatrix;
 use crate::error::FeralError;
 use crate::lu::LuSingularAction;
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 
 /// Raw output of the elimination, in **original** row/column indices. The caller
 /// remaps to pivot positions and assembles the [`SparseLu`](super::SparseLu).
@@ -69,8 +70,10 @@ pub(super) struct MarkowitzFactor {
     pub l_row_idx: Vec<usize>,
     pub l_val: Vec<f64>,
     /// `U` row per pivot position, entries `(original column, value)`, the
-    /// diagonal included but not necessarily first.
-    pub u_rows_orig: Vec<Vec<(usize, f64)>>,
+    /// diagonal included but not necessarily first, the rows packed in one
+    /// buffer: row `k` is `u_ent[u_ptr[k]..u_ptr[k + 1]]`.
+    pub u_ptr: Vec<usize>,
+    pub u_ent: Vec<(usize, f64)>,
     /// `max|A|` of the factored (possibly scaled) matrix.
     pub a_max: f64,
 }
@@ -113,7 +116,10 @@ impl<T: Copy + Default> Lists<T> {
     }
 
     /// Make these the lists [`Self::with_capacities`] would build, reusing
-    /// the buffers (issue #232: in-place refactorization).
+    /// the buffers (issue #232: in-place refactorization). The elimination
+    /// builds its lists with [`Self::reset_full`]; this is the oracle the
+    /// tests compare that against.
+    #[cfg(test)]
     fn reset(&mut self, caps: &[usize]) {
         self.start.clear();
         let mut total = 0usize;
@@ -127,6 +133,28 @@ impl<T: Copy + Default> Lists<T> {
         self.cap.extend_from_slice(caps);
         self.data.clear();
         self.data.resize(total, T::default());
+    }
+
+    /// Lists `0..caps.len()` laid out back to back, list `j` already
+    /// holding `caps[j]` entries, with `data` left empty: the caller writes
+    /// the entries itself, list after list (`data.extend`), or sizes `data`
+    /// and writes them in place. Either way each entry is written once,
+    /// instead of zero-filled by [`Self::reset`] and written again by a
+    /// `push` (issue #232). The result equals [`Self::reset`] followed by a
+    /// `push` of each entry into its list.
+    fn reset_full(&mut self, caps: &[usize]) -> usize {
+        self.start.clear();
+        let mut total = 0usize;
+        for &c in caps {
+            self.start.push(total);
+            total += c;
+        }
+        self.len.clear();
+        self.len.extend_from_slice(caps);
+        self.cap.clear();
+        self.cap.extend_from_slice(caps);
+        self.data.clear();
+        total
     }
 
     #[inline]
@@ -201,6 +229,205 @@ fn ckey_col(key: u64) -> usize {
     (key & 0xFFFF_FFFF) as usize
 }
 
+/// Min-heap of `u64` keys with four children per node (issue #232).
+///
+/// Replaces `BinaryHeap<Reverse<u64>>` for the column counts. A priority
+/// queue over totally ordered keys pops the same sequence whatever its shape:
+/// equal keys are equal values, so no tie can be broken differently. The
+/// search therefore sees exactly what the binary heap gave it; what changes
+/// is the cost. Four children per node halve the depth, and on the
+/// piperout-d27 basis the search pops ~32k entries (~23k of them stale) per
+/// factorization, which made the binary heap's sift-downs most of the
+/// kernel's search time.
+#[derive(Debug, Clone, Default)]
+struct MinHeap4 {
+    data: Vec<u64>,
+}
+
+impl MinHeap4 {
+    /// Heapify `data` in place, reusing its buffer.
+    fn from_vec(data: Vec<u64>) -> Self {
+        let mut h = Self { data };
+        h.heapify();
+        h
+    }
+
+    /// Restore the heap order over whatever `data` holds.
+    fn heapify(&mut self) {
+        let n = self.data.len();
+        if n > 1 {
+            let mut i = (n - 2) / 4 + 1;
+            while i > 0 {
+                i -= 1;
+                self.sift_down(i);
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Drop every key `keep` rejects and re-heapify, in place.
+    fn retain(&mut self, keep: impl FnMut(&u64) -> bool) {
+        let mut data = std::mem::take(&mut self.data);
+        data.retain(keep);
+        *self = Self::from_vec(data);
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u64> {
+        self.data.first().copied()
+    }
+
+    #[inline]
+    fn push(&mut self, key: u64) {
+        let mut i = self.data.len();
+        self.data.push(key);
+        while i > 0 {
+            let p = (i - 1) / 4;
+            let pk = self.data[p];
+            if pk <= key {
+                break;
+            }
+            self.data[i] = pk;
+            i = p;
+        }
+        self.data[i] = key;
+    }
+
+    /// Remove the smallest key (no-op on an empty heap).
+    #[inline]
+    fn pop(&mut self) {
+        let Some(last) = self.data.pop() else {
+            return;
+        };
+        if !self.data.is_empty() {
+            self.data[0] = last;
+            self.sift_down(0);
+        }
+    }
+
+    #[inline]
+    fn sift_down(&mut self, mut i: usize) {
+        let n = self.data.len();
+        let key = self.data[i];
+        loop {
+            let c0 = 4 * i + 1;
+            if c0 >= n {
+                break;
+            }
+            let end = (c0 + 4).min(n);
+            let mut best = c0;
+            let mut bk = self.data[c0];
+            for (c, &ck) in self.data[c0 + 1..end].iter().enumerate() {
+                if ck < bk {
+                    best = c0 + 1 + c;
+                    bk = ck;
+                }
+            }
+            if bk >= key {
+                break;
+            }
+            self.data[i] = bk;
+            i = best;
+        }
+        self.data[i] = key;
+    }
+}
+
+/// The column-count priority queue: one [`MinHeap4`] per count (issue #232).
+///
+/// Keys are `count << 32 | column` (`ckey`), so the smallest key lives in the
+/// lowest non-empty bucket and is that bucket's smallest: popping from there
+/// gives the sequence one heap over all keys gives, duplicates included. What
+/// changes is depth. Most entries are old, larger counts of live columns
+/// (kept because a fill can bring a column back to them); here they sit in
+/// buckets the search rarely reaches instead of deepening every pop.
+#[derive(Debug, Clone, Default)]
+struct CountBuckets {
+    b: Vec<MinHeap4>,
+    /// No bucket below this one holds a key.
+    lo: usize,
+    len: usize,
+}
+
+impl CountBuckets {
+    /// Empty, keeping the buckets' buffers.
+    fn clear(&mut self) {
+        for h in self.b.iter_mut() {
+            h.data.clear();
+        }
+        self.lo = 0;
+        self.len = 0;
+    }
+
+    #[inline]
+    fn bucket(&mut self, c: usize) -> &mut MinHeap4 {
+        if c >= self.b.len() {
+            self.b.resize_with(c + 1, MinHeap4::default);
+        }
+        &mut self.b[c]
+    }
+
+    /// Replace the contents with `keys`.
+    fn build(&mut self, keys: impl Iterator<Item = u64>) {
+        self.clear();
+        for k in keys {
+            self.bucket(ckey_count(k)).data.push(k);
+            self.len += 1;
+        }
+        for h in self.b.iter_mut() {
+            h.heapify();
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn push(&mut self, k: u64) {
+        let c = ckey_count(k);
+        self.bucket(c).push(k);
+        self.len += 1;
+        self.lo = self.lo.min(c);
+    }
+
+    /// Smallest key.
+    #[inline]
+    fn peek(&mut self) -> Option<u64> {
+        while let Some(h) = self.b.get(self.lo) {
+            if let Some(k) = h.peek() {
+                return Some(k);
+            }
+            self.lo += 1;
+        }
+        None
+    }
+
+    /// Remove the smallest key (no-op when empty).
+    #[inline]
+    fn pop(&mut self) {
+        if self.peek().is_some() {
+            self.b[self.lo].pop();
+            self.len -= 1;
+        }
+    }
+
+    /// Drop every key `keep` rejects.
+    fn retain(&mut self, mut keep: impl FnMut(&u64) -> bool) {
+        self.len = 0;
+        for h in self.b.iter_mut() {
+            if !h.data.is_empty() {
+                h.retain(&mut keep);
+                self.len += h.len();
+            }
+        }
+        self.lo = 0;
+    }
+}
+
 /// How many live rows have each count: the smallest live row count in O(1)
 /// amortised, without a heap (issue #232).
 ///
@@ -271,14 +498,14 @@ impl RowCounts {
 pub(super) struct MarkowitzWork {
     ccnt: Vec<usize>,
     rcnt: Vec<usize>,
-    cols: Lists<(usize, f64)>,
-    row_cols: Lists<usize>,
+    cols: Lists<CEnt>,
+    row_cols: Lists<(u32, u32)>,
     alive_r: Vec<bool>,
     alive_c: Vec<bool>,
     col_singletons: Vec<usize>,
     row_singletons: Vec<usize>,
     cheap_log: Vec<u64>,
-    cheap: Vec<Reverse<u64>>,
+    cheap: CountBuckets,
     row_counts: RowCounts,
     lscat: Vec<f64>,
     lmark: Vec<bool>,
@@ -291,6 +518,57 @@ pub(super) struct MarkowitzWork {
     uvec: Vec<(usize, f64)>,
     upos: Vec<usize>,
     scanned: Vec<usize>,
+    heap_cnt: Vec<u32>,
+    rfill: Vec<u32>,
+    /// Storage for [`super::markowitz_suhl`], kept with the rest so an
+    /// in-place refactor reuses it whichever rule runs.
+    suhl: super::markowitz_suhl::SuhlWork,
+}
+
+impl MarkowitzWork {
+    pub(super) fn suhl_mut(&mut self) -> &mut super::markowitz_suhl::SuhlWork {
+        &mut self.suhl
+    }
+}
+
+/// One entry of the active submatrix's column lists: its row, the slot of
+/// its record in that row's list (`row_cols[row][rslot] = (column,
+/// position)`), and its value. The two indices let the pivot-row gather
+/// read an entry directly instead of searching its column (issue #232).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct CEnt {
+    row: u32,
+    rslot: u32,
+    val: f64,
+}
+
+/// `cols[j].swap_remove(k)`, keeping the moved entry's row record pointing
+/// at its new position.
+#[inline]
+fn col_swap_remove(cols: &mut Lists<CEnt>, row_cols: &mut Lists<(u32, u32)>, j: usize, k: usize) {
+    cols.swap_remove(j, k);
+    if k < cols.len[j] {
+        let e = cols.get(j)[k];
+        if let Some(rec) = row_cols.get_mut(e.row as usize).get_mut(e.rslot as usize) {
+            rec.1 = k as u32;
+        }
+    }
+}
+
+/// Append `(i, v)` to column `j` and its record to row `i`.
+#[inline]
+fn col_push(cols: &mut Lists<CEnt>, row_cols: &mut Lists<(u32, u32)>, j: usize, i: usize, v: f64) {
+    let rslot = row_cols.len[i] as u32;
+    let pos = cols.len[j] as u32;
+    cols.push(
+        j,
+        CEnt {
+            row: i as u32,
+            rslot,
+            val: v,
+        },
+    );
+    row_cols.push(i, (j as u32, pos));
 }
 
 /// `v` becomes `n` copies of `x`, keeping its allocation.
@@ -307,12 +585,10 @@ fn refill<T: Clone>(v: &mut Vec<T>, n: usize, x: T) {
 /// examined and a candidate is in hand. `zero_pivot_tol` is scaled by `max|A|`
 /// exactly as the Gilbert–Peierls path scales it.
 ///
-/// `row_pool` supplies recycled buffers for the `U` rows (popped, cleared,
-/// refilled; an empty pool allocates), and `l_nnz_hint` pre-sizes the `L`
-/// arrays. Both only change where memory comes from, never the result; they
-/// are how [`SparseLu::refactor_markowitz`](super::SparseLu::refactor_markowitz)
-/// avoids one allocation per pivot (issue #232). `work` is the elimination's
-/// own storage, likewise only a source of buffers.
+/// `l_nnz_hint` pre-sizes the `L` arrays, and `work` is the elimination's own
+/// storage, including spare output buffers (the outgoing factor's, on
+/// [`SparseLu::refactor_markowitz`](super::SparseLu::refactor_markowitz)).
+/// Both only change where memory comes from, never the result (issue #232).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn markowitz_factor(
     a: &SparseColMatrix,
@@ -320,7 +596,6 @@ pub(super) fn markowitz_factor(
     max_search: usize,
     zero_pivot_tol: f64,
     on_singular: LuSingularAction,
-    row_pool: &mut Vec<Vec<(usize, f64)>>,
     l_nnz_hint: usize,
     work: &mut MarkowitzWork,
 ) -> Result<MarkowitzFactor, FeralError> {
@@ -336,7 +611,7 @@ pub(super) fn markowitz_factor(
         mut col_singletons,
         mut row_singletons,
         mut cheap_log,
-        cheap: cheap_storage,
+        mut cheap,
         mut row_counts,
         mut lscat,
         mut lmark,
@@ -349,8 +624,19 @@ pub(super) fn markowitz_factor(
         mut uvec,
         mut upos,
         mut scanned,
+        mut heap_cnt,
+        mut rfill,
+        mut suhl,
     } = std::mem::take(work);
     let m = a.m;
+    // Heap keys and the list records store row and column indices (and
+    // positions within a row or column, which are below `m`) as `u32`.
+    if m > u32::MAX as usize {
+        return Err(FeralError::InvalidInput(format!(
+            "threshold-Markowitz LU supports dimension up to {}, got {m}",
+            u32::MAX
+        )));
+    }
 
     let mut a_max = 0.0_f64;
     for &v in a.values.iter() {
@@ -371,17 +657,34 @@ pub(super) fn markowitz_factor(
             }
         }
     }
-    cols.reset(&ccnt);
-    row_cols.reset(&rcnt);
+    // One pass builds both sides. Column lists are laid out in input order,
+    // so they are a straight copy. Row lists are filled in the same order, so
+    // an entry's slot in its row's list is that row's running count
+    // (`rfill`), and the row record lands at `start + slot`: one scatter
+    // pass, the same lists `reset` + `push` would build (issue #232).
+    refill(&mut rfill, m, 0);
+    let cols_total = cols.reset_full(&ccnt);
+    cols.data.reserve(cols_total);
+    let rows_total = row_cols.reset_full(&rcnt);
+    row_cols.data.resize(rows_total, (0, 0));
     for j in 0..m {
+        let mut pos = 0u32;
         for idx in a.col_ptr[j]..a.col_ptr[j + 1] {
             let (i, v) = (a.row_idx[idx], a.values[idx]);
             if v != 0.0 {
-                cols.push(j, (i, v));
-                row_cols.push(i, j);
+                let rslot = rfill[i];
+                rfill[i] += 1;
+                row_cols.data[row_cols.start[i] + rslot as usize] = (j as u32, pos);
+                cols.data.push(CEnt {
+                    row: i as u32,
+                    rslot,
+                    val: v,
+                });
+                pos += 1;
             }
         }
     }
+    debug_assert_eq!(cols.data.len(), cols_total);
     refill(&mut alive_r, m, true);
     refill(&mut alive_c, m, true);
 
@@ -427,20 +730,19 @@ pub(super) fn markowitz_factor(
     // Entries are `(count, column)` packed as `count << 32 | column`
     // (`ckey`), which orders exactly like the tuple for values below 2^32 and
     // makes each heap comparison and move one `u64` (issue #232).
-    if m > u32::MAX as usize {
-        return Err(FeralError::InvalidInput(format!(
-            "threshold-Markowitz LU supports dimension up to {}, got {m}",
-            u32::MAX
-        )));
-    }
     cheap_log.clear();
     cheap_log.extend((0..m).map(|j| ckey(ccnt[j], j)));
     row_counts.reset(&rcnt);
-    let mut cheap: BinaryHeap<Reverse<u64>> = BinaryHeap::from({
-        let mut v = cheap_storage;
-        v.clear();
-        v
-    });
+    // `heap_cnt[j]`: entries of column `j` in `cheap` once it is built;
+    // `dead_in_heap`: entries of eliminated columns still in it. Those are
+    // skipped on every pop and a dead column never comes back, so dropping
+    // them changes nothing the search sees. On piperout-d27 they were 22k of
+    // the 22.6k stale pops, each a full sift-down of a ~13k-entry heap
+    // (issue #232); they are now removed in bulk once they are half the
+    // heap, at O(1) amortised each.
+    refill(&mut heap_cnt, m, 0);
+    let mut dead_in_heap = 0usize;
+    cheap.clear();
 
     // ---- workspaces ------------------------------------------------------
     refill(&mut lscat, m, 0.0);
@@ -459,13 +761,22 @@ pub(super) fn markowitz_factor(
     scanned.clear();
 
     // ---- output ----------------------------------------------------------
-    let mut perm = Vec::with_capacity(m);
-    let mut qcol = Vec::with_capacity(m);
-    let mut l_col_ptr = Vec::with_capacity(m + 1);
-    let mut l_row_idx: Vec<usize> = Vec::with_capacity(l_nnz_hint);
-    let mut l_val: Vec<f64> = Vec::with_capacity(l_nnz_hint);
+    fn spare<T>(v: &mut Vec<T>, cap: usize) -> Vec<T> {
+        let mut v = std::mem::take(v);
+        v.clear();
+        v.reserve(cap);
+        v
+    }
+    let mut perm = spare(&mut suhl.perm, m);
+    let mut qcol = spare(&mut suhl.qcol, m);
+    let mut l_col_ptr = spare(&mut suhl.l_col_ptr, m + 1);
+    let mut l_row_idx = spare(&mut suhl.l_row_idx, l_nnz_hint);
+    let mut l_val = spare(&mut suhl.l_val, l_nnz_hint);
     l_col_ptr.push(0);
-    let mut u_rows_orig: Vec<Vec<(usize, f64)>> = Vec::with_capacity(m);
+    // U rows in pivot order, back to back (see `MarkowitzFactor::u_ptr`).
+    let mut u_ptr = spare(&mut suhl.u_ptr, m + 1);
+    let mut u_ent = spare(&mut suhl.u_ent, a.values.len());
+    u_ptr.push(0);
 
     for _step in 0..m {
         // ---- pivot search ------------------------------------------------
@@ -475,9 +786,9 @@ pub(super) fn markowitz_factor(
             if !alive_c[j] || ccnt[j] != 1 {
                 continue;
             }
-            let (i, v) = cols.get(j)[0];
-            if v.abs() > ztol {
-                fast = Some((i, j));
+            let e = cols.get(j)[0];
+            if e.val.abs() > ztol {
+                fast = Some((e.row as usize, j));
                 break;
             }
         }
@@ -489,22 +800,20 @@ pub(super) fn markowitz_factor(
                 // Find the one live column holding it. `row_cols` carries stale
                 // entries, so this is a search, not a lookup.
                 let mut found = None;
-                for &j in row_cols.get(i).iter() {
+                for &(j, _) in row_cols.get(i).iter() {
+                    let j = j as usize;
                     if !alive_c[j] {
                         continue;
                     }
-                    if let Some(&(_, v)) = cols.get(j).iter().find(|&&(r, _)| r == i) {
-                        found = Some((j, v));
+                    if let Some(e) = cols.get(j).iter().find(|e| e.row as usize == i) {
+                        found = Some((j, e.val));
                         break;
                     }
                 }
                 // A row singleton still has to pass the threshold against its
                 // own column — it is a cheap pivot, not a free one.
                 if let Some((j, v)) = found {
-                    let colmax = cols
-                        .get(j)
-                        .iter()
-                        .fold(0.0_f64, |a, &(_, x)| a.max(x.abs()));
+                    let colmax = cols.get(j).iter().fold(0.0_f64, |a, e| a.max(e.val.abs()));
                     if v.abs() > ztol && v.abs() >= u_thresh * colmax {
                         fast = Some((i, j));
                         break;
@@ -514,15 +823,12 @@ pub(super) fn markowitz_factor(
         }
 
         if fast.is_none() && !heaps_built {
-            let mut v = std::mem::take(&mut cheap).into_vec();
-            v.clear();
-            v.extend(
+            cheap.build(
                 cheap_log
                     .drain(..)
                     .filter(|&k| alive_c[ckey_col(k)])
-                    .map(Reverse),
+                    .inspect(|&k| heap_cnt[ckey_col(k)] += 1),
             );
-            cheap = BinaryHeap::from(v);
             heaps_built = true;
         }
 
@@ -538,13 +844,21 @@ pub(super) fn markowitz_factor(
         let mut singular_col: Option<usize> = None;
         scanned.clear();
         let mut examined = 0usize;
+        if fast.is_none() && dead_in_heap > 64 && 2 * dead_in_heap > cheap.len() {
+            cheap.retain(|&k| alive_c[ckey_col(k)]);
+            dead_in_heap = 0;
+        }
         while fast.is_none() {
-            let Some(&Reverse(key)) = cheap.peek() else {
+            let Some(key) = cheap.peek() else {
                 break;
             };
             let (c, j) = (ckey_count(key), ckey_col(key));
             if !alive_c[j] || ccnt[j] != c {
                 cheap.pop();
+                heap_cnt[j] -= 1;
+                if !alive_c[j] {
+                    dead_in_heap -= 1;
+                }
                 continue;
             }
             if let Some((bc, _, _, _)) = best {
@@ -553,6 +867,7 @@ pub(super) fn markowitz_factor(
                 }
             }
             cheap.pop();
+            heap_cnt[j] -= 1;
             // A column with several live copies is scanned once per copy and
             // each scan counts against `max_search`: see the heap comment above
             // for why that is kept.
@@ -561,7 +876,7 @@ pub(super) fn markowitz_factor(
             let colmax = cols
                 .get(j)
                 .iter()
-                .fold(0.0_f64, |acc, &(_, v)| acc.max(v.abs()));
+                .fold(0.0_f64, |acc, e| acc.max(e.val.abs()));
             if colmax <= ztol {
                 // Numerically empty column: not a pivot candidate, and the
                 // reason this basis is singular if nothing else is left.
@@ -569,7 +884,8 @@ pub(super) fn markowitz_factor(
                 continue;
             }
             let bar = u_thresh * colmax;
-            for &(i, v) in cols.get(j).iter() {
+            for e in cols.get(j).iter() {
+                let (i, v) = (e.row as usize, e.val);
                 if v.abs() < bar {
                     continue;
                 }
@@ -592,7 +908,8 @@ pub(super) fn markowitz_factor(
         }
         for &j in scanned.iter() {
             if alive_c[j] {
-                cheap.push(Reverse(ckey(ccnt[j], j)));
+                cheap.push(ckey(ccnt[j], j));
+                heap_cnt[j] += 1;
             }
         }
 
@@ -616,16 +933,16 @@ pub(super) fn markowitz_factor(
                             None => return Err(FeralError::SingularBasis { column: col }),
                         };
                         let mag = abs_floor.max(f64::MIN_POSITIVE);
-                        match cols.get_mut(col).iter_mut().find(|(i, _)| *i == row) {
-                            Some(e) => e.1 = if e.1 < 0.0 { -mag } else { mag },
+                        match cols.get_mut(col).iter_mut().find(|e| e.row as usize == row) {
+                            Some(e) => e.val = if e.val < 0.0 { -mag } else { mag },
                             None => {
-                                cols.push(col, (row, mag));
-                                row_cols.push(row, col);
+                                col_push(&mut cols, &mut row_cols, col, row, mag);
                                 rcnt[row] += 1;
                                 ccnt[col] += 1;
                                 // Reached only with no fast pivot, so the
                                 // heaps are built.
-                                cheap.push(Reverse(ckey(ccnt[col], col)));
+                                cheap.push(ckey(ccnt[col], col));
+                                heap_cnt[col] += 1;
                                 row_counts.set(row, rcnt[row]);
                             }
                         }
@@ -638,49 +955,59 @@ pub(super) fn markowitz_factor(
         let pv = cols
             .get(pj)
             .iter()
-            .find(|&&(i, _)| i == pi)
-            .map(|&(_, v)| v)
+            .find(|e| e.row as usize == pi)
+            .map(|e| e.val)
             .ok_or(FeralError::SingularBasis { column: pj })?;
 
         // ---- gather the pivot column (→ L) and pivot row (→ U) ------------
         lvec.clear();
         let inv = 1.0 / pv;
-        for &(i, v) in cols.get(pj).iter() {
-            if i != pi {
-                lvec.push((i, v * inv));
+        for e in cols.get(pj).iter() {
+            if e.row as usize != pi {
+                lvec.push((e.row as usize, e.val * inv));
             }
         }
         uvec.clear();
         upos.clear();
-        for &j in row_cols.get(pi).iter() {
+        for &(j, cpos) in row_cols.get(pi).iter() {
+            let j = j as usize;
             if j == pj || !alive_c[j] || row_seen[j] {
                 continue;
             }
             row_seen[j] = true;
-            if let Some(k) = cols.get(j).iter().position(|&(i, _)| i == pi) {
-                uvec.push((j, cols.get(j)[k].1));
+            // The record's position is current unless the entry was taken
+            // out by a cancellation (then it is stale, and the row check or
+            // the bound fails). A column holds each row at most once, so an
+            // entry that passes the check is the one the search would find.
+            let col = cols.get(j);
+            let k = match col.get(cpos as usize) {
+                Some(e) if e.row as usize == pi => Some(cpos as usize),
+                _ => col.iter().position(|e| e.row as usize == pi),
+            };
+            if let Some(k) = k {
+                uvec.push((j, col[k].val));
                 upos.push(k);
             }
         }
-        for &j in row_cols.get(pi).iter() {
-            row_seen[j] = false;
+        for &(j, _) in row_cols.get(pi).iter() {
+            row_seen[j as usize] = false;
         }
 
         alive_r[pi] = false;
         row_counts.remove(pi);
         alive_c[pj] = false;
+        if heaps_built {
+            dead_in_heap += heap_cnt[pj] as usize;
+        }
         perm.push(pi);
         qcol.push(pj);
 
         // U row: diagonal plus the surviving row entries. This buffer becomes
         // the `SparseLu` U-row storage itself (the caller remaps it in place),
         // so it comes from the pool when one is supplied.
-        let mut urow = row_pool.pop().unwrap_or_default();
-        urow.clear();
-        urow.reserve(1 + uvec.len());
-        urow.push((pj, pv));
-        urow.extend_from_slice(&uvec);
-        u_rows_orig.push(urow);
+        u_ent.push((pj, pv));
+        u_ent.extend_from_slice(&uvec);
+        u_ptr.push(u_ent.len());
 
         // L column: the multipliers, in original rows.
         for &(i, mult) in lvec.iter() {
@@ -717,13 +1044,14 @@ pub(super) fn markowitz_factor(
                 // position. Every column-singleton pivot lands here, so on a
                 // near-triangular basis this skips most column walks
                 // (issue #232).
-                cols.swap_remove(j, pos);
+                col_swap_remove(&mut cols, &mut row_cols, j, pos);
             } else {
                 let mut k = 0;
                 while k < cols.len[j] {
-                    let (i, v) = cols.get(j)[k];
+                    let e = cols.get(j)[k];
+                    let (i, v) = (e.row as usize, e.val);
                     if i == pi {
-                        cols.swap_remove(j, k); // consumed into the U row
+                        col_swap_remove(&mut cols, &mut row_cols, j, k); // consumed into the U row
                         continue;
                     }
                     if uval != 0.0 && lmark[i] {
@@ -737,10 +1065,10 @@ pub(super) fn markowitz_factor(
                                 dirty_mark[i] = true;
                                 dirty_rows.push(i);
                             }
-                            cols.swap_remove(j, k);
+                            col_swap_remove(&mut cols, &mut row_cols, j, k);
                             continue;
                         }
-                        cols.get_mut(j)[k].1 = nv;
+                        cols.get_mut(j)[k].val = nv;
                     }
                     k += 1;
                 }
@@ -751,9 +1079,8 @@ pub(super) fn markowitz_factor(
                         }
                         let nv = -uval * lv;
                         if nv != 0.0 {
-                            cols.push(j, (i, nv));
+                            col_push(&mut cols, &mut row_cols, j, i, nv);
                             rcnt[i] += 1;
-                            row_cols.push(i, j);
                             if !dirty_mark[i] {
                                 dirty_mark[i] = true;
                                 dirty_rows.push(i);
@@ -773,7 +1100,8 @@ pub(super) fn markowitz_factor(
             // in `cheap` too it would be invisible to the general search and
             // reported singular.
             if heaps_built {
-                cheap.push(Reverse(ckey(ccnt[j], j)));
+                cheap.push(ckey(ccnt[j], j));
+                heap_cnt[j] += 1;
             } else {
                 cheap_log.push(ckey(ccnt[j], j));
             }
@@ -806,7 +1134,7 @@ pub(super) fn markowitz_factor(
         col_singletons,
         row_singletons,
         cheap_log,
-        cheap: cheap.into_vec(),
+        cheap,
         row_counts,
         lscat,
         lmark,
@@ -819,6 +1147,9 @@ pub(super) fn markowitz_factor(
         uvec,
         upos,
         scanned,
+        heap_cnt,
+        rfill,
+        suhl,
     };
 
     Ok(MarkowitzFactor {
@@ -827,14 +1158,105 @@ pub(super) fn markowitz_factor(
         l_col_ptr,
         l_row_idx,
         l_val,
-        u_rows_orig,
+        u_ptr,
+        u_ent,
         a_max,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Lists, RowCounts};
+    use super::{ckey, ckey_col, CountBuckets, Lists, MinHeap4, RowCounts};
+
+    /// `CountBuckets` must pop exactly what one `BinaryHeap` over the same
+    /// keys pops (the oracle), under random builds, pushes, pops and
+    /// `retain`s, keys packed by `ckey` as in the elimination.
+    #[test]
+    fn count_buckets_match_binary_heap() {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let mut seed: u64 = 0x0DDB_A11C_0FFE_E123;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut q = CountBuckets::default();
+        for round in 0..20 {
+            let init: Vec<u64> = (0..next(300))
+                .map(|_| ckey(next(12) as usize, next(40) as usize))
+                .collect();
+            q.build(init.iter().copied());
+            let mut o: BinaryHeap<Reverse<u64>> = init.into_iter().map(Reverse).collect();
+            for step in 0..3_000 {
+                match next(10) {
+                    0..=3 => {
+                        assert_eq!(q.peek(), o.peek().map(|r| r.0), "round {round} step {step}");
+                        q.pop();
+                        o.pop();
+                    }
+                    4 => {
+                        let drop = next(40) as usize;
+                        q.retain(|&k| ckey_col(k) != drop);
+                        o.retain(|r| ckey_col(r.0) != drop);
+                    }
+                    _ => {
+                        let k = ckey(next(12) as usize, next(40) as usize);
+                        q.push(k);
+                        o.push(Reverse(k));
+                    }
+                }
+                assert_eq!(q.len(), o.len(), "round {round} step {step}");
+            }
+            let mut rest = Vec::new();
+            while let Some(k) = q.peek() {
+                rest.push(k);
+                q.pop();
+            }
+            let want: Vec<u64> = std::iter::from_fn(|| o.pop().map(|r| r.0)).collect();
+            assert_eq!(rest, want, "round {round}");
+        }
+    }
+
+    /// `MinHeap4` must pop exactly the sequence `std`'s `BinaryHeap` pops
+    /// (the oracle), duplicates included, under random pushes, pops and
+    /// rebuilds from a vector: the pivot search's budget depends on it.
+    #[test]
+    fn min_heap4_matches_binary_heap() {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let mut seed: u64 = 0x1234_5678_9ABC_DEF1;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..20 {
+            let init: Vec<u64> = (0..next(200)).map(|_| next(64)).collect();
+            let mut h = MinHeap4::from_vec(init.clone());
+            let mut o: BinaryHeap<Reverse<u64>> = init.into_iter().map(Reverse).collect();
+            for step in 0..3_000 {
+                if next(3) == 0 {
+                    assert_eq!(h.peek(), o.peek().map(|r| r.0), "round {round} step {step}");
+                    h.pop();
+                    o.pop();
+                } else {
+                    let k = next(64);
+                    h.push(k);
+                    o.push(Reverse(k));
+                }
+            }
+            let mut rest = Vec::new();
+            while let Some(k) = h.peek() {
+                rest.push(k);
+                h.pop();
+            }
+            let want: Vec<u64> = std::iter::from_fn(|| o.pop().map(|r| r.0)).collect();
+            assert_eq!(rest, want, "round {round}");
+        }
+    }
 
     /// `RowCounts::min` against a brute-force minimum over the live rows,
     /// under random re-registrations and removals.
@@ -871,6 +1293,37 @@ mod tests {
     /// `Lists` must behave exactly like `Vec<Vec<T>>` under the operations the
     /// elimination uses — element order included, since the pivot search's
     /// tie-breaks read it. The oracle is `std`'s `Vec`.
+    /// `reset_full` plus the entries written in order must leave exactly the
+    /// state `reset` plus one `push`
+    /// per item leaves (every field, so every later operation agrees too),
+    /// including over a buffer that held something else before.
+    #[test]
+    fn lists_reset_full_equals_reset_then_push() {
+        let caps = [0usize, 3, 1, 0, 2, 5, 0];
+        let items: Vec<(usize, f64)> = (0..caps.iter().sum::<usize>())
+            .map(|k| (k * 7 % 5, k as f64 - 2.5))
+            .collect();
+        let mut pushed: Lists<(usize, f64)> = Lists::with_capacities(&[4, 4]);
+        pushed.push(1, (9, 9.0));
+        pushed.reset(&caps);
+        let mut it = items.iter();
+        for (j, &c) in caps.iter().enumerate() {
+            for _ in 0..c {
+                if let Some(&x) = it.next() {
+                    pushed.push(j, x);
+                }
+            }
+        }
+        let mut filled: Lists<(usize, f64)> = Lists::with_capacities(&[1, 6, 2]);
+        filled.push(0, (3, 3.0));
+        filled.reset_full(&caps);
+        filled.data.extend(items.iter().copied());
+        assert_eq!(filled.start, pushed.start);
+        assert_eq!(filled.len, pushed.len);
+        assert_eq!(filled.cap, pushed.cap);
+        assert_eq!(filled.data, pushed.data);
+    }
+
     #[test]
     fn lists_match_vec_of_vecs_under_random_ops() {
         let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
