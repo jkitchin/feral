@@ -12,6 +12,7 @@
 //! Gilbert–Peierls depth-first reach: the numeric solve runs only over the
 //! pivot positions reachable from the nonzeros of `A(:,qcol[k])`.
 
+use super::row_store::RowStore;
 use super::scaling::{compute_lu_scale, LuScale};
 use super::sparse_symbolic::SparseLuSymbolic;
 use super::{LuParams, LuPivoting, LuScaling, LuSingularAction, RefactorCause};
@@ -82,8 +83,9 @@ pub struct SparseLu {
     // U: upper triangular, one sorted row per pivot position, each row a list
     // of `(column_position, value)` with column >= row and the diagonal entry
     // FIRST (column == row). Mutable per-row storage so the Forrest–Tomlin
-    // update can do in-place row operations.
-    pub(super) u_rows: Vec<Vec<(usize, f64)>>,
+    // update can do in-place row operations; packed in one buffer so passes
+    // over the rows read memory in order (issue #232).
+    pub(super) u_rows: RowStore<(usize, f64)>,
     /// `perm[k]` = original row in pivot position `k` (`(P a)[k] = a[perm[k]]`).
     pub(super) perm: Vec<usize>,
     /// Inverse of `perm`: `perm_inv[orig_row] = pivot_position`. Used to seed the
@@ -112,7 +114,7 @@ pub struct SparseLu {
     /// rows `i < c`): after a Forrest–Tomlin symmetric permutation a column can
     /// hold entries at positions whose rank is above it but whose position index
     /// is below it. Maintained across updates; not used by the solves.
-    pub(super) u_above: Vec<Vec<usize>>,
+    pub(super) u_above: RowStore<usize>,
     /// Forrest–Tomlin column-replacement updates applied since the last
     /// factor/refactor. Each is a replayable bump elimination (`O(bump)`), so
     /// warm solves stay sparse (no dense eta chain).
@@ -262,14 +264,14 @@ impl SparseLu {
             l_col_ptr: Vec::new(),
             l_row_idx: Vec::new(),
             l_val: Vec::new(),
-            u_rows: Vec::new(),
+            u_rows: RowStore::default(),
             perm: Vec::new(),
             perm_inv: Vec::new(),
             uperm_inv: Vec::new(),
             uperm: Vec::new(),
             qcol: Vec::new(),
             qcol_inv: Vec::new(),
-            u_above: Vec::new(),
+            u_above: RowStore::default(),
             etas: Vec::new(),
             growth: 1.0,
             u_max0: f64::MIN_POSITIVE,
@@ -670,21 +672,23 @@ impl SparseLu {
         // per-row vectors with the diagonal entry first. Columns were emitted in
         // increasing order, so each row's strict-upper entries are sorted.
         let (u_row_ptr, u_col_idx, u_val) = transpose_to_csr(&u_col_ptr, &u_row_idx, &u_val, m);
-        let mut u_rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(m);
+        let mut u_ptr: Vec<usize> = Vec::with_capacity(m + 1);
+        let mut u_ent: Vec<(usize, f64)> = Vec::with_capacity(m + u_val.len());
+        u_ptr.push(0);
         for i in 0..m {
-            let mut row = Vec::with_capacity(1 + (u_row_ptr[i + 1] - u_row_ptr[i]));
-            row.push((i, u_diag[i])); // diagonal first
+            u_ent.push((i, u_diag[i])); // diagonal first
             for idx in u_row_ptr[i]..u_row_ptr[i + 1] {
-                row.push((u_col_idx[idx], u_val[idx]));
+                u_ent.push((u_col_idx[idx], u_val[idx]));
             }
-            u_rows.push(row);
+            u_ptr.push(u_ent.len());
         }
         Ok(assemble(
             m,
             l_col_ptr,
             l_row_idx,
             l_val,
-            u_rows,
+            &u_ptr,
+            &mut u_ent,
             perm,
             perm_inv,
             qcol,
@@ -759,10 +763,11 @@ impl SparseLu {
 
     /// Shared body of [`Self::factor_markowitz`] and
     /// [`Self::refactor_markowitz`]. Nothing in `self` is modified until the
-    /// elimination has succeeded, except that `U`-row buffers may be taken
-    /// from `row_pool` and `markowitz_work` may be emptied (buffer sources
-    /// whose contents are never read). `keep_work` keeps the elimination's
-    /// storage on `self` for the next call.
+    /// elimination has succeeded, except that `markowitz_work` may be emptied
+    /// (a buffer source whose contents are never read). `keep_work` keeps the
+    /// elimination's storage on `self` for the next call, together with the
+    /// outgoing factor's `perm`, `qcol`, `L` and `U` buffers as the next
+    /// call's output buffers.
     fn markowitz_into(
         &mut self,
         a: &SparseColMatrix,
@@ -772,13 +777,15 @@ impl SparseLu {
         params.validate()?;
         let m = a.m;
 
-        // Same scaling contract as `factor`: factor D_row Pi A D_col.
+        // Same scaling contract as `factor`: factor D_row Pi A D_col. The
+        // identity scale is made after the elimination succeeds, so it can
+        // take over the outgoing factor's when that was the identity too.
         let (scale, scaled) = if params.scaling == LuScaling::None {
-            (LuScale::identity(m), None)
+            (None, None)
         } else {
             let scale = compute_lu_scale(a, params.scaling)?;
             let mat = scale.apply_sparse(a)?;
-            (scale, Some(mat))
+            (Some(scale), Some(mat))
         };
         let a: &SparseColMatrix = scaled.as_ref().unwrap_or(a);
 
@@ -792,7 +799,6 @@ impl SparseLu {
                 params.markowitz_max_search,
                 params.zero_pivot_tol,
                 params.on_singular,
-                &mut self.row_pool,
                 self.l_val.len(),
                 self.markowitz_work.suhl_mut(),
             )?
@@ -803,7 +809,6 @@ impl SparseLu {
                 params.markowitz_max_search,
                 params.zero_pivot_tol,
                 params.on_singular,
-                &mut self.row_pool,
                 self.l_val.len(),
                 &mut self.markowitz_work,
             )?
@@ -813,14 +818,32 @@ impl SparseLu {
         }
 
         // ---- success: from here on `self` is overwritten ------------------
+        let scale = match scale {
+            Some(s) => s,
+            // Every factor made with `LuScaling::None` holds the identity.
+            None if self.params.scaling == LuScaling::None && self.scale.d_row.len() == m => {
+                std::mem::replace(&mut self.scale, LuScale::identity(0))
+            }
+            None => LuScale::identity(m),
+        };
+        // The outgoing factor's buffers become the next factor's output
+        // buffers (they are overwritten below either way).
+        if keep_work {
+            let w = self.markowitz_work.suhl_mut();
+            w.perm = std::mem::take(&mut self.perm);
+            w.qcol = std::mem::take(&mut self.qcol);
+            w.l_col_ptr = std::mem::take(&mut self.l_col_ptr);
+            w.l_row_idx = std::mem::take(&mut self.l_row_idx);
+            w.l_val = std::mem::take(&mut self.l_val);
+        }
+        // `perm` and `qcol` are permutations of `0..m`, so every slot of their
+        // inverses is written: resized, not cleared first.
         let mut perm_inv = std::mem::take(&mut self.perm_inv);
-        perm_inv.clear();
         perm_inv.resize(m, 0);
         for (k, &i) in mk.perm.iter().enumerate() {
             perm_inv[i] = k;
         }
         let mut qcol_inv = std::mem::take(&mut self.qcol_inv);
-        qcol_inv.clear();
         qcol_inv.resize(m, 0);
         for (k, &j) in mk.qcol.iter().enumerate() {
             qcol_inv[j] = k;
@@ -834,19 +857,21 @@ impl SparseLu {
         // pivot's own column is eliminated at its own step and every other entry
         // in the row sits in a column eliminated later, so position `k` is the
         // smallest in row `k` and sorting puts the diagonal first — which is the
-        // storage contract the Forrest-Tomlin update reads. Remapped in place:
-        // each row keeps its buffer.
+        // storage contract the Forrest-Tomlin update reads.
         //
-        // The same pass gathers what `assemble_into` would otherwise walk the
-        // rows twice more for (its `UStats`): each row is a separate
-        // allocation, so on a near-triangular basis with m = 17 470 every
-        // pass over them cost ~0.2 ms in pointer chasing (issue #232).
-        let mut u_rows = mk.u_rows_orig;
+        // The rows are packed (CSR over pivot positions) before this pass, so
+        // it and every later pass read memory in order; the same pass gathers
+        // `assemble_into`'s `UStats` (issue #232).
+        let (u_ptr, mut u_ent) = (mk.u_ptr, mk.u_ent);
+        let mut above_cnt = std::mem::take(&mut self.markowitz_work.suhl_mut().above_cnt);
+        above_cnt.clear();
+        above_cnt.resize(m, 0);
         let mut stats = UStats {
-            above_cnt: vec![0usize; m],
+            above_cnt,
             u_max: 0.0,
         };
-        for (k, r) in u_rows.iter_mut().enumerate() {
+        for k in 0..m {
+            let r = &mut u_ent[u_ptr[k]..u_ptr[k + 1]];
             for e in r.iter_mut() {
                 e.0 = qcol_inv[e.0];
                 stats.u_max = stats.u_max.max(e.1.abs());
@@ -854,7 +879,11 @@ impl SparseLu {
                     stats.above_cnt[e.0] += 1;
                 }
             }
-            r.sort_unstable_by_key(|&(c, _)| c);
+            // Most rows here have one to three entries, often already in
+            // order; the check is cheaper than the sort's call.
+            if !r.is_sorted_by_key(|&(c, _)| c) {
+                r.sort_unstable_by_key(|&(c, _)| c);
+            }
             debug_assert_eq!(r.first().map(|&(c, _)| c), Some(k));
         }
 
@@ -864,7 +893,8 @@ impl SparseLu {
             mk.l_col_ptr,
             l_row_idx,
             l_val,
-            u_rows,
+            &u_ptr,
+            &mut u_ent,
             mk.perm,
             perm_inv,
             mk.qcol,
@@ -876,8 +906,16 @@ impl SparseLu {
             false,
             true,
             0,
-            Some(stats),
+            Some(&stats),
         );
+        // The CSR index and the outgoing U's entry buffer are the next
+        // factor's output buffers.
+        if keep_work {
+            let w = self.markowitz_work.suhl_mut();
+            w.u_ptr = u_ptr;
+            w.u_ent = u_ent;
+            w.above_cnt = stats.above_cnt;
+        }
         Ok(())
     }
 
@@ -941,7 +979,7 @@ impl SparseLu {
     /// Forrest–Tomlin updates only through the `U` rows they rewrite — the base
     /// `L` is never touched.
     pub fn factor_nnz(&self) -> usize {
-        self.l_val.len() + self.u_rows.iter().map(|r| r.len()).sum::<usize>()
+        self.l_val.len() + self.u_rows.nnz()
     }
 
     /// Total elementary operations across all Forrest–Tomlin update etas — the
@@ -1129,7 +1167,8 @@ fn assemble(
     l_col_ptr: Vec<usize>,
     l_row_idx: Vec<usize>,
     l_val: Vec<f64>,
-    u_rows: Vec<Vec<(usize, f64)>>,
+    u_ptr: &[usize],
+    u_ent: &mut Vec<(usize, f64)>,
     perm: Vec<usize>,
     perm_inv: Vec<usize>,
     qcol: Vec<usize>,
@@ -1149,7 +1188,8 @@ fn assemble(
         l_col_ptr,
         l_row_idx,
         l_val,
-        u_rows,
+        u_ptr,
+        u_ent,
         perm,
         perm_inv,
         qcol,
@@ -1175,7 +1215,7 @@ struct UStats {
 }
 
 impl UStats {
-    fn of(u_rows: &[Vec<(usize, f64)>], m: usize) -> Self {
+    fn of(u_rows: &RowStore<(usize, f64)>, m: usize) -> Self {
         let mut st = UStats {
             above_cnt: vec![0usize; m],
             u_max: 0.0,
@@ -1205,7 +1245,8 @@ fn assemble_into(
     l_col_ptr: Vec<usize>,
     l_row_idx: Vec<usize>,
     l_val: Vec<f64>,
-    u_rows: Vec<Vec<(usize, f64)>>,
+    u_ptr: &[usize],
+    u_ent: &mut Vec<(usize, f64)>,
     perm: Vec<usize>,
     perm_inv: Vec<usize>,
     qcol: Vec<usize>,
@@ -1217,7 +1258,7 @@ fn assemble_into(
     used_dense_bump: bool,
     used_markowitz: bool,
     reach_visits: usize,
-    u_stats: Option<UStats>,
+    u_stats: Option<&UStats>,
 ) {
     let SparseLu {
         m: f_m,
@@ -1290,26 +1331,34 @@ fn assemble_into(
     // it widens to all off-diagonal holders only as FT updates permute U.
     // Lists are cleared and refilled, keeping their buffers; a count pass
     // sizes each one up front.
-    u_above.truncate(m);
-    u_above.resize_with(m, Vec::new);
+    // The new U takes over the store's index arrays; its old entry buffer is
+    // handed back through `u_ent` for the caller to recycle.
+    f_u_rows.assign_csr(u_ptr, u_ent);
+    let u_rows: &RowStore<(usize, f64)> = f_u_rows;
+    let owned_stats;
     let UStats {
         above_cnt: u_above_cnt,
         u_max,
-    } = u_stats.unwrap_or_else(|| UStats::of(&u_rows, m));
-    for (list, &n) in u_above.iter_mut().zip(u_above_cnt.iter()) {
-        list.clear();
-        list.reserve(n);
-    }
+    } = match u_stats {
+        Some(s) => s,
+        None => {
+            owned_stats = UStats::of(u_rows, m);
+            &owned_stats
+        }
+    };
+    // One buffer, each column's slot sized from the counts: filling it
+    // writes memory in order instead of into ~m separate lists.
+    u_above.reset_with_caps(u_above_cnt);
     for (i, row) in u_rows.iter().enumerate() {
         for &(c, _) in row.iter() {
             if c != i {
-                u_above[c].push(i);
+                u_above.push(c, i);
             }
         }
     }
 
     // Inverse of the scaling row permutation, for sparse-spike seeding.
-    scale_rperm_inv.clear();
+    // `rperm` is a permutation: every slot is written.
     scale_rperm_inv.resize(m, 0);
     for (i, &o) in scale.rperm.iter().enumerate() {
         scale_rperm_inv[o] = i;
@@ -1318,16 +1367,9 @@ fn assemble_into(
     // `max|U|` at factor: denominator of the element-growth monitor (L5).
     *f_u_max0 = u_max.max(f64::MIN_POSITIVE);
 
-    // The outgoing U rows become free buffers for the next factor's rows and
-    // for the FT update's row rebuilds. Bounded so a long-lived factor whose
-    // dimension shrinks does not hoard them.
-    let old_rows = std::mem::replace(f_u_rows, u_rows);
-    for row in old_rows {
-        if row_pool.len() >= m {
-            break;
-        }
-        row_pool.push(row);
-    }
+    // Bounded so a long-lived factor whose dimension shrinks does not hoard
+    // row buffers.
+    row_pool.truncate(m);
     saved_pool.truncate(m);
 
     fn refill<T: Copy>(v: &mut Vec<T>, m: usize, x: T) {

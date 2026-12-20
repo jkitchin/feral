@@ -70,8 +70,10 @@ pub(super) struct MarkowitzFactor {
     pub l_row_idx: Vec<usize>,
     pub l_val: Vec<f64>,
     /// `U` row per pivot position, entries `(original column, value)`, the
-    /// diagonal included but not necessarily first.
-    pub u_rows_orig: Vec<Vec<(usize, f64)>>,
+    /// diagonal included but not necessarily first, the rows packed in one
+    /// buffer: row `k` is `u_ent[u_ptr[k]..u_ptr[k + 1]]`.
+    pub u_ptr: Vec<usize>,
+    pub u_ent: Vec<(usize, f64)>,
     /// `max|A|` of the factored (possibly scaled) matrix.
     pub a_max: f64,
 }
@@ -584,12 +586,10 @@ fn refill<T: Clone>(v: &mut Vec<T>, n: usize, x: T) {
 /// examined and a candidate is in hand. `zero_pivot_tol` is scaled by `max|A|`
 /// exactly as the Gilbert–Peierls path scales it.
 ///
-/// `row_pool` supplies recycled buffers for the `U` rows (popped, cleared,
-/// refilled; an empty pool allocates), and `l_nnz_hint` pre-sizes the `L`
-/// arrays. Both only change where memory comes from, never the result; they
-/// are how [`SparseLu::refactor_markowitz`](super::SparseLu::refactor_markowitz)
-/// avoids one allocation per pivot (issue #232). `work` is the elimination's
-/// own storage, likewise only a source of buffers.
+/// `l_nnz_hint` pre-sizes the `L` arrays, and `work` is the elimination's own
+/// storage, including spare output buffers (the outgoing factor's, on
+/// [`SparseLu::refactor_markowitz`](super::SparseLu::refactor_markowitz)).
+/// Both only change where memory comes from, never the result (issue #232).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn markowitz_factor(
     a: &SparseColMatrix,
@@ -597,7 +597,6 @@ pub(super) fn markowitz_factor(
     max_search: usize,
     zero_pivot_tol: f64,
     on_singular: LuSingularAction,
-    row_pool: &mut Vec<Vec<(usize, f64)>>,
     l_nnz_hint: usize,
     work: &mut MarkowitzWork,
 ) -> Result<MarkowitzFactor, FeralError> {
@@ -628,7 +627,7 @@ pub(super) fn markowitz_factor(
         mut scanned,
         mut heap_cnt,
         mut rfill,
-        suhl,
+        mut suhl,
     } = std::mem::take(work);
     let m = a.m;
     // Heap keys and the list records store row and column indices (and
@@ -763,13 +762,22 @@ pub(super) fn markowitz_factor(
     scanned.clear();
 
     // ---- output ----------------------------------------------------------
-    let mut perm = Vec::with_capacity(m);
-    let mut qcol = Vec::with_capacity(m);
-    let mut l_col_ptr = Vec::with_capacity(m + 1);
-    let mut l_row_idx: Vec<usize> = Vec::with_capacity(l_nnz_hint);
-    let mut l_val: Vec<f64> = Vec::with_capacity(l_nnz_hint);
+    fn spare<T>(v: &mut Vec<T>, cap: usize) -> Vec<T> {
+        let mut v = std::mem::take(v);
+        v.clear();
+        v.reserve(cap);
+        v
+    }
+    let mut perm = spare(&mut suhl.perm, m);
+    let mut qcol = spare(&mut suhl.qcol, m);
+    let mut l_col_ptr = spare(&mut suhl.l_col_ptr, m + 1);
+    let mut l_row_idx = spare(&mut suhl.l_row_idx, l_nnz_hint);
+    let mut l_val = spare(&mut suhl.l_val, l_nnz_hint);
     l_col_ptr.push(0);
-    let mut u_rows_orig: Vec<Vec<(usize, f64)>> = Vec::with_capacity(m);
+    // U rows in pivot order, back to back (see `MarkowitzFactor::u_ptr`).
+    let mut u_ptr = spare(&mut suhl.u_ptr, m + 1);
+    let mut u_ent = spare(&mut suhl.u_ent, a.values.len());
+    u_ptr.push(0);
 
     for _step in 0..m {
         // ---- pivot search ------------------------------------------------
@@ -998,12 +1006,9 @@ pub(super) fn markowitz_factor(
         // U row: diagonal plus the surviving row entries. This buffer becomes
         // the `SparseLu` U-row storage itself (the caller remaps it in place),
         // so it comes from the pool when one is supplied.
-        let mut urow = row_pool.pop().unwrap_or_default();
-        urow.clear();
-        urow.reserve(1 + uvec.len());
-        urow.push((pj, pv));
-        urow.extend_from_slice(&uvec);
-        u_rows_orig.push(urow);
+        u_ent.push((pj, pv));
+        u_ent.extend_from_slice(&uvec);
+        u_ptr.push(u_ent.len());
 
         // L column: the multipliers, in original rows.
         for &(i, mult) in lvec.iter() {
@@ -1154,7 +1159,8 @@ pub(super) fn markowitz_factor(
         l_col_ptr,
         l_row_idx,
         l_val,
-        u_rows_orig,
+        u_ptr,
+        u_ent,
         a_max,
     })
 }

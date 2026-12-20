@@ -18,6 +18,7 @@ pub mod dense_solve;
 pub mod dense_update;
 pub(crate) mod markowitz;
 pub(crate) mod markowitz_suhl;
+pub(crate) mod row_store;
 pub mod scaling;
 pub mod sparse_factor;
 pub(crate) mod sparse_hyper;

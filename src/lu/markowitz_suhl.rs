@@ -247,6 +247,18 @@ pub(super) struct SuhlWork {
     seen: Vec<u32>,
     lvec: Vec<(u32, f64)>,
     uvec: Vec<(u32, f64)>,
+    /// Spare output buffers, handed back by the caller once the factor is
+    /// assembled (the outgoing factor's, on an in-place refactor), so a
+    /// refactor writes into memory it already owns.
+    pub(super) u_ptr: Vec<usize>,
+    pub(super) u_ent: Vec<(usize, f64)>,
+    pub(super) perm: Vec<usize>,
+    pub(super) qcol: Vec<usize>,
+    pub(super) l_col_ptr: Vec<usize>,
+    pub(super) l_row_idx: Vec<usize>,
+    pub(super) l_val: Vec<f64>,
+    /// `UStats::above_cnt` buffer of the caller.
+    pub(super) above_cnt: Vec<usize>,
 }
 
 #[inline]
@@ -276,7 +288,6 @@ pub(super) fn suhl_factor(
     max_search: usize,
     zero_pivot_tol: f64,
     on_singular: LuSingularAction,
-    row_pool: &mut Vec<Vec<(usize, f64)>>,
     l_nnz_hint: usize,
     work: &mut SuhlWork,
 ) -> Result<MarkowitzFactor, FeralError> {
@@ -310,6 +321,14 @@ pub(super) fn suhl_factor(
         seen,
         lvec,
         uvec,
+        u_ptr,
+        u_ent,
+        perm: spare_perm,
+        qcol: spare_qcol,
+        l_col_ptr: spare_l_col_ptr,
+        l_row_idx: spare_l_row_idx,
+        l_val: spare_l_val,
+        above_cnt: _,
     } = work;
 
     let mut a_max = 0.0_f64;
@@ -338,8 +357,11 @@ pub(super) fn suhl_factor(
     let nnz = rptr[m];
     rfill.clear();
     rfill.extend_from_slice(&rptr[..m]);
-    refill(rcol, nnz, 0);
-    refill(rval, nnz, 0.0);
+    // Every slot is written by the scatter below, so a reused buffer is
+    // resized, not cleared: zeroing it first is about 0.6 MB of memory
+    // traffic per factor at m = 17 470 (issue #232).
+    rcol.resize(nnz, 0);
+    rval.resize(nnz, 0.0);
     for j in 0..m {
         for idx in a.col_ptr[j]..a.col_ptr[j + 1] {
             let v = a.values[idx];
@@ -355,13 +377,27 @@ pub(super) fn suhl_factor(
     refill(alive_r, m, true);
     refill(alive_c, m, true);
 
-    let mut perm: Vec<usize> = Vec::with_capacity(m);
-    let mut qcol: Vec<usize> = Vec::with_capacity(m);
-    let mut l_col_ptr: Vec<usize> = Vec::with_capacity(m + 1);
-    let mut l_row_idx: Vec<usize> = Vec::with_capacity(l_nnz_hint);
-    let mut l_val: Vec<f64> = Vec::with_capacity(l_nnz_hint);
+    fn spare<T>(v: &mut Vec<T>, cap: usize) -> Vec<T> {
+        let mut v = std::mem::take(v);
+        v.clear();
+        v.reserve(cap);
+        v
+    }
+    let mut perm = spare(spare_perm, m);
+    let mut qcol = spare(spare_qcol, m);
+    let mut l_col_ptr = spare(spare_l_col_ptr, m + 1);
+    let mut l_row_idx = spare(spare_l_row_idx, l_nnz_hint);
+    let mut l_val = spare(spare_l_val, l_nnz_hint);
     l_col_ptr.push(0);
-    let mut u_rows_orig: Vec<Vec<(usize, f64)>> = Vec::with_capacity(m);
+    // U rows in pivot order, back to back: row `k` is
+    // `u_ent[u_ptr[k]..u_ptr[k + 1]]` (original columns, pivot first).
+    let mut u_ptr = std::mem::take(u_ptr);
+    let mut u_ent = std::mem::take(u_ent);
+    u_ptr.clear();
+    u_ent.clear();
+    u_ptr.reserve(m + 1);
+    u_ent.reserve(a.values.len());
+    u_ptr.push(0);
 
     // ---- stage 1a: column singletons --------------------------------------
     stack.clear();
@@ -388,20 +424,18 @@ pub(super) fn suhl_factor(
         perm.push(i);
         qcol.push(j);
         l_col_ptr.push(l_row_idx.len());
-        let mut urow = row_pool.pop().unwrap_or_default();
-        urow.clear();
-        urow.push((j, v));
+        u_ent.push((j, v));
         for t in rptr[i]..rptr[i + 1] {
             let k = rcol[t] as usize;
             if alive_c[k] {
-                urow.push((k, rval[t]));
+                u_ent.push((k, rval[t]));
                 ccnt[k] -= 1;
                 if ccnt[k] == 1 {
                     stack.push(k as u32);
                 }
             }
         }
-        u_rows_orig.push(urow);
+        u_ptr.push(u_ent.len());
     }
 
     // ---- stage 1b: row singletons -----------------------------------------
@@ -453,10 +487,8 @@ pub(super) fn suhl_factor(
             }
         }
         l_col_ptr.push(l_row_idx.len());
-        let mut urow = row_pool.pop().unwrap_or_default();
-        urow.clear();
-        urow.push((j, v));
-        u_rows_orig.push(urow);
+        u_ent.push((j, v));
+        u_ptr.push(u_ent.len());
     }
 
     // ---- stage 2: the kernel ----------------------------------------------
@@ -478,7 +510,6 @@ pub(super) fn suhl_factor(
             max_search,
             ztol,
             on_singular,
-            row_pool,
             KernelBufs {
                 k_row_orig,
                 k_col_orig,
@@ -501,7 +532,8 @@ pub(super) fn suhl_factor(
                 l_col_ptr: &mut l_col_ptr,
                 l_row_idx: &mut l_row_idx,
                 l_val: &mut l_val,
-                u_rows_orig: &mut u_rows_orig,
+                u_ptr: &mut u_ptr,
+                u_ent: &mut u_ent,
             },
         )?;
     }
@@ -512,7 +544,8 @@ pub(super) fn suhl_factor(
         l_col_ptr,
         l_row_idx,
         l_val,
-        u_rows_orig,
+        u_ptr,
+        u_ent,
         a_max,
     })
 }
@@ -540,7 +573,8 @@ struct KernelOut<'a> {
     l_col_ptr: &'a mut Vec<usize>,
     l_row_idx: &'a mut Vec<usize>,
     l_val: &'a mut Vec<f64>,
-    u_rows_orig: &'a mut Vec<Vec<(usize, f64)>>,
+    u_ptr: &'a mut Vec<usize>,
+    u_ent: &'a mut Vec<(usize, f64)>,
 }
 
 /// Remove `x` from list `j` of a pattern pool (it must be there at most once).
@@ -558,7 +592,6 @@ fn kernel(
     max_search: usize,
     ztol: f64,
     on_singular: LuSingularAction,
-    row_pool: &mut Vec<Vec<(usize, f64)>>,
     b: KernelBufs<'_>,
     out: KernelOut<'_>,
 ) -> Result<(), FeralError> {
@@ -813,14 +846,11 @@ fn kernel(
             out.l_val.push(l);
         }
         out.l_col_ptr.push(out.l_row_idx.len());
-        let mut urow = row_pool.pop().unwrap_or_default();
-        urow.clear();
-        urow.reserve(1 + uvec.len());
-        urow.push((k_col_orig[pj] as usize, pv));
+        out.u_ent.push((k_col_orig[pj] as usize, pv));
         for &(jc, v) in uvec.iter() {
-            urow.push((k_col_orig[jc as usize] as usize, v));
+            out.u_ent.push((k_col_orig[jc as usize] as usize, v));
         }
-        out.u_rows_orig.push(urow);
+        out.u_ptr.push(out.u_ent.len());
 
         // ---- rank-1 update, column by column -------------------------------
         if !lvec.is_empty() {

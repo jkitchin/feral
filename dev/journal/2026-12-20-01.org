@@ -232,3 +232,43 @@ QPLIB_1157 profile: kernel update loop re-sliced the pool per entry
 stamp array instead: output identical (piperout-d27, QPLIB_1157, 40
 seeds); QPLIB_1157 in place 5.16 -> 4.40 ms, piperout flat (2.91 vs
 3.03 median, 2.49 vs 2.42 min; noise).
+
+* 16:15 :issue-232:markowitz-suhl:profile:
+Continued toward HiGHS parity. Interleaved in-place medians (3 rounds):
+piperout 2.48-3.13 ms vs HiGHS 2.18-2.32; QPLIB_1157 4.33-4.42 vs
+3.60-3.92; QPLIB_3852 0.099-0.139 vs 0.092-0.140; bchoco06 0.058-0.063
+vs 0.051-0.068. Small bases are at parity; the gap is on the two large
+ones. Phase timers (temporary, not committed) on piperout in place:
+setup 0.39, stage1 0.67, kernel 0.72, remapU 0.32, uabove 0.19, lrowidx
+0.08, refill 0.06, other ~0.13 ms. QPLIB_1157: kernel 3.37, remapU 0.30,
+remapL 0.19. callgrind note: memset (rep stosb) is counted per byte, so
+its Ir share (11%) overstates its cost. Fresh factor: 172k
+Vec<(usize,f64)> grow_one calls over 14 factors (every U row allocated).
+Next: flat U storage in SparseLu (plan dev/plans/lu-flat-u.md).
+
+* 17:40 :issue-232:lu:flat-u:benchmark:
+SparseLu now stores U and u_above in one buffer each (src/lu/row_store.rs,
+RowStore: per-row start/len/cap, a row that outgrows its slot moves to
+the end, compaction when dead > live slots). Both Markowitz rules write U
+flat (CSR in pivot order) straight into it; the outgoing factor's perm,
+qcol, L and U buffers are reused by the next in-place refactor; rcol/rval,
+perm_inv, qcol_inv and scale_rperm_inv are resized, not zeroed (every slot
+is overwritten); the identity scale is reused. Entry order inside rows is
+unchanged, so arithmetic is identical: digests unchanged on piperout,
+QPLIB_1157, QPLIB_3852, bchoco06 under both rules; 40-seed sweep output
+identical (md5 636cde76... Markowitz, a2ca3655... Suhl).
+Finding on the way: wall time here is memory-bound. callgrind with a 2 MB
+LL (this CPU's L2): in-place Suhl refactor had ~175k L2 misses per call,
+60% of them writes (zeroing, fresh buffers, per-row Vec pushes). After:
+Suhl Ir 264.2M -> 253.3M (11 refactors), LL misses 1.93M -> 1.77M;
+Markowitz Ir 416.7M -> 415.8M, LL misses 3.68M -> 2.69M.
+Interleaved 8 x 200 on piperout (median / min, ms): Suhl in place 3.31 /
+2.41 -> 2.75 / 2.32, fresh 4.14 / 3.25 -> 3.08 / 2.48; Markowitz in place
+5.46 / 4.26 -> 4.33 / 3.50, fresh 8.20 / 5.23 -> 5.50 / 3.93. HiGHS same
+window 2.53-2.86 / 2.28-2.68. A first cut that only flattened U was a
+wash on time (remap still memory-bound); skipping sorts of already-sorted
+rows changed nothing (0.32 ms either way) and was kept as harmless.
+Tests: cargo test --release --workspace 1413 passed, 0 failed; LU tests
+with lu-ft-invariant-check 124 passed. lu_update_alloc_probe fails with
+that feature on both HEAD and this change (the checker itself allocates
+~1566/update); without it, 10.2 allocs/update.
