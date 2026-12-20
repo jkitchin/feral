@@ -6503,3 +6503,14 @@ gate it on a golden pivot test, not on fill.
   (5 reps). B-tree search and node inserts cost ~300 Ir per elimination
   push, more than the pops they replace. An exact in-place walk needs a
   structure whose insert is as cheap as a 4-ary heap push.
+
+## 2026-12-20: MarkowitzSuhl dense tail in kernel column order (issue #232)
+
+- First cut of the dense tail took columns in kernel order (the first
+  remaining column with max > ztol) with partial pivoting by rows.
+  QPLIB_1157 (kernel 611, dense from step ~420) fill 40,224 -> 52,630
+  (+31%) switching at density 0.3, 44,702 (+11%) at 0.5, 41,722 (+3.7%)
+  at 0.7; in-place time 4.45 -> 3.19-3.79 ms. Every solve walks the
+  fill, so +11% to +31% was not acceptable. Replaced by taking the
+  remaining column with the fewest live entries (counts kept in the
+  update pass): 41,725 (+3.7%) at 0.5 with the same time gain.

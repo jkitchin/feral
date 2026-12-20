@@ -416,6 +416,149 @@ fn numerically_singular_kernel() {
     }
 }
 
+/// Dense `n x n`, diagonally weighted: the whole matrix is the kernel, so
+/// the elimination goes dense at once (for `n` at or above the switch
+/// dimension, 16).
+fn dense_random(n: usize, seed: u64) -> SparseColMatrix {
+    let mut rng = Rng(seed * 31 + 5);
+    let mut t: Vec<(usize, usize, f64)> = Vec::new();
+    for j in 0..n {
+        for i in 0..n {
+            let mut v = rng.next_f64();
+            if i == j {
+                v += 2.0;
+            }
+            if v != 0.0 {
+                t.push((i, j, v));
+            }
+        }
+    }
+    build(n, &mut t)
+}
+
+/// The dense tail on fully dense kernels, sizes straddling the switch
+/// dimension: `P B Q = L U` against `B`, `|L| <= 1` (partial pivoting takes
+/// the column maximum), at most `n^2` stored entries, and solves as
+/// accurate as the `Markowitz` reference's.
+#[test]
+fn dense_kernels_take_the_dense_tail() {
+    for &n in &[15usize, 16, 17, 33, 64] {
+        for seed in 0..3u64 {
+            let a = dense_random(n, seed);
+            let mut lu = SparseLu::factor_markowitz(&a, suhl()).expect("factor");
+            let res = residual(&a, &lu);
+            assert!(res < 1e-13, "n {n} seed {seed}: residual {res:e}");
+            let lmax = max_abs_l(&lu);
+            assert!(lmax <= 1.0, "n {n} seed {seed}: max|L| {lmax}");
+            assert!(
+                lu.factor_nnz() <= n * n,
+                "n {n}: {} stored",
+                lu.factor_nnz()
+            );
+            let mut reference = SparseLu::factor_markowitz(&a, LuParams::default()).expect("ref");
+            let err = solve_error(&a, &mut lu, seed);
+            let ref_err = solve_error(&a, &mut reference, seed);
+            assert!(
+                err <= 1e-10_f64.max(100.0 * ref_err),
+                "n {n} seed {seed}: solve error {err:e} vs reference {ref_err:e}"
+            );
+        }
+    }
+}
+
+/// Sparse kernels that fill in and switch to the dense tail part-way (the
+/// kernel has a few hundred rows at about five entries per column).
+#[test]
+fn filling_kernels_switch_part_way() {
+    for seed in 0..4u64 {
+        for a in [random_sparse(150, 5, seed), near_triangular(500, 160, seed)] {
+            let mut lu = SparseLu::factor_markowitz(&a, suhl()).expect("factor");
+            let res = residual(&a, &lu);
+            assert!(res < 1e-12, "seed {seed}: residual {res:e}");
+            let lmax = max_abs_l(&lu);
+            assert!(lmax <= 1.0 / 0.1 + 1e-12, "seed {seed}: max|L| {lmax}");
+            let mut reference = SparseLu::factor_markowitz(&a, LuParams::default()).expect("ref");
+            let err = solve_error(&a, &mut lu, seed);
+            let ref_err = solve_error(&a, &mut reference, seed);
+            assert!(
+                err <= 1e-9_f64.max(100.0 * ref_err),
+                "seed {seed}: solve error {err:e} vs reference {ref_err:e}"
+            );
+            // Fill stays near the reference's: the dense tail takes the
+            // sparsest column first.
+            assert!(
+                (lu.factor_nnz() as f64) <= 1.5 * reference.factor_nnz() as f64,
+                "seed {seed}: fill {} vs reference {}",
+                lu.factor_nnz(),
+                reference.factor_nnz()
+            );
+        }
+    }
+}
+
+/// Singular inside the dense tail: two equal columns in a dense block.
+/// `Fail` reports one of them, as the `Markowitz` reference does;
+/// `PerturbToEps` returns a finite factor that reconstructs `B` except in
+/// the perturbed entry's column.
+#[test]
+fn singular_dense_tail() {
+    let n = 24;
+    let mut t: Vec<(usize, usize, f64)> = Vec::new();
+    let mut rng = Rng(99);
+    let dup: Vec<f64> = (0..n).map(|_| rng.next_f64() + 0.5).collect();
+    for j in 0..n {
+        for (i, &di) in dup.iter().enumerate() {
+            let v = if j == 5 || j == 11 {
+                di
+            } else {
+                rng.next_f64() + if i == j { 2.0 } else { 0.0 }
+            };
+            if v != 0.0 {
+                t.push((i, j, v));
+            }
+        }
+    }
+    let a = build(n, &mut t);
+    match SparseLu::factor_markowitz(&a, suhl()) {
+        Err(FeralError::SingularBasis { column }) => {
+            assert!(column == 5 || column == 11, "reported column {column}");
+        }
+        other => panic!("expected SingularBasis, got {:?}", other.map(|lu| lu.dim())),
+    }
+    assert!(matches!(
+        SparseLu::factor_markowitz(&a, LuParams::default()),
+        Err(FeralError::SingularBasis { .. })
+    ));
+    let p = LuParams {
+        on_singular: LuSingularAction::PerturbToEps { abs_floor: 1e-10 },
+        ..suhl()
+    };
+    let lu = SparseLu::factor_markowitz(&a, p).expect("perturbed factor");
+    let (perm, qcol) = (lu.perm(), lu.qcol());
+    let d = dense_of(&a);
+    let mut worst = 0.0_f64;
+    let mut wrong_cols = std::collections::BTreeSet::new();
+    for i in 0..n {
+        for j in 0..n {
+            let mut s = 0.0;
+            for k in 0..=i.min(j) {
+                s += lu.l_dense(i, k) * lu.u_dense(k, j);
+            }
+            assert!(s.is_finite());
+            let e = (d[perm[i]][qcol[j]] - s).abs();
+            if e > 1e-9 {
+                wrong_cols.insert(qcol[j]);
+            }
+            worst = worst.max(e);
+        }
+    }
+    // Only the perturbed column may differ from `B`, and by about the
+    // cancelled entry's size, not by a blow-up.
+    assert!(wrong_cols.len() <= 1, "columns off: {wrong_cols:?}");
+    assert!(wrong_cols.iter().all(|&c| c == 5 || c == 11));
+    assert!(worst < 10.0, "worst entry error {worst:e}");
+}
+
 /// Exact cancellation in the kernel update is dropped, not stored (same check
 /// as the `Markowitz` test: stored count equals nonzero count, and the
 /// symbolic replay shows cancellation really happened).

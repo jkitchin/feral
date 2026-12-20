@@ -49,6 +49,14 @@ use crate::error::FeralError;
 
 const NIL: u32 = u32::MAX;
 
+/// The kernel finishes with dense elimination once the live block of
+/// dimension `d` holds at least `DENSE_FRAC * d^2` entries, for
+/// `DENSE_MIN <= d <= DENSE_MAX` (`DENSE_MAX` bounds the `d^2` buffer:
+/// 2048^2 doubles is 32 MiB).
+const DENSE_FRAC: f64 = 0.5;
+const DENSE_MIN: usize = 16;
+const DENSE_MAX: usize = 2048;
+
 /// Variable-length lists packed in one buffer; a list that outgrows its slot
 /// moves to the end with doubled capacity. The kernel's active matrix.
 #[derive(Debug, Clone, Default)]
@@ -247,6 +255,11 @@ pub(super) struct SuhlWork {
     seen: Vec<u32>,
     lvec: Vec<(u32, f64)>,
     uvec: Vec<(u32, f64)>,
+    /// Dense tail: the live block, column-major, and its kernel rows and
+    /// columns.
+    dense: Vec<f64>,
+    drow: Vec<u32>,
+    dcol: Vec<u32>,
     /// Spare output buffers, handed back by the caller once the factor is
     /// assembled (the outgoing factor's, on an in-place refactor), so a
     /// refactor writes into memory it already owns.
@@ -321,6 +334,9 @@ pub(super) fn suhl_factor(
         seen,
         lvec,
         uvec,
+        dense,
+        drow,
+        dcol,
         u_ptr,
         u_ent,
         perm: spare_perm,
@@ -525,6 +541,9 @@ pub(super) fn suhl_factor(
                 seen,
                 lvec,
                 uvec,
+                dense,
+                drow,
+                dcol,
             },
             KernelOut {
                 perm: &mut perm,
@@ -565,6 +584,9 @@ struct KernelBufs<'a> {
     seen: &'a mut Vec<u32>,
     lvec: &'a mut Vec<(u32, f64)>,
     uvec: &'a mut Vec<(u32, f64)>,
+    dense: &'a mut Vec<f64>,
+    drow: &'a mut Vec<u32>,
+    dcol: &'a mut Vec<u32>,
 }
 
 struct KernelOut<'a> {
@@ -575,6 +597,182 @@ struct KernelOut<'a> {
     l_val: &'a mut Vec<f64>,
     u_ptr: &'a mut Vec<usize>,
     u_ent: &'a mut Vec<(usize, f64)>,
+}
+
+/// What the dense tail reads of the sparse kernel's state.
+struct LiveBlock<'a> {
+    k_row_orig: &'a [u32],
+    k_col_orig: &'a [u32],
+    cols: &'a Pool<KEnt>,
+    alive_r: &'a [bool],
+    alive_c: &'a [bool],
+}
+
+/// Finish the kernel densely: the `d` live rows and columns are gathered
+/// into a column-major `d x d` block and eliminated right-looking with
+/// partial pivoting by rows. The pivot is its column's maximum, so it
+/// passes the threshold test for any `u <= 1`. Each step takes the
+/// remaining column with the fewest live entries among those whose live
+/// maximum exceeds `ztol` (fill: a sparse column first); when no column
+/// qualifies, the
+/// sparse kernel's singular rule applies unchanged (smallest original
+/// column; `PerturbToEps` pivots it at the live row with the smallest
+/// kernel index). Output is written exactly as the sparse kernel writes
+/// it; exact zeros are not stored.
+fn dense_tail(
+    blk: LiveBlock<'_>,
+    d: usize,
+    ztol: f64,
+    on_singular: LuSingularAction,
+    bufs: (&mut Vec<f64>, &mut Vec<u32>, &mut Vec<u32>),
+    out: KernelOut<'_>,
+) -> Result<(), FeralError> {
+    let (a, drow, dcol) = bufs;
+    let nk = blk.k_col_orig.len();
+    drow.clear();
+    drow.extend((0..nk as u32).filter(|&i| blk.alive_r[i as usize]));
+    dcol.clear();
+    dcol.extend((0..nk as u32).filter(|&j| blk.alive_c[j as usize]));
+    if drow.len() != d || dcol.len() != d {
+        return Err(FeralError::InvalidInput(format!(
+            "MarkowitzSuhl dense tail: {} live rows and {} live columns, expected {d}",
+            drow.len(),
+            dcol.len()
+        )));
+    }
+    let mut rmap = vec![NIL; nk];
+    for (t, &i) in drow.iter().enumerate() {
+        rmap[i as usize] = t as u32;
+    }
+    a.clear();
+    a.resize(d * d, 0.0);
+    for (c, &j) in dcol.iter().enumerate() {
+        let colv = &mut a[c * d..(c + 1) * d];
+        for e in blk.cols.get(j as usize).iter() {
+            let t = rmap[e.row as usize];
+            if t != NIL {
+                colv[t as usize] = e.val;
+            }
+        }
+    }
+
+    // Live count and maximum of each column over the rows not yet pivoted,
+    // refreshed in the same pass as each column's update.
+    let mut ccnt: Vec<u32> = Vec::with_capacity(d);
+    let mut cmx: Vec<f64> = Vec::with_capacity(d);
+    for c in 0..d {
+        let col = &a[c * d..(c + 1) * d];
+        ccnt.push(col.iter().filter(|&&v| v != 0.0).count() as u32);
+        cmx.push(col.iter().fold(0.0_f64, |m, &v| m.max(v.abs())));
+    }
+
+    for k in 0..d {
+        // ---- column: the sparsest remaining one with a usable maximum ----
+        let mut chosen: Option<usize> = None;
+        for c in k..d {
+            if cmx[c] > ztol && chosen.is_none_or(|b| ccnt[c] < ccnt[b]) {
+                chosen = Some(c);
+            }
+        }
+        let (c, p) = match chosen {
+            Some(c) => {
+                // The first row holding the column maximum (partial pivoting).
+                let col = &a[c * d..(c + 1) * d];
+                let mut p = k;
+                let mut best = 0.0_f64;
+                for (i, &v) in col.iter().enumerate().skip(k) {
+                    if v.abs() > best {
+                        best = v.abs();
+                        p = i;
+                    }
+                }
+                (c, p)
+            }
+            None => {
+                // Every remaining column is at or below `ztol`.
+                let col = (k..d)
+                    .min_by_key(|&c| blk.k_col_orig[dcol[c] as usize])
+                    .unwrap_or(k);
+                match on_singular {
+                    LuSingularAction::Fail => {
+                        return Err(FeralError::SingularBasis {
+                            column: blk.k_col_orig[dcol[col] as usize] as usize,
+                        });
+                    }
+                    LuSingularAction::PerturbToEps { abs_floor } => {
+                        let row = (k..d).min_by_key(|&i| drow[i]).unwrap_or(k);
+                        let mag = abs_floor.max(f64::MIN_POSITIVE);
+                        let x = &mut a[col * d + row];
+                        *x = if *x < 0.0 { -mag } else { mag };
+                        (col, row)
+                    }
+                }
+            }
+        };
+        if c != k {
+            for i in 0..d {
+                a.swap(k * d + i, c * d + i);
+            }
+            dcol.swap(k, c);
+            ccnt.swap(k, c);
+            cmx.swap(k, c);
+        }
+        if p != k {
+            for j in 0..d {
+                a.swap(j * d + k, j * d + p);
+            }
+            drow.swap(k, p);
+        }
+
+        // ---- write row k of U and column k of L --------------------------
+        let pv = a[k * d + k];
+        out.perm.push(blk.k_row_orig[drow[k] as usize] as usize);
+        out.qcol.push(blk.k_col_orig[dcol[k] as usize] as usize);
+        let inv = 1.0 / pv;
+        for i in k + 1..d {
+            let l = a[k * d + i] * inv;
+            a[k * d + i] = l;
+            if l != 0.0 {
+                out.l_row_idx
+                    .push(blk.k_row_orig[drow[i] as usize] as usize);
+                out.l_val.push(l);
+            }
+        }
+        out.l_col_ptr.push(out.l_row_idx.len());
+        out.u_ent
+            .push((blk.k_col_orig[dcol[k] as usize] as usize, pv));
+        for j in k + 1..d {
+            let v = a[j * d + k];
+            if v != 0.0 {
+                out.u_ent
+                    .push((blk.k_col_orig[dcol[j] as usize] as usize, v));
+            }
+        }
+        out.u_ptr.push(out.u_ent.len());
+
+        // ---- rank-1 update of the trailing block -------------------------
+        let (head, tail) = a.split_at_mut((k + 1) * d);
+        let lcol = &head[k * d + k + 1..k * d + d];
+        for j in 0..d - k - 1 {
+            let col = &mut tail[j * d..(j + 1) * d];
+            let ukj = col[k];
+            if ukj == 0.0 {
+                // Row `k` held no entry here: count and maximum over the
+                // remaining rows are unchanged.
+                continue;
+            }
+            let mut cnt = 0u32;
+            let mut mx = 0.0_f64;
+            for (x, &l) in col[k + 1..].iter_mut().zip(lcol.iter()) {
+                *x -= l * ukj;
+                cnt += (*x != 0.0) as u32;
+                mx = mx.max(x.abs());
+            }
+            ccnt[k + 1 + j] = cnt;
+            cmx[k + 1 + j] = mx;
+        }
+    }
+    Ok(())
 }
 
 /// Remove `x` from list `j` of a pattern pool (it must be there at most once).
@@ -610,6 +808,9 @@ fn kernel(
         seen,
         lvec,
         uvec,
+        dense,
+        drow,
+        dcol,
     } = b;
     let nk = k_col_orig.len();
 
@@ -659,7 +860,21 @@ fn kernel(
     let mut alive_c = vec![true; nk];
     let mut alive_r = vec![true; nk];
 
-    for _step in 0..nk {
+    // Live entries of the active block, kept current through the
+    // elimination so the dense switch costs nothing to test.
+    let mut live: usize = (0..nk).map(|j| cols.len(j)).sum();
+    for step in 0..nk {
+        let d = nk - step;
+        if (DENSE_MIN..=DENSE_MAX).contains(&d) && live as f64 >= DENSE_FRAC * (d * d) as f64 {
+            let block = LiveBlock {
+                k_row_orig,
+                k_col_orig,
+                cols,
+                alive_r: &alive_r,
+                alive_c: &alive_c,
+            };
+            return dense_tail(block, d, ztol, on_singular, (dense, drow, dcol), out);
+        }
         // ---- search ---------------------------------------------------------
         // best = (cost, |v|, row, col)
         let mut best: Option<(u64, f64, usize, usize)> = None;
@@ -790,6 +1005,7 @@ fn kernel(
                                     },
                                 );
                                 rows.push(row, col as u32);
+                                live += 1;
                                 col_lists.set(col, cols.len(col));
                                 row_lists.set(row, rows.len(row));
                             }
@@ -829,6 +1045,7 @@ fn kernel(
                 cmax_ok[jc] = false;
             }
         }
+        live -= cols.len(pj) + uvec.len();
         for &(r, _) in lvec.iter() {
             remove_from(rows, r as usize, pj as u32);
         }
@@ -881,6 +1098,7 @@ fn kernel(
                         let nv = e.val - uval * lscat[r];
                         if nv == 0.0 {
                             len -= 1;
+                            live -= 1;
                             cols.data[s0 + k] = cols.data[s0 + len];
                             remove_from(rows, r, jc as u32);
                             continue;
@@ -898,6 +1116,7 @@ fn kernel(
                     if nv != 0.0 {
                         cols.push(jc, KEnt { row: r, val: nv });
                         rows.push(r as usize, jc as u32);
+                        live += 1;
                     }
                 }
                 cmax_ok[jc] = false;

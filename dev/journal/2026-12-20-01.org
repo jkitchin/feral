@@ -288,3 +288,25 @@ btran 65.4-105.1 / 63.2-63.4 -> 46.3-67.0 / 39.3-40.6. Checksums equal.
 Remaining per-solve O(m): ReachWork::seed scans the dense RHS (~122k Ir)
 and one length-m buffer is zeroed (~140 KB) - inherent to the dense-vector
 interface. cargo test --release --workspace: 1413 passed, 0 failed.
+
+* 19:30 :issue-232:markowitz-suhl:dense-tail:benchmark:
+QPLIB_1157 kernel instrumented (scratch copy): nk = 611, density 2.5% at
+the start, 19% at step 420 (d = 191), 55% at d = 101, 100% at d = 11.
+Added a dense tail (plan dev/plans/lu-suhl-dense-tail.md): live entries
+tracked incrementally; at d in [16, 2048] with live >= 0.5 d^2 the live
+block goes to a column-major buffer and is eliminated right-looking,
+partial pivoting by rows, sparsest remaining column first, singular rule
+as the sparse kernel's. Threshold sweep on QPLIB_1157 (fill / in-place
+min ms), kernel-order columns: none 40,224 / 4.45; 0.9 40,440 / 4.07;
+0.7 41,722 / 3.79; 0.5 44,702 / 3.19; 0.3 52,630 / 3.39 (rejected, see
+tried-and-rejected). Sparsest-column order: 0.7 40,531 / 3.80; 0.5
+41,725 / 3.27; 0.4 43,001 / 3.28; 0.3 45,143 / 3.28; 0.2 48,817 / 3.58.
+Chose 0.5. Other bases: piperout, QPLIB_3852, bchoco06 bit-identical
+(no switch); 40 seeds: 30 changed, fill geomean +0.016%, max +0.058%.
+Interleaved 4 rounds x 150, in place median: QPLIB_1157 4.21-4.38 ->
+3.30-3.46 ms, HiGHS 3.68-3.83; piperout unchanged 2.48-2.79 vs HiGHS
+2.33-2.61. Tests: 3 new (dense blocks n = 15..64 incl. the switch
+bound, filling kernels that switch part-way, singular in the dense
+tail; a scratch build printing each switch confirmed every case but
+n = 15 and the 6x6 singular test takes the tail). cargo test --release
+--workspace: 1416 passed, 0 failed.
