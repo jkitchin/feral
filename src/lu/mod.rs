@@ -500,6 +500,48 @@ pub fn should_use_dense_lu(m: usize, nnz: usize, params: &LuParams) -> bool {
     nnz.saturating_mul(4) >= cells
 }
 
+/// Issue #262: refuse a non-finite right-hand side for an LU solve.
+pub(crate) fn check_lu_rhs_finite(rhs: &[f64]) -> Result<(), crate::error::FeralError> {
+    match crate::numeric::solver::first_non_finite(rhs) {
+        Some(i) => Err(crate::error::FeralError::InvalidInput(format!(
+            "LU right-hand side entry {i} is non-finite ({})",
+            rhs[i]
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Issue #262: refuse an LU solve result with a non-finite entry. The
+/// factor and the right-hand side are finite, so the substitution
+/// overflowed. The output buffer holds the partial result.
+pub(crate) fn check_lu_solution_finite(x: &[f64]) -> Result<(), crate::error::FeralError> {
+    match crate::numeric::solver::first_non_finite(x) {
+        Some(i) => Err(crate::error::FeralError::NumericalOverflow(format!(
+            "LU solve produced a non-finite value at entry {i} ({}) from a finite factor \
+             and right-hand side; the solution, or an intermediate, exceeds the double range",
+            x[i]
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Issue #262: refuse an LU factor with a non-finite entry. The basis was
+/// checked finite on entry, so the elimination overflowed; the error names
+/// that instead of a later `SingularBasis` from the solve.
+pub(crate) fn check_lu_factor_finite(
+    values: impl IntoIterator<Item = f64>,
+) -> Result<(), crate::error::FeralError> {
+    for v in values {
+        if !v.is_finite() {
+            return Err(crate::error::FeralError::NumericalOverflow(format!(
+                "LU factorization produced a non-finite value ({v}) from a finite basis; \
+                 the elimination overflowed (LuScaling::InfNorm keeps it in range)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

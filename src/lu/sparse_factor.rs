@@ -306,8 +306,28 @@ impl SparseLu {
         }
     }
 
+    /// Issue #262: every stored L and U value must be finite.
+    fn check_factor_finite(&self) -> Result<(), FeralError> {
+        super::check_lu_factor_finite(
+            self.l_val
+                .iter()
+                .copied()
+                .chain(self.u_rows.iter().flat_map(|r| r.iter().map(|&(_, v)| v))),
+        )
+    }
+
     /// Factor `a` using the column ordering in `symbolic`.
     pub fn factor(
+        a: &SparseColMatrix,
+        symbolic: &SparseLuSymbolic,
+        params: LuParams,
+    ) -> Result<Self, FeralError> {
+        let lu = Self::factor_unchecked(a, symbolic, params)?;
+        lu.check_factor_finite()?;
+        Ok(lu)
+    }
+
+    fn factor_unchecked(
         a: &SparseColMatrix,
         symbolic: &SparseLuSymbolic,
         params: LuParams,
@@ -330,7 +350,7 @@ impl SparseLu {
         // comparing orderings must pin `GilbertPeierls`. `used_markowitz()`
         // reports which rule ran.
         if params.pivoting == LuPivoting::Markowitz {
-            return Self::factor_markowitz(a, params);
+            return Self::factor_markowitz_unchecked(a, params);
         }
         // Scaling: factor Ã = D_row Π A D_col (pattern is invariant under row
         // permutation/scaling, so the column ordering `symbolic` still applies).
@@ -727,6 +747,15 @@ impl SparseLu {
     /// special case of this rule rather than a preliminary step: a column
     /// singleton has cost 0 and is taken first.
     pub fn factor_markowitz(a: &SparseColMatrix, params: LuParams) -> Result<Self, FeralError> {
+        let lu = Self::factor_markowitz_unchecked(a, params)?;
+        lu.check_factor_finite()?;
+        Ok(lu)
+    }
+
+    fn factor_markowitz_unchecked(
+        a: &SparseColMatrix,
+        params: LuParams,
+    ) -> Result<Self, FeralError> {
         let mut lu = SparseLu::empty();
         lu.markowitz_into(a, params, false)?;
         Ok(lu)
@@ -750,6 +779,15 @@ impl SparseLu {
     /// `params`, a scaling failure) `self` is left as it was: the previous
     /// factorization, updates included, is still valid and can still solve.
     pub fn refactor_markowitz(
+        &mut self,
+        a: &SparseColMatrix,
+        params: LuParams,
+    ) -> Result<(), FeralError> {
+        self.refactor_markowitz_unchecked(a, params)?;
+        self.check_factor_finite()
+    }
+
+    fn refactor_markowitz_unchecked(
         &mut self,
         a: &SparseColMatrix,
         params: LuParams,

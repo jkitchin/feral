@@ -1507,6 +1507,46 @@ impl SparseFactors {
     /// Shared by [`min_pivot_magnitude`](Self::min_pivot_magnitude) and
     /// [`max_pivot_magnitude`](Self::max_pivot_magnitude). 2×2 detection
     /// follows the solve-path convention (`d_subdiag[k] != 0.0`).
+    /// Issue #262: locate a non-finite value among the entries the solve
+    /// reads: `d_diag`, `d_subdiag` (first `nelim` of each) and the
+    /// strict lower part of each eliminated L column. Inputs to the
+    /// numeric phase are finite (the matrix and `D·A·D` are checked), so a
+    /// hit means the elimination itself overflowed. One pass over the
+    /// stored factor with the vectorized exponent scan; entries outside
+    /// those ranges (scratch, the unit diagonal) are not read, so a stale
+    /// value in a recycled buffer cannot trip it.
+    pub(crate) fn first_non_finite_entry(&self) -> Option<String> {
+        use crate::numeric::solver::first_non_finite;
+        for (node, nf) in self.node_factors.iter().enumerate() {
+            let ff = &nf.frontal_factors;
+            let nelim = ff.nelim;
+            if let Some(j) = first_non_finite(&ff.d_diag[..nelim]) {
+                return Some(format!(
+                    "pivot {j} of supernode {node} is non-finite ({})",
+                    ff.d_diag[j]
+                ));
+            }
+            if let Some(j) = first_non_finite(&ff.d_subdiag[..nelim]) {
+                return Some(format!(
+                    "2x2 pivot off-diagonal {j} of supernode {node} is non-finite ({})",
+                    ff.d_subdiag[j]
+                ));
+            }
+            let nrow = ff.nrow;
+            for j in 0..nelim {
+                let col = &ff.l[j * nrow + j + 1..(j + 1) * nrow];
+                if let Some(i) = first_non_finite(col) {
+                    return Some(format!(
+                        "L entry ({}, {j}) of supernode {node} is non-finite ({})",
+                        j + 1 + i,
+                        col[i]
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn pivot_magnitude_extent(&self) -> Option<(f64, f64)> {
         let mut min_mag = f64::INFINITY;
         let mut max_mag = 0.0f64;
@@ -2370,6 +2410,19 @@ fn factorize_multifrontal_with_schur_inner(
 
     // Issue #237: return the permuted matrix to the cache for reuse.
     ws.restore_permuted(permuted);
+    // Issue #262: same check as `Solver::factor`, plus the returned Schur
+    // complement, which the caller factors or solves with next.
+    if let Some(where_) = factors.first_non_finite_entry() {
+        return Err(FeralError::NumericalOverflow(format!(
+            "factorization produced a non-finite value: {where_}"
+        )));
+    }
+    if let Some(i) = crate::numeric::solver::first_non_finite(&schur.data) {
+        return Err(FeralError::NumericalOverflow(format!(
+            "Schur complement entry {i} is non-finite ({}); the elimination overflowed",
+            schur.data[i]
+        )));
+    }
     Ok((factors, total_inertia, schur))
 }
 

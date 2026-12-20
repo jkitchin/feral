@@ -348,9 +348,17 @@ pub(crate) fn compute_scaling_with_cache(
     cache: Option<&Mc64Cache>,
 ) -> Result<(Vec<f64>, ScalingInfo), FeralError> {
     let (scaling, info) = compute_scaling_unchecked(matrix, strategy, cache)?;
-    // Identity scales nothing: `D·A·D == A`, which `Solver::factor`
-    // has already checked for non-finite entries.
-    if !matches!(strategy, ScalingStrategy::Identity) {
+    if matches!(strategy, ScalingStrategy::Identity) {
+        // `D·A·D == A`. `Solver::factor` scans it already, but the public
+        // free-function drivers (`factorize_multifrontal_with_schur`) do
+        // not; the vectorized scan of the values is cheap.
+        if let Some(k) = crate::numeric::solver::first_non_finite(&matrix.values) {
+            return Err(FeralError::InvalidInput(format!(
+                "matrix value at nnz index {k} is non-finite ({})",
+                matrix.values[k]
+            )));
+        }
+    } else {
         check_scaled_matrix_finite(matrix, &scaling, strategy)?;
     }
     Ok((scaling, info))

@@ -195,6 +195,12 @@ impl SparseLu {
     /// Solve `B x = a`, overwriting `rhs` with `x` (scaling applied around the
     /// core solve on `Ã = D_row Π B D_col`).
     pub fn ftran(&mut self, rhs: &mut [f64]) -> Result<(), FeralError> {
+        super::check_lu_rhs_finite(rhs)?;
+        self.ftran_unchecked(rhs)?;
+        super::check_lu_solution_finite(rhs)
+    }
+
+    fn ftran_unchecked(&mut self, rhs: &mut [f64]) -> Result<(), FeralError> {
         let m = self.m;
         check_len(rhs.len(), m)?;
         if self.scale.is_identity() {
@@ -217,6 +223,12 @@ impl SparseLu {
 
     /// Solve `Bᵀ x = a`, overwriting `rhs` with `x`.
     pub fn btran(&mut self, rhs: &mut [f64]) -> Result<(), FeralError> {
+        super::check_lu_rhs_finite(rhs)?;
+        self.btran_unchecked(rhs)?;
+        super::check_lu_solution_finite(rhs)
+    }
+
+    fn btran_unchecked(&mut self, rhs: &mut [f64]) -> Result<(), FeralError> {
         let m = self.m;
         check_len(rhs.len(), m)?;
         if self.scale.is_identity() {
@@ -280,6 +292,12 @@ impl SparseLu {
     /// before the `U`-solve and `Q` scatter), overwriting `rhs`. This is the
     /// column that the Forrest–Tomlin update inserts into `U`.
     pub fn ftran_partial(&mut self, rhs: &mut [f64]) -> Result<(), FeralError> {
+        super::check_lu_rhs_finite(rhs)?;
+        self.ftran_partial_unchecked(rhs)?;
+        super::check_lu_solution_finite(rhs)
+    }
+
+    fn ftran_partial_unchecked(&mut self, rhs: &mut [f64]) -> Result<(), FeralError> {
         let m = self.m;
         check_len(rhs.len(), m)?;
         let mut s = std::mem::take(&mut self.scratch);
@@ -291,6 +309,16 @@ impl SparseLu {
 
     /// `ftran` with iterative refinement against the original basis `b`.
     pub fn ftran_refined(
+        &mut self,
+        b: &SparseColMatrix,
+        rhs: &mut [f64],
+    ) -> Result<(), FeralError> {
+        super::check_lu_rhs_finite(rhs)?;
+        self.ftran_refined_unchecked(b, rhs)?;
+        super::check_lu_solution_finite(rhs)
+    }
+
+    fn ftran_refined_unchecked(
         &mut self,
         b: &SparseColMatrix,
         rhs: &mut [f64],
@@ -308,6 +336,16 @@ impl SparseLu {
 
     /// `btran` with iterative refinement against the original basis `b`.
     pub fn btran_refined(
+        &mut self,
+        b: &SparseColMatrix,
+        rhs: &mut [f64],
+    ) -> Result<(), FeralError> {
+        super::check_lu_rhs_finite(rhs)?;
+        self.btran_refined_unchecked(b, rhs)?;
+        super::check_lu_solution_finite(rhs)
+    }
+
+    fn btran_refined_unchecked(
         &mut self,
         b: &SparseColMatrix,
         rhs: &mut [f64],

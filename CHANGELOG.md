@@ -4,6 +4,47 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed - overflow inside a factorization or solve is an error, never `Success` (#262)
+
+**API addition:** `FeralError::NumericalOverflow(String)`. `FeralError` is not
+`#[non_exhaustive]`, so an exhaustive `match` on it needs a new arm.
+
+Every input was already checked for non-finite values, but the arithmetic
+itself could overflow with finite input: an elimination step, an assembly sum
+of contributions, or a substitution whose exact answer exceeds the double
+range. Release builds then returned `Success` or `Ok` with `inf`, `NaN` or a
+wrong answer, and debug builds panicked on an internal assertion. For example,
+`s · [[1,0,1],[0,1,1],[1,1,-1]]` with `s = 1e308` under
+`ScalingStrategy::Identity` returned `Success` and x = `[0.5, 0.5, 0]` where the
+answer is `[0.25, 0.25, 0.25]`. Now:
+
+- `Solver::factor` and `factorize_multifrontal_with_schur` refuse a frontal
+  matrix with a non-finite entry before factoring it, and a stored factor (or
+  Schur block) with a non-finite entry after, with `NumericalOverflow`. A
+  refused factorization stores nothing, so `solve()` returns `NoFactor`
+  instead of using an older factor. The dense front kernels' former
+  debug-only assertion is now this check in every build.
+- Every solve (`Solver::solve*`, `solve_sparse*`, the dense `solve` and
+  `solve_refined`, and LU `ftran`/`btran` in all variants) returns
+  `InvalidInput` for a non-finite right-hand side and `NumericalOverflow` for a
+  non-finite result. For `*_into` and the in-place LU solves the output buffer
+  then holds a partial result.
+- `DenseLu` and `SparseLu` factor and refactor refuse a non-finite L or U with
+  `NumericalOverflow`. Before, an overflowing basis factored "successfully"
+  and the next `ftran` reported a misleading `SingularBasis`.
+- The dense `factor`/`factor_single_front` refuse non-finite factors (their
+  equilibration keeps the known cases in range; this is a backstop).
+- The 2x2-pivot non-finite check now reports `NumericalOverflow` instead of
+  `InvalidInput`.
+
+The rescaling strategies (`Auto`, `InfNorm`, `Mc64Symmetric`, and
+`LuScaling::InfNorm`) factor and solve the overflow examples correctly; the
+checks only fire where the arithmetic leaves the double range.
+
+Cost: the checks add about 4-10% to sparse factor time (measured 4.3-9.9% on
+2D/3D Laplacians and a banded KKT matrix, n = 8,000-90,000); see
+`dev/sessions/2026-12-20-03.md`.
+
 ### Fixed - reused MC64 scaling no longer overflows silently (#262)
 
 `Solver::factor` could reuse cached MC64 scaling factors that overflow on the

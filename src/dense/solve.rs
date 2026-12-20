@@ -5,6 +5,37 @@ use crate::error::FeralError;
 /// Solve A·x = rhs using previously computed factors.
 /// Full 7-step sequence per Section 2.9. No iterative refinement.
 pub fn solve(factors: &Factors, rhs: &[f64]) -> Result<Vec<f64>, FeralError> {
+    check_rhs_finite(rhs)?;
+    let x = solve_unchecked(factors, rhs)?;
+    check_solution_finite(&x)?;
+    Ok(x)
+}
+
+/// Issue #262: refuse a non-finite right-hand side.
+fn check_rhs_finite(rhs: &[f64]) -> Result<(), FeralError> {
+    match crate::numeric::solver::first_non_finite(rhs) {
+        Some(i) => Err(FeralError::InvalidInput(format!(
+            "right-hand side entry {i} is non-finite ({})",
+            rhs[i]
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Issue #262: refuse a solution with a non-finite entry; the factor and
+/// the right-hand side are finite, so the substitution overflowed.
+fn check_solution_finite(x: &[f64]) -> Result<(), FeralError> {
+    match crate::numeric::solver::first_non_finite(x) {
+        Some(i) => Err(FeralError::NumericalOverflow(format!(
+            "solve produced a non-finite value at solution entry {i} ({}) from a finite \
+             factor and right-hand side; the solution exceeds the double range",
+            x[i]
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn solve_unchecked(factors: &Factors, rhs: &[f64]) -> Result<Vec<f64>, FeralError> {
     let n = factors.n;
     if rhs.len() != n {
         return Err(FeralError::DimensionMismatch {
@@ -67,6 +98,17 @@ pub fn solve(factors: &Factors, rhs: &[f64]) -> Result<Vec<f64>, FeralError> {
 /// scaling cases sometimes need a transient bump before subsequent steps
 /// reduce the residual below the unrefined baseline.
 pub fn solve_refined(
+    matrix: &SymmetricMatrix,
+    factors: &Factors,
+    rhs: &[f64],
+) -> Result<Vec<f64>, FeralError> {
+    check_rhs_finite(rhs)?;
+    let x = solve_refined_unchecked(matrix, factors, rhs)?;
+    check_solution_finite(&x)?;
+    Ok(x)
+}
+
+fn solve_refined_unchecked(
     matrix: &SymmetricMatrix,
     factors: &Factors,
     rhs: &[f64],

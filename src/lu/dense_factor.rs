@@ -134,6 +134,7 @@ impl DenseLu {
         let a_max = packed.iter().fold(0.0_f64, |a, &x| a.max(x.abs()));
         let mut perm: Vec<usize> = (0..m).collect();
         factorize_packed(&mut packed, &mut perm, m, &params)?;
+        super::check_lu_factor_finite(packed.iter().copied())?;
         let (l, u) = split_packed(&packed, m);
         let u_max0 = umax(&u);
         let mut perm_inv = vec![0usize; m];
@@ -177,6 +178,7 @@ impl DenseLu {
             *p = k;
         }
         factorize_packed(&mut packed, &mut self.perm, m, &self.params)?;
+        super::check_lu_factor_finite(packed.iter().copied())?;
         let (l, u) = split_packed(&packed, m);
         self.u_max0 = umax(&u);
         self.l = l;

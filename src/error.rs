@@ -100,6 +100,18 @@ pub enum FeralError {
         stage: &'static str,
     },
 
+    /// Arithmetic inside the factorization or the solve produced a
+    /// non-finite value (`±∞` or NaN) although every input was finite
+    /// (issue #262). The input matrix, the scaled matrix `D·A·D` and the
+    /// right-hand side are checked first and reported as
+    /// [`FeralError::InvalidInput`]; this variant means the elimination
+    /// or the substitution itself overflowed, so the factor or solution
+    /// would be wrong. No factor is stored. Typical causes: entries near
+    /// the double range factored with `ScalingStrategy::Identity` (a
+    /// rescaling strategy keeps the arithmetic in range), or a solution
+    /// whose exact value exceeds the double range.
+    NumericalOverflow(String),
+
     /// The caller's [`Interrupt`] triggered (issues #246, #257): its
     /// deadline passed or its cancel flag was set. `stage` names the safe
     /// point that noticed. In the symbolic phase: `"ordering"` (inside the
@@ -123,6 +135,7 @@ impl std::fmt::Display for FeralError {
                 write!(f, "matrix is numerically rank-deficient")
             }
             FeralError::InvalidInput(msg) => write!(f, "invalid input: {}", msg),
+            FeralError::NumericalOverflow(msg) => write!(f, "numerical overflow: {}", msg),
             FeralError::DimensionMismatch { expected, got } => {
                 write!(f, "dimension mismatch: expected {}, got {}", expected, got)
             }

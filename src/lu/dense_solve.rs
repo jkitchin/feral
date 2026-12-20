@@ -58,6 +58,12 @@ impl DenseLu {
     /// around the core solve on the scaled matrix `Ã = D_row Π B D_col`:
     /// `Ã x̃ = D_row Π a`, then `x = D_col x̃`.
     pub fn ftran(&mut self, rhs: &mut [f64]) -> Result<(), FeralError> {
+        super::check_lu_rhs_finite(rhs)?;
+        self.ftran_unchecked(rhs)?;
+        super::check_lu_solution_finite(rhs)
+    }
+
+    fn ftran_unchecked(&mut self, rhs: &mut [f64]) -> Result<(), FeralError> {
         let m = self.m;
         check_len(rhs.len(), m)?;
         if self.scale.is_identity() {
@@ -81,6 +87,12 @@ impl DenseLu {
     /// Solve `Bᵀ x = a`, overwriting `rhs` (= `a`) with `x`. With scaling:
     /// `Ãᵀ ỹ = D_col a`, then `x[rperm[i]] = D_row[i] ỹ[i]`.
     pub fn btran(&mut self, rhs: &mut [f64]) -> Result<(), FeralError> {
+        super::check_lu_rhs_finite(rhs)?;
+        self.btran_unchecked(rhs)?;
+        super::check_lu_solution_finite(rhs)
+    }
+
+    fn btran_unchecked(&mut self, rhs: &mut [f64]) -> Result<(), FeralError> {
         let m = self.m;
         check_len(rhs.len(), m)?;
         if self.scale.is_identity() {
@@ -160,6 +172,12 @@ impl DenseLu {
     /// space, which is `G⁻¹ L⁻¹ P a`, not merely `L⁻¹ P a` (they coincide only
     /// before the first update, when `etas` is empty).
     pub fn ftran_partial(&mut self, rhs: &mut [f64]) -> Result<(), FeralError> {
+        super::check_lu_rhs_finite(rhs)?;
+        self.ftran_partial_unchecked(rhs)?;
+        super::check_lu_solution_finite(rhs)
+    }
+
+    fn ftran_partial_unchecked(&mut self, rhs: &mut [f64]) -> Result<(), FeralError> {
         let m = self.m;
         check_len(rhs.len(), m)?;
         let mut s = std::mem::take(&mut self.scratch_a);
@@ -179,6 +197,16 @@ impl DenseLu {
     /// Loops `r = a − Bx; Bδ = r; x += δ` up to `params.refine_steps`,
     /// stopping when `‖r‖ / ‖a‖ < params.refine_tol`.
     pub fn ftran_refined(&mut self, b: &GeneralMatrix, rhs: &mut [f64]) -> Result<(), FeralError> {
+        super::check_lu_rhs_finite(rhs)?;
+        self.ftran_refined_unchecked(b, rhs)?;
+        super::check_lu_solution_finite(rhs)
+    }
+
+    fn ftran_refined_unchecked(
+        &mut self,
+        b: &GeneralMatrix,
+        rhs: &mut [f64],
+    ) -> Result<(), FeralError> {
         let m = self.m;
         check_len(rhs.len(), m)?;
         let mut a = take_zeroed(&mut self.scratch_d, m);
@@ -193,6 +221,16 @@ impl DenseLu {
 
     /// `btran` with iterative refinement against the original basis `b`.
     pub fn btran_refined(&mut self, b: &GeneralMatrix, rhs: &mut [f64]) -> Result<(), FeralError> {
+        super::check_lu_rhs_finite(rhs)?;
+        self.btran_refined_unchecked(b, rhs)?;
+        super::check_lu_solution_finite(rhs)
+    }
+
+    fn btran_refined_unchecked(
+        &mut self,
+        b: &GeneralMatrix,
+        rhs: &mut [f64],
+    ) -> Result<(), FeralError> {
         let m = self.m;
         check_len(rhs.len(), m)?;
         let mut a = take_zeroed(&mut self.scratch_d, m);

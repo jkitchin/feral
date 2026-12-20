@@ -8553,3 +8553,26 @@ measured heap peak on grids and a KKT, within 1.03–1.08× sequential and
 - The MC64 reuse check (`mc64_value_bound_passes`) rejects a non-finite
   scaled entry first, so a stale cache recomputes MC64 rather than
   erroring.
+
+## 2026-12-20: overflow during factorization or solve is a `NumericalOverflow` error (#262)
+
+- New variant `FeralError::NumericalOverflow(String)`, distinct from
+  `InvalidInput`: the input was finite and feral's own arithmetic left the
+  double range. A caller can react differently (rescale, regularize) than to
+  bad input. Accepted cost: `FeralError` is not `#[non_exhaustive]`, so
+  exhaustive matches downstream break; the crate is pre-1.0.
+- Checks at three layers, each a vectorized exponent scan:
+  1. each frontal matrix before its pivot search (replaces a `debug_assert`
+     whose invariant, "fronts are finite by construction", was false: finite
+     assembly sums overflow). Early refusal also keeps `inf` out of the pivot
+     search, which looped on `inf` column maxima before (dtoc2, 2026-05-17);
+  2. the stored factor after the driver returns (overflow inside a front's
+     own elimination; one check in `Solver::factor_impl` covers every
+     driver), and LU's L/U;
+  3. right-hand side on entry and solution on exit of every public solve.
+- A refusal, not a silent fallback (e.g. retrying with a rescaling): under
+  `Identity` the caller asked for no scaling, and under the rescaling
+  strategies no case is known to reach the checks. The error message names
+  the fix.
+- Solve outputs: an exact solution beyond the double range has no correct
+  representable answer, so an error is right even then.

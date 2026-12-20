@@ -1037,6 +1037,27 @@ pub(crate) fn effective_front_fma(params: &BunchKaufmanParams, nrow: usize) -> b
     params.fma || params.fma_min_front_rows.is_some_and(|t| nrow >= t)
 }
 
+/// Issue #262: the input is validated finite, so a non-finite stored
+/// factor value means the elimination overflowed. Refuse it rather than
+/// return factors and an inertia counted from them.
+fn check_dense_factors_finite(f: &Factors) -> Result<(), FeralError> {
+    for (name, v) in [
+        ("L", &f.l),
+        ("D", &f.d_diag),
+        ("D off-diagonal", &f.d_subdiag),
+        ("equilibration", &f.d_eq),
+    ] {
+        if let Some(i) = crate::numeric::solver::first_non_finite(v) {
+            return Err(FeralError::NumericalOverflow(format!(
+                "dense factorization produced a non-finite {name} value at index {i} ({}) \
+                 from a finite matrix; the elimination overflowed",
+                v[i]
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Factorization result: P·L·D_bk·Lᵀ·Pᵀ = D_eq·A·D_eq.
 #[derive(Debug)]
 pub struct Factors {
@@ -1080,6 +1101,15 @@ pub struct Factors {
 /// Factor a symmetric indefinite matrix using Bunch-Kaufman pivoting.
 /// Applies equilibration transparently before factoring.
 pub fn factor(
+    matrix: &crate::dense::matrix::SymmetricMatrix,
+    params: &BunchKaufmanParams,
+) -> Result<(Factors, Inertia), FeralError> {
+    let (factors, inertia) = factor_unchecked(matrix, params)?;
+    check_dense_factors_finite(&factors)?;
+    Ok((factors, inertia))
+}
+
+fn factor_unchecked(
     matrix: &crate::dense::matrix::SymmetricMatrix,
     params: &BunchKaufmanParams,
 ) -> Result<(Factors, Inertia), FeralError> {
@@ -1513,6 +1543,15 @@ pub fn factor(
 /// other dense callers access to the same safe kernel the sparse path
 /// uses, without needing a full symbolic analysis (no AMD/METIS).
 pub fn factor_single_front(
+    matrix: &crate::dense::matrix::SymmetricMatrix,
+    params: &BunchKaufmanParams,
+) -> Result<(Factors, Inertia), FeralError> {
+    let (factors, inertia) = factor_single_front_unchecked(matrix, params)?;
+    check_dense_factors_finite(&factors)?;
+    Ok((factors, inertia))
+}
+
+fn factor_single_front_unchecked(
     matrix: &crate::dense::matrix::SymmetricMatrix,
     params: &BunchKaufmanParams,
 ) -> Result<(Factors, Inertia), FeralError> {
@@ -1993,6 +2032,33 @@ pub fn factor_frontal_with_profile(
 ///
 /// Bit-exact with `factor_frontal` on valid (finite) input — identical
 /// pivot loop, identical extract logic.
+/// Issue #262: refuse a non-finite front before the pivot search sees
+/// it. The input matrix and `D·A·D` are checked finite upstream, but an
+/// assembly sum of finite values, or a child's Schur update, can still
+/// overflow, and an `inf` column maximum makes every pivot test fail (the
+/// 2026-05-17 dtoc2 hang). This was a `debug_assert` in the in-place
+/// kernel: a release build factored the front and reported `Success`, a
+/// debug build panicked. Called once per front by each kernel entry point
+/// (`factor_frontal_in_place_with_scratch`,
+/// `factor_frontal_blocked_with_layout`,
+/// `factor_frontal_diagonal_with_layout`); only the lower triangle is
+/// read, one vectorized scan per column.
+fn check_front_finite(matrix: &crate::dense::matrix::SymmetricMatrix) -> Result<(), FeralError> {
+    let nrow = matrix.n;
+    for j in 0..nrow {
+        let col = &matrix.data[j * nrow + j..(j + 1) * nrow];
+        if let Some(i) = crate::numeric::solver::first_non_finite(col) {
+            return Err(FeralError::NumericalOverflow(format!(
+                "frontal matrix entry ({}, {j}) is non-finite ({}) after assembly; \
+                 the input was finite, so an assembly sum or Schur update overflowed",
+                j + i,
+                col[i]
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn factor_frontal_in_place_with_scratch(
     matrix: &mut crate::dense::matrix::SymmetricMatrix,
     ncol: usize,
@@ -2001,6 +2067,7 @@ pub(crate) fn factor_frontal_in_place_with_scratch(
     scratch: &mut FactorScratch,
     contrib_layout: ContribLayout,
 ) -> Result<FrontalFactors, FeralError> {
+    check_front_finite(matrix)?;
     factor_frontal_in_place_with_scratch_impl(
         matrix,
         ncol,
@@ -2062,26 +2129,6 @@ fn factor_frontal_in_place_with_scratch_impl(
             zero_tol_2x2: params.zero_tol_2x2,
         });
     }
-
-    // Invariant: callers must supply a finite-valued lower triangle.
-    // Multifrontal callers get finite input from `Solver::factor`
-    // (raw values) and `compute_scaling_with_cache` (the scaled values
-    // `D·A·D`, issue #262); finite factors alone do not guarantee it,
-    // because the product can overflow. Assembly sums are not checked;
-    // a debug_assert! catches accidental misuse without paying for the
-    // scan in release.
-    debug_assert!(
-        matrix.data.iter().enumerate().all(|(idx, &v)| {
-            let j = idx / nrow;
-            let i = idx % nrow;
-            if i < j {
-                true
-            } else {
-                v.is_finite()
-            }
-        }),
-        "factor_frontal_in_place_with_scratch: lower triangle contains NaN/Inf"
-    );
 
     // Factor in place into the caller's buffer. The pivot kernel reads
     // and writes only the lower triangle (strict upper is never touched).
@@ -2454,6 +2501,8 @@ pub(crate) fn factor_frontal_blocked_with_layout(
     // run the multifrontal driver with either kernel without
     // patching call sites. This is a diagnostic flag only — the
     // default (false) preserves the production dispatch.
+    check_front_finite(matrix)?;
+
     if FORCE_SCALAR_FRONTAL.load(std::sync::atomic::Ordering::Relaxed) {
         return factor_frontal(matrix, ncol, may_delay, params);
     }
@@ -2512,14 +2561,16 @@ pub(crate) fn factor_frontal_blocked_with_layout(
         // the data in `matrix.data` and was about to factor it in
         // place). The `_with_scratch` variant skips both and reuses
         // `scratch.subdiag`/`scratch.contrib_pool` — bit-identical
-        // result on finite input.
-        return factor_frontal_in_place_with_scratch(
+        // result on finite input. Issue #262: the front was checked
+        // finite above, so call the body and skip the wrapper's scan.
+        return factor_frontal_in_place_with_scratch_impl(
             matrix,
             ncol,
             may_delay,
             params,
             scratch,
             contrib_layout,
+            None,
         );
     }
 
@@ -2959,6 +3010,7 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
             ncol, nrow
         )));
     }
+    check_front_finite(matrix)?;
     if ncol == 0 {
         return Ok(FrontalFactors {
             nrow,
@@ -5674,7 +5726,7 @@ fn classify_2x2_inertia(d11: f64, d21: f64, d22: f64) -> Result<Inertia, FeralEr
     // in a release-mode Schur update is not excluded, so reject here rather
     // than launder it into a certified inertia.
     if !d11.is_finite() || !d21.is_finite() || !d22.is_finite() {
-        return Err(FeralError::InvalidInput(format!(
+        return Err(FeralError::NumericalOverflow(format!(
             "non-finite 2x2 pivot block: d11={}, d21={}, d22={}",
             d11, d21, d22
         )));
@@ -6721,6 +6773,41 @@ mod sym2_inertia_tests {
     /// Pre-fix, NaN `det`/`tr` failed every ordered comparison and fell
     /// through to the zero-zero arm — the worst failure shape for a hard
     /// inertia contract. This tests every non-finite argument slot.
+    /// Issue #262: the dense factor check, defense in depth (the public
+    /// path equilibrates, so no finite input is known to reach it). A real
+    /// factor passes; the same factor with one stored value corrupted to
+    /// each non-finite kind, in each array, is refused.
+    #[test]
+    fn dense_factor_check_refuses_each_non_finite_array() {
+        let m = crate::dense::matrix::SymmetricMatrix::from_lower_triangle(
+            2,
+            &[(0, 0, 4.0), (1, 0, 1.0), (1, 1, 3.0)],
+        );
+        let (f, _) = factor(&m, &BunchKaufmanParams::default()).unwrap();
+        assert!(check_dense_factors_finite(&f).is_ok());
+        let mut fired = 0;
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for which in 0..4 {
+                let (mut g, _) = factor(&m, &BunchKaufmanParams::default()).unwrap();
+                match which {
+                    0 => g.l[1] = bad,
+                    1 => g.d_diag[1] = bad,
+                    2 => g.d_subdiag[0] = bad,
+                    _ => g.d_eq[0] = bad,
+                }
+                assert!(
+                    matches!(
+                        check_dense_factors_finite(&g),
+                        Err(FeralError::NumericalOverflow(_))
+                    ),
+                    "array {which}, value {bad}"
+                );
+                fired += 1;
+            }
+        }
+        assert_eq!(fired, 12);
+    }
+
     #[test]
     fn classify_2x2_non_finite_block_errors_not_double_zero() {
         for (d11, d21, d22) in [
@@ -6733,7 +6820,9 @@ mod sym2_inertia_tests {
         ] {
             let got = classify_2x2_inertia(d11, d21, d22);
             assert!(
-                matches!(got, Err(FeralError::InvalidInput(_))),
+                // Issue #262: an overflow inside the elimination, not bad
+                // input, so `NumericalOverflow` (was `InvalidInput`).
+                matches!(got, Err(FeralError::NumericalOverflow(_))),
                 "non-finite block ({d11}, {d21}, {d22}) must error, got {got:?}"
             );
             // Belt-and-suspenders: it must never come back as any inertia,
