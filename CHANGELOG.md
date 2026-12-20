@@ -4,6 +4,17 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-20
+
+A minor release, because of one API addition that can break downstream code:
+`FeralError::NumericalOverflow`. `FeralError` is not `#[non_exhaustive]`, so a
+`match` listing every variant needs a new arm. Overflow inside a factorization
+or solve is now an error. Before, release builds could report `Success` with a
+wrong answer (#262). These checks run inside passes the solver already made, so
+factor time is unchanged. Sparse LU is faster, and there is a new
+`LuPivoting::MarkowitzSuhl` rule (#232). The six ordering crates did not
+change and stay at their current versions.
+
 ### Changed - overflow inside a factorization or solve is an error, never `Success` (#262)
 
 **API addition:** `FeralError::NumericalOverflow(String)`. `FeralError` is not

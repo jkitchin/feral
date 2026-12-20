@@ -10,7 +10,7 @@ resolver = "3"
 
 [package]
 name = "feral"
-version = "0.26.1"
+version = "0.27.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
