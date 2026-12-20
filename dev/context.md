@@ -1,76 +1,78 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-19T21:11:45Z
+Generated: 2026-12-20T13:31:13Z
 
 ## Latest Session
-File: dev/sessions/2026-12-19-03.md
+File: dev/sessions/2026-12-20-01.md
 ```
-# Session 2026-12-19-03
+# Session 2026-12-20-01
 
 ## Goal
-Stop the parallel back-solve from slowing down as threads are added on trees
-of many small fronts (pounce#965).
+Prepare feral 0.26.1 so pounce can pick up PR #260 (pounce#965).
 
 ## Accomplished
-- Contribution blocks of the CB solve live in one flat reused buffer; no lock
-  and no allocation per front (`solve.rs`, c68fa7c).
-- New test `cb_workspace_reuse_ignores_stale_contributions`.
-- `cargo test --workspace --release` with the corpus linked: 1390 passed,
-  0 failed, 27 ignored.
-- Refined solve, best ms, 0.26.0 -> branch, 3x3-block radial network,
-  n = 750,000: 1 thread 35.9 -> 34.1, 2: 38.4 -> 34.2, 4: 39.2 -> 27.1,
-  8: 52.8 -> 22.9, 14: 53.2 -> 23.2. Bit-identical.
-
-- Merged into PR #260's branch, where it replaces the per-task stores of
-  session 2026-12-19-02. That session's tests and one-worker dispatch are
-  kept. Combined: `cargo test --workspace --release` with the corpus, 1393
-  passed, 0 failed, 27 ignored.
+- Version: feral, feral-python and feral-solver go 0.26.0 -> 0.26.1, with
+  both lockfiles, `CITATION.cff`, the README test count and a dated
+  CHANGELOG section. Ordering crates are unchanged.
+- Independent review of the new `unsafe` solve code, by reading only. No
+  release blocker. Two low-severity points remain open:
+  - `cb_fwd_task` and `cb_bwd_task` each build a `&mut [f64]` over all of
+    `y`. Live tasks overlap, which breaks Rust's aliasing rules, though the
+    elements touched do not race. Already in 0.26.0.
+  - `SparseFactors` has public fields, so safe code that edits a factor
+    (`nelim > nrow`, or a parent numbered before its child) can make the
+    parallel solve read or write out of bounds, or race. The contribution
+    buffer part is new in #260. The crate's own factors should not do this.
+- Tests: `cargo test --workspace --release` gives 1393 passed, 0 failed,
+  27 ignored. The Python crate builds; `cargo publish --dry-run` passes.
 
 ## Benchmark Results
-On the combined branch:
+Full local corpus, 0.26.0 and 0.26.1 alternating, two runs each, load 4-11.
 ```
-Dense inertia match: 154429/154482, residual pass 154207/154482
-Sparse inertia vs MUMPS: 154531/154590, residual pass 154258/154590
-Worst residual: dense 2.46e-1 (POLAK6_0021), sparse 2.94e-4 (ERRINBAR_0824)
-p90 vs MUMPS: dense small 1.62, medium 2.21; sparse small 1.92, medium 1.93
-All four within target. Accuracy identical to the last checkpoint.
+Accuracy identical in all four runs:
+  dense  inertia 154429/154482, residual 154207/154482, worst 2.46e-1 (POLAK6_0021)
+  sparse inertia 154531/154590, residual 154258/154590, worst 2.94e-4 (ERRINBAR_0824)
+p90 vs MUMPS, runs 1/2      0.26.0       0.26.1     target
+  dense small               1.50/1.50    1.49/1.57  2.0
+  dense medium              2.00/2.00    2.09/2.17  3.0
+  sparse small              1.92/1.88    1.80/1.86  2.0
+  sparse medium             1.92/1.88    1.80/1.86  3.0
 ```
 
 ## Decisions Made
-- `MIN_COST_PER_FRONT` stays at 64. It is now conservative (see
-  `dev/research/cb-solve-flat-contribs.md`).
+- 0.26.1 rather than 0.27.0: the public API only gains methods.
 
 ## Abandoned Approaches
 - None.
 
 ## Next Session Should
-1. Time the solve on the pounce#965 cases, which are not available here.
-2. Recalibrate `MIN_COST_PER_FRONT` end to end on `NARX_CFy`.
-3. Consider the serial residual, now about half of the refined solve.
+1. Harden the parallel solve: access `y` through the raw pointer, and check
+   front sizes and parent order when the workspace is built.
+2. Recalibrate `MIN_COST_PER_FRONT`.
 ```
 
 ## Git Status
 ```
+5f454ca release: bump feral to 0.26.1
+8e12343 Merge pull request #260 from jkitchin/parallel-slot-stores-num-threads
+a187619 Merge branch 'parallel-solve-local-contribs' into parallel-slot-stores-num-threads
+4d477bc session: 2026-12-19-02 checkpoint (pounce#965, parallel back-solve)
 22eadd3 session: 2026-12-19-02 checkpoint (PR #260 review fixes)
-df050f1 docs(changelog): correct the thread-scaling claim, add the solve change
-460027d test(solver): refresh the parallel contention diagnostic
-4b2a3c2 perf(solver): run the sequential drivers on a one-worker pool
-d961f01 perf(solve): drop the shared lock from the tree-parallel solve
 ```
 
 ## Test Status
 ```
+test symbolic::tests::symbolic_factorize_scotch_produces_valid_perm ... ok
 test symbolic::tests::test_perm_inverse_consistency ... ok
-test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
+test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test symbolic::tests::choose_adaptive_rules ... ok
 test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
 test symbolic::tests::autorace_shared_mc64_selection_matches_independent_arms ... ok
-test dense::factor::contrib_layout_tests::packed_contribution_is_the_square_lower_triangle ... ok
-test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test numeric::solve::tests::cb_run_parallel_matches_serial_across_plans_and_workers ... ok
 test scaling::infnorm::tests::compute_infnorm_on_worker_matches_serial_issue_237 ... ok
+test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
+test dense::factor::contrib_layout_tests::packed_contribution_is_the_square_lower_triangle ... ok
 test numeric::solver::tests::max_factor_bytes_between_the_predictions_runs_sequential_issue_249 ... ok
 test scaling::infnorm::tests::chunked_sweep_matches_serial_bitwise_issue_237 ... ok
 test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
@@ -78,20 +80,23 @@ test numeric::solve::tests::cb_core_profitable_matches_the_plan_gate ... ok
 test numeric::solver::tests::solver_num_threads_sizes_its_own_pool ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 509 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 3.70s
+test result: ok. 509 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 2.74s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-19-03.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-20-01.md)
 
-On the combined branch:
-Dense inertia match: 154429/154482, residual pass 154207/154482
-Sparse inertia vs MUMPS: 154531/154590, residual pass 154258/154590
-Worst residual: dense 2.46e-1 (POLAK6_0021), sparse 2.94e-4 (ERRINBAR_0824)
-p90 vs MUMPS: dense small 1.62, medium 2.21; sparse small 1.92, medium 1.93
-All four within target. Accuracy identical to the last checkpoint.
+Full local corpus, 0.26.0 and 0.26.1 alternating, two runs each, load 4-11.
+Accuracy identical in all four runs:
+  dense  inertia 154429/154482, residual 154207/154482, worst 2.46e-1 (POLAK6_0021)
+  sparse inertia 154531/154590, residual 154258/154590, worst 2.94e-4 (ERRINBAR_0824)
+p90 vs MUMPS, runs 1/2      0.26.0       0.26.1     target
+  dense small               1.50/1.50    1.49/1.57  2.0
+  dense medium              2.00/2.00    2.09/2.17  3.0
+  sparse small              1.92/1.88    1.80/1.86  2.0
+  sparse medium             1.92/1.88    1.80/1.86  3.0
 
 ```
 

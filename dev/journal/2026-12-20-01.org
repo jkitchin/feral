@@ -1,0 +1,13 @@
+#+TITLE: Session 2026-12-20-01
+#+DATE: 2026-12-20
+
+* Release 0.26.1 prep (pounce#965)
+- #260 is the only merge since 0.26.0. It only adds methods, so this is a
+  patch bump.
+- Independent review by reading of the shared-buffer solve, the write-once
+  slots and the pool handling. No release blocker; two low-severity points
+  are recorded in the session file.
+- Paired corpus bench, 0.26.0 and 0.26.1 alternating, two runs each. Accuracy
+  is identical, and the sparse small-front p90 overlaps (1.92/1.88 against
+  1.80/1.86). The 2.09 and 1.92 seen on 2026-12-19 were load, not a
+  regression.
