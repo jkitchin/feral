@@ -4,6 +4,20 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed - faster sparse LU storage and solves; MarkowitzSuhl dense tail (issue #232)
+
+- `SparseLu` keeps U and its column index in one packed buffer each
+  instead of a `Vec` per row, and an in-place refactor reuses the
+  previous factor's buffers. Pivots and factors are bit-identical.
+  piperout-d27 in-place refactor: `MarkowitzSuhl` 3.31 -> 2.75 ms,
+  `Markowitz` 5.46 -> 4.33 ms (median).
+- `ftran`/`btran` no longer test the scaling for identity on every solve:
+  piperout-d27 ftran 59 -> 36 us, btran 63 -> 40 us.
+- `MarkowitzSuhl` finishes a kernel that has filled to half density
+  (16 to 2048 rows left) with dense partial pivoting. QPLIB_1157 in place
+  4.3 -> 3.4 ms (HiGHS `HFactor::build` 3.7 ms), fill +3.7%. Bases that
+  never fill that far are unchanged.
+
 ### Added - `LuPivoting::MarkowitzSuhl`, a faster threshold-Markowitz rule for LP bases (issue #232)
 
 - A second Markowitz pivot rule, selected with `LuParams::pivoting`. It

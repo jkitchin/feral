@@ -8565,3 +8565,25 @@ order. Decided with the maintainer; the alternative, changing
 fill 51,254 -> 40,224; fill lower on all 40 synthetic bases (geomean
 0.989). tests/lu_markowitz_suhl.rs; tests/lu_refactor_inplace.rs under
 both rules; golden test unchanged. Journal 2026-12-20-01.
+
+## 2026-12-20: MarkowitzSuhl dense tail; packed U storage in SparseLu
+
+**Decision.** (1) `LuPivoting::MarkowitzSuhl` switches to dense
+right-looking elimination with partial pivoting by rows once the live
+kernel has d rows, 16 <= d <= 2048, and at least 0.5 d^2 live entries;
+the next pivot column is the sparsest remaining one whose maximum exceeds
+the zero tolerance. (2) `SparseLu` stores U rows and the column index of
+U in `RowStore` (one buffer, start/len/cap per row) instead of
+`Vec<Vec<_>>`.
+
+**Why.** (1) QPLIB_1157's kernel reaches 55% density at d = 101; the
+sparse kernel's list and pattern work dominated there. 0.5 was the best
+of a sweep (journal 2026-12-20-01 19:30): in place 4.3 -> 3.3 ms, fill
++3.7%. Partial pivoting satisfies the threshold test for any u <= 1.
+(2) Per-row allocations and scattered rows cost ~25% of LL misses on
+piperout-d27; the flat layout cut in-place refactor 3.31 -> 2.75 ms
+with bit-identical output.
+
+**Consequences.** MarkowitzSuhl pivot order changes on bases that reach
+the switch (it carries no order contract). `Markowitz` is unaffected in
+order and output.

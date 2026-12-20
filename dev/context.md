@@ -1,6 +1,6 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-20T15:33:10Z
+Generated: 2026-12-20T17:07:08Z
 
 ## Latest Session
 File: dev/sessions/2026-12-20-03.md
@@ -59,15 +59,16 @@ pounce) on the 0.22 order.
 
 ## Git Status
 ```
+66331c2 MarkowitzSuhl: finish a kernel that has filled in with dense elimination
+88348b6 SparseLu: compute scale-is-identity once per factor, not per solve
+5eeb045 SparseLu: store U and its column index in one buffer each
+1795fd7 session: 2026-12-20-03 checkpoint (#232 MarkowitzSuhl rule)
 bff05ec MarkowitzSuhl: walk each updated column as one slice, stamp seen rows (#232)
-2173245 SparseLu: add LuPivoting::MarkowitzSuhl, a faster Markowitz rule for LP bases (#232)
-7278fba research+plan: second Markowitz pivot rule in the Suhl-Suhl layout (#232)
-5e16d7f journal: #232 discopt refactor-policy issue and the HiGHS phase gap
-7773e46 dev logs: record the rejected ordered-map column search (#232)
 ```
 
 ## Test Status
 ```
+test symbolic::tests::schur_symbolic_supernodes_cover_n ... ok
 test symbolic::tests::schur_symbolic_tail_invariant_reversed_user_order ... ok
 test symbolic::tests::schur_symbolic_tail_invariant_user_order ... ok
 test symbolic::tests::symbolic_factorize_amf_produces_valid_perm ... ok
@@ -76,17 +77,16 @@ test symbolic::tests::symbolic_factorize_default_uses_amf_for_small_matrices ...
 test symbolic::tests::symbolic_factorize_external_produces_valid_perm ... ok
 test symbolic::tests::symbolic_factorize_kahip_produces_valid_perm ... ok
 test symbolic::tests::symbolic_factorize_metis_produces_valid_perm ... ok
-test symbolic::tests::symbolic_factorize_scotch_produces_valid_perm ... ok
 test symbolic::tests::test_contrib_sizes_nonnegative ... ok
 test symbolic::tests::test_perm_inverse_consistency ... ok
+test symbolic::tests::symbolic_factorize_scotch_produces_valid_perm ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test symbolic::tests::autorace_shared_mc64_selection_matches_independent_arms ... ok
-test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
+test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 
-test result: ok. 510 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 3.76s
+test result: ok. 514 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 3.41s
 
 ```
 
@@ -142,17 +142,6 @@ fill 51,254 -> 40,224; fill lower on all 40 synthetic bases (geomean
 both rules; golden test unchanged. Journal 2026-12-20-01.
 
 ## Recent Tried-and-Rejected
-  recycled `Vec` once. Digests identical (piperout-d27, 3 seeds, 40-seed
-  sweep). Not faster: callgrind 690.0M -> 710.4M Ir (the extra copy);
-  piperout-d27 interleaved 12 x 150: in-place median 3.89 -> 3.96 ms, min
-  3.63 -> 3.67; fresh median 5.47 -> 5.79, min 4.78 -> 5.08. The per-row
-  buffers are touched once either way; the gain from sequential remap did
-  not cover the copy. A real gain here needs `SparseLu` itself to store U
-  flat (FT update, solves), not a staging buffer.
-
-## 2026-12-20: ordered-map walk for the Markowitz column search (issue #232)
-
-- Replaced the per-count heaps with a `BTreeMap<key, copies>` walked in
   key order, so live candidates are read in place instead of popped and
   re-pushed; stale keys met by the walk are removed after it. Pivots stay
   exact: piperout-d27 digest 31399b05c1410d43 and the 40-seed sweep
@@ -162,6 +151,17 @@ both rules; golden test unchanged. Journal 2026-12-20-01.
   (5 reps). B-tree search and node inserts cost ~300 Ir per elimination
   push, more than the pops they replace. An exact in-place walk needs a
   structure whose insert is as cheap as a 4-ary heap push.
+
+## 2026-12-20: MarkowitzSuhl dense tail in kernel column order (issue #232)
+
+- First cut of the dense tail took columns in kernel order (the first
+  remaining column with max > ztol) with partial pivoting by rows.
+  QPLIB_1157 (kernel 611, dense from step ~420) fill 40,224 -> 52,630
+  (+31%) switching at density 0.3, 44,702 (+11%) at 0.5, 41,722 (+3.7%)
+  at 0.7; in-place time 4.45 -> 3.19-3.79 ms. Every solve walks the
+  fill, so +11% to +31% was not acceptable. Replaced by taking the
+  remaining column with the fewest live entries (counts kept in the
+  update pass): 41,725 (+3.7%) at 0.5 with the same time gain.
 
 ## Source Files
 ```
@@ -194,6 +194,7 @@ src/lu/dense_update.rs
 src/lu/markowitz.rs
 src/lu/markowitz_suhl.rs
 src/lu/mod.rs
+src/lu/row_store.rs
 src/lu/scaling.rs
 src/lu/sparse_factor.rs
 src/lu/sparse_hyper.rs
@@ -347,6 +348,5 @@ tests/static_assembly_maps.rs
 tests/stress_tests.rs
 tests/symbolic_profiler.rs
 tests/task_plan_parity.rs
-tests/threshold_consistency.rs
 
-(truncated from 354 lines to 350 line budget)
+(truncated from 355 lines to 350 line budget)

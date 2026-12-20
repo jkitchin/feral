@@ -310,3 +310,15 @@ bound, filling kernels that switch part-way, singular in the dense
 tail; a scratch build printing each switch confirmed every case but
 n = 15 and the 6x6 singular test takes the tail). cargo test --release
 --workspace: 1416 passed, 0 failed.
+
+* 20:10 :issue-232:markowitz-suhl:benchmark:negative:
+Phase profile on piperout after 66331c2, 3 runs x 200 in place (ms):
+setup 0.43-0.46, stage1 0.66-0.69, kernel 0.74-0.75, remapU 0.30-0.31,
+uabove 0.24-0.25, lrowidx 0.08, refill 0.08-0.10, inv/remapL/pool
+~0.1 together. Tried reading A's values once (a_max folded into the
+count pass, slice-zipped loops in count and scatter): setup 0.39-0.41
+before vs 0.43-0.50 after, in place median 2.43 vs 2.47 ms over 6
+interleaved rounds - no gain, reverted. Interleaved with HiGHS, 5 rounds
+x 200: feral in place median 2.45-2.76 (min 2.35-2.61), HiGHS 2.25-2.59
+(min 2.14-2.46), about 5-10% behind. The remaining time is spread over
+memory-bound passes of 0.1-0.7 ms each; no single phase carries the gap.
