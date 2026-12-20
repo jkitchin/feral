@@ -127,6 +127,27 @@ impl<T: Copy + Default> Lists<T> {
         self.data.resize(total, T::default());
     }
 
+    /// Full lists `0..caps.len()`, list `j` holding `caps[j]` entries taken
+    /// in order from `items`, which yields them list after list. The
+    /// buffer is written once instead of zero-filled and then pushed into
+    /// (issue #232). Same result as [`Self::reset`] followed by a `push` of
+    /// each item into its list.
+    fn reset_filled(&mut self, caps: &[usize], items: impl Iterator<Item = T>) {
+        self.start.clear();
+        let mut total = 0usize;
+        for &c in caps {
+            self.start.push(total);
+            total += c;
+        }
+        self.len.clear();
+        self.len.extend_from_slice(caps);
+        self.cap.clear();
+        self.cap.extend_from_slice(caps);
+        self.data.clear();
+        self.data.extend(items);
+        debug_assert_eq!(self.data.len(), total);
+    }
+
     #[inline]
     fn get(&self, j: usize) -> &[T] {
         let s = self.start[j];
@@ -465,14 +486,21 @@ pub(super) fn markowitz_factor(
             }
         }
     }
-    cols.reset(&ccnt);
+    // Column lists are laid out in input order, so they are a straight copy.
+    let nz = a.col_ptr[0]..a.col_ptr[m];
+    cols.reset_filled(
+        &ccnt,
+        a.row_idx[nz.clone()]
+            .iter()
+            .zip(a.values[nz].iter())
+            .filter(|&(_, &v)| v != 0.0)
+            .map(|(&i, &v)| (i, v)),
+    );
     row_cols.reset(&rcnt);
     for j in 0..m {
         for idx in a.col_ptr[j]..a.col_ptr[j + 1] {
-            let (i, v) = (a.row_idx[idx], a.values[idx]);
-            if v != 0.0 {
-                cols.push(j, (i, v));
-                row_cols.push(i, j);
+            if a.values[idx] != 0.0 {
+                row_cols.push(a.row_idx[idx], j);
             }
         }
     }
@@ -999,6 +1027,35 @@ mod tests {
     /// `Lists` must behave exactly like `Vec<Vec<T>>` under the operations the
     /// elimination uses — element order included, since the pivot search's
     /// tie-breaks read it. The oracle is `std`'s `Vec`.
+    /// `reset_filled` must leave exactly the state `reset` plus one `push`
+    /// per item leaves (every field, so every later operation agrees too),
+    /// including over a buffer that held something else before.
+    #[test]
+    fn lists_reset_filled_equals_reset_then_push() {
+        let caps = [0usize, 3, 1, 0, 2, 5, 0];
+        let items: Vec<(usize, f64)> = (0..caps.iter().sum::<usize>())
+            .map(|k| (k * 7 % 5, k as f64 - 2.5))
+            .collect();
+        let mut pushed: Lists<(usize, f64)> = Lists::with_capacities(&[4, 4]);
+        pushed.push(1, (9, 9.0));
+        pushed.reset(&caps);
+        let mut it = items.iter();
+        for (j, &c) in caps.iter().enumerate() {
+            for _ in 0..c {
+                if let Some(&x) = it.next() {
+                    pushed.push(j, x);
+                }
+            }
+        }
+        let mut filled: Lists<(usize, f64)> = Lists::with_capacities(&[1, 6, 2]);
+        filled.push(0, (3, 3.0));
+        filled.reset_filled(&caps, items.iter().copied());
+        assert_eq!(filled.start, pushed.start);
+        assert_eq!(filled.len, pushed.len);
+        assert_eq!(filled.cap, pushed.cap);
+        assert_eq!(filled.data, pushed.data);
+    }
+
     #[test]
     fn lists_match_vec_of_vecs_under_random_ops() {
         let mut seed: u64 = 0x2545_F491_4F6C_DD1D;

@@ -50,3 +50,11 @@ other callers compute them in one fused pass instead of two. max over
 |v| is order-independent, counts exact: digests identical. Interleaved
 6 x 200: in place min 4.95 -> 4.65 ms, fresh 5.90 -> 6.00 (noise);
 Ir 863.2M -> 852.6M. All 16 tests/lu_* and lib lu:: tests pass.
+
+* 14:20 :issue-232:setup:
+Column lists are now a straight copy of the input (Lists::reset_filled)
+instead of a zero-filled buffer plus one push per entry. Digests
+identical. callgrind 852.6M -> 832.9M Ir. Wall clock is at the noise
+floor here: two interleaved runs gave in-place min 4.99 -> 5.42 ms and
+then 4.97 -> 4.69 ms (10 x 150), so this VM's run-to-run noise on the
+min is about +-0.3 ms; Ir is the evidence for changes this size.
