@@ -6478,3 +6478,15 @@ gate it on a golden pivot test, not on fill.
   lengths; the search stops at the match and reads contiguous memory, so
   it was a few percent of the peel, less than the flushes, the extra
   `row_val0` array and the per-step checks cost. Diff kept out of tree.
+
+## 2026-12-20 — issue #232: flat U buffer inside the Markowitz elimination
+
+- **Writing U rows back to back in one buffer during the elimination**, then
+  remapping/sorting/gathering stats sequentially and copying each row into a
+  recycled `Vec` once. Digests identical (piperout-d27, 3 seeds, 40-seed
+  sweep). Not faster: callgrind 690.0M -> 710.4M Ir (the extra copy);
+  piperout-d27 interleaved 12 x 150: in-place median 3.89 -> 3.96 ms, min
+  3.63 -> 3.67; fresh median 5.47 -> 5.79, min 4.78 -> 5.08. The per-row
+  buffers are touched once either way; the gain from sequential remap did
+  not cover the copy. A real gain here needs `SparseLu` itself to store U
+  flat (FT update, solves), not a staging buffer.
