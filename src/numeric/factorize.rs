@@ -1503,10 +1503,6 @@ impl SparseFactors {
             .sum()
     }
 
-    /// Single pass over the D blocks returning `(min|λ|, max|λ|)`.
-    /// Shared by [`min_pivot_magnitude`](Self::min_pivot_magnitude) and
-    /// [`max_pivot_magnitude`](Self::max_pivot_magnitude). 2×2 detection
-    /// follows the solve-path convention (`d_subdiag[k] != 0.0`).
     /// Issue #262: locate a non-finite value among the entries the solve
     /// reads: `d_diag`, `d_subdiag` (first `nelim` of each) and the
     /// strict lower part of each eliminated L column. Inputs to the
@@ -1547,6 +1543,10 @@ impl SparseFactors {
         None
     }
 
+    /// Single pass over the D blocks returning `(min|λ|, max|λ|)`.
+    /// Shared by [`min_pivot_magnitude`](Self::min_pivot_magnitude) and
+    /// [`max_pivot_magnitude`](Self::max_pivot_magnitude). 2×2 detection
+    /// follows the solve-path convention (`d_subdiag[k] != 0.0`).
     pub(crate) fn pivot_magnitude_extent(&self) -> Option<(f64, f64)> {
         let mut min_mag = f64::INFINITY;
         let mut max_mag = 0.0f64;

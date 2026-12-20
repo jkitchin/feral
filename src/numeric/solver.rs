@@ -2628,9 +2628,9 @@ impl Solver {
         if let Some(s) = self.last_symbolic.as_mut() {
             s.cached_mc64 = None;
         }
-        // Issue #262: the dense kernels' finiteness invariant is a
-        // `debug_assert`, so an elimination that overflows (finite input,
-        // `inf` or NaN produced by a Schur update or an assembly sum) used
+        // Issue #262: the kernels refuse a front that is non-finite after
+        // assembly, but an elimination can still overflow within a front
+        // (finite input, `inf` or NaN produced by a Schur update). That used
         // to be stored and reported as `Success`, with an inertia counted
         // from non-finite pivots. Refuse it here, once, for every driver.
         // The `Err` arm below clears the stored factor so `solve()` cannot

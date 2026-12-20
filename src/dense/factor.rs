@@ -2018,20 +2018,6 @@ pub fn factor_frontal_with_profile(
     )
 }
 
-/// Issue #13 — scalar-fallback in-place + scratch-pooled variant of
-/// [`factor_frontal`].
-///
-/// Operates directly on `matrix.data` (treated as scratch) and reuses
-/// the caller-supplied `FactorScratch` for the `subdiag` working buffer,
-/// removing both the per-call `vec![0.0; nrow*nrow]` copy and the
-/// per-call `vec![0.0; nrow]` subdiag allocation that `factor_frontal`
-/// pays. Also skips `SymmetricMatrix::validate()`: the multifrontal
-/// driver assembles fronts from value-checked CSC data, so the NaN/Inf
-/// scan is redundant on the hot path. A `debug_assert!` enforces the
-/// finite-input invariant in debug builds.
-///
-/// Bit-exact with `factor_frontal` on valid (finite) input — identical
-/// pivot loop, identical extract logic.
 /// Issue #262: refuse a non-finite front before the pivot search sees
 /// it. The input matrix and `D·A·D` are checked finite upstream, but an
 /// assembly sum of finite values, or a child's Schur update, can still
@@ -2059,6 +2045,19 @@ fn check_front_finite(matrix: &crate::dense::matrix::SymmetricMatrix) -> Result<
     Ok(())
 }
 
+/// Issue #13 — scalar-fallback in-place + scratch-pooled variant of
+/// [`factor_frontal`].
+///
+/// Operates directly on `matrix.data` (treated as scratch) and reuses
+/// the caller-supplied `FactorScratch` for the `subdiag` working buffer,
+/// removing both the per-call `vec![0.0; nrow*nrow]` copy and the
+/// per-call `vec![0.0; nrow]` subdiag allocation that `factor_frontal`
+/// pays. Also skips `SymmetricMatrix::validate()`: the multifrontal
+/// driver assembles fronts from value-checked CSC data, and
+/// [`check_front_finite`] scans the assembled front once (issue #262).
+///
+/// Bit-exact with `factor_frontal` on valid (finite) input — identical
+/// pivot loop, identical extract logic.
 pub(crate) fn factor_frontal_in_place_with_scratch(
     matrix: &mut crate::dense::matrix::SymmetricMatrix,
     ncol: usize,
@@ -6768,11 +6767,6 @@ mod sym2_inertia_tests {
         assert_eq!(inertia, Inertia::new(2, 0, 0), "got {inertia}");
     }
 
-    /// Issue #122B: a non-finite 2×2 block must be rejected, never
-    /// laundered into a certified `(0, 0, 2)` (two *zero* eigenvalues).
-    /// Pre-fix, NaN `det`/`tr` failed every ordered comparison and fell
-    /// through to the zero-zero arm — the worst failure shape for a hard
-    /// inertia contract. This tests every non-finite argument slot.
     /// Issue #262: the dense factor check, defense in depth (the public
     /// path equilibrates, so no finite input is known to reach it). A real
     /// factor passes; the same factor with one stored value corrupted to
@@ -6808,6 +6802,11 @@ mod sym2_inertia_tests {
         assert_eq!(fired, 12);
     }
 
+    /// Issue #122B: a non-finite 2×2 block must be rejected, never
+    /// laundered into a certified `(0, 0, 2)` (two *zero* eigenvalues).
+    /// Pre-fix, NaN `det`/`tr` failed every ordered comparison and fell
+    /// through to the zero-zero arm — the worst failure shape for a hard
+    /// inertia contract. This tests every non-finite argument slot.
     #[test]
     fn classify_2x2_non_finite_block_errors_not_double_zero() {
         for (d11, d21, d22) in [
