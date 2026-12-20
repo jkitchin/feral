@@ -197,7 +197,10 @@ pub enum ScalingStrategy {
     /// inputs where any scaling is inappropriate.
     Identity,
     /// User-supplied pre-computed scaling vector in user-order
-    /// indexing. Length must equal the matrix dimension.
+    /// indexing. Length must equal the matrix dimension, and every
+    /// factor must be finite and nonzero. `factor()` returns
+    /// `FatalError(InvalidInput)` when a factor is not, or when an
+    /// entry of the scaled matrix `D·A·D` overflows (issue #262).
     External(Vec<f64>),
     /// Adaptive shape-based routing: `Mc64Symmetric` when the matrix
     /// has the arrow-KKT signature (many degree-1 "constraint slack"
@@ -340,6 +343,82 @@ pub(crate) fn compute_scaling_dense_fast(
 /// `cache` must be `compute_mc64_cache(matrix)` on the same matrix,
 /// else the produced scaling is wrong.
 pub(crate) fn compute_scaling_with_cache(
+    matrix: &CscMatrix,
+    strategy: &ScalingStrategy,
+    cache: Option<&Mc64Cache>,
+) -> Result<(Vec<f64>, ScalingInfo), FeralError> {
+    let (scaling, info) = compute_scaling_unchecked(matrix, strategy, cache)?;
+    // Identity scales nothing: `D·A·D == A`, which `Solver::factor`
+    // has already checked for non-finite entries.
+    if !matches!(strategy, ScalingStrategy::Identity) {
+        check_scaled_matrix_finite(matrix, &scaling, strategy)?;
+    }
+    Ok((scaling, info))
+}
+
+/// Refuse a scaling the factorization cannot use: a factor that is
+/// zero or not finite (`D` singular or undefined), or a stored entry
+/// of `D·A·D` that is not finite. Issue #262: an overflowing scaled
+/// entry reaches the dense kernels, whose finiteness invariant is only
+/// a `debug_assert`, and a release build reports `Success` with a
+/// wrong solution. One O(nnz) pass; `matrix.values` is already known
+/// to be finite.
+fn check_scaled_matrix_finite(
+    matrix: &CscMatrix,
+    scaling: &[f64],
+    strategy: &ScalingStrategy,
+) -> Result<(), FeralError> {
+    let name = strategy_name(strategy);
+    if scaling.len() != matrix.n {
+        return Err(FeralError::InvalidInput(format!(
+            "{name} scaling has length {} but matrix has n={}",
+            scaling.len(),
+            matrix.n
+        )));
+    }
+    if let Some(i) = scaling.iter().position(|v| !v.is_finite() || *v == 0.0) {
+        return Err(FeralError::InvalidInput(format!(
+            "{name} scaling factor {i} is {}; every factor must be finite and nonzero",
+            scaling[i]
+        )));
+    }
+    for j in 0..matrix.n {
+        let sj = scaling[j];
+        let range = matrix.col_ptr[j]..matrix.col_ptr[j + 1];
+        let bad = matrix.row_idx[range.clone()]
+            .iter()
+            .zip(&matrix.values[range.clone()])
+            .fold(false, |acc, (&i, &a)| {
+                acc | !(a * scaling[i] * sj).is_finite()
+            });
+        if bad {
+            for k in range {
+                let i = matrix.row_idx[k];
+                let v = matrix.values[k] * scaling[i] * sj;
+                if !v.is_finite() {
+                    return Err(FeralError::InvalidInput(format!(
+                        "{name} scaling makes the scaled matrix entry ({i}, {j}) \
+                         non-finite ({} * {} * {} = {v})",
+                        scaling[i], matrix.values[k], sj
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn strategy_name(strategy: &ScalingStrategy) -> &'static str {
+    match strategy {
+        ScalingStrategy::Identity => "Identity",
+        ScalingStrategy::External(_) => "External",
+        ScalingStrategy::InfNorm => "InfNorm",
+        ScalingStrategy::Mc64Symmetric => "Mc64Symmetric",
+        ScalingStrategy::Auto => "Auto",
+    }
+}
+
+fn compute_scaling_unchecked(
     matrix: &CscMatrix,
     strategy: &ScalingStrategy,
     cache: Option<&Mc64Cache>,

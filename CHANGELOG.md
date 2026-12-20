@@ -15,6 +15,14 @@ factors when any scaled entry is not finite, in any row, and computes MC64
 fresh instead. This affects `Mc64Symmetric` and `Auto` with the MC64 cache on
 (the default).
 
+`factor()` now also checks the scaled matrix `D·A·D` for every scaling
+strategy except `Identity`, and returns `FatalError(InvalidInput)` when a
+scaling factor is zero or not finite, or when a scaled entry is not finite.
+Before, an `External` scaling such as `[1, 1e160]` on `diag(1, -1000)`
+returned `Success` with x = `[0, -0]`. The check is one pass over the
+stored entries, about 1% of factor time on a 2D Laplacian with
+n = 250,000.
+
 ## [0.26.1] - 2026-12-20
 
 A patch release: faster parallel factorization and solves, and a per-`Solver`

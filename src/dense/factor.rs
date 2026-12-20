@@ -2064,8 +2064,10 @@ fn factor_frontal_in_place_with_scratch_impl(
     }
 
     // Invariant: callers must supply a finite-valued lower triangle.
-    // Multifrontal callers satisfy this by construction (the assembled
-    // frontal is a sum of CSC values pre-scaled by finite factors);
+    // Multifrontal callers get finite input from `Solver::factor`
+    // (raw values) and `compute_scaling_with_cache` (the scaled values
+    // `D·A·D`, issue #262); finite factors alone do not guarantee it,
+    // because the product can overflow. Assembly sums are not checked;
     // a debug_assert! catches accidental misuse without paying for the
     // scan in release.
     debug_assert!(
