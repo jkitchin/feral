@@ -1,93 +1,100 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-20T14:30:21Z
+Generated: 2026-12-20T16:40:43Z
 
 ## Latest Session
-File: dev/sessions/2026-12-20-02.md
+File: dev/sessions/2026-12-20-03.md
 ```
-# Session 2026-12-20-02
+# Session 2026-12-20-03
 
 ## Goal
-Fix the two review points left open in session 2026-12-20-01 before 0.26.1
-ships.
+Fix issue #262: a reused MC64 scaling can overflow on a diagonal entry that
+was zero when it was computed, and `factor()` reports `Success` with a wrong
+solution.
 
 ## Accomplished
-- The solution vector of the parallel solve is held in relaxed atomics
-  (`SharedF64`), so tasks no longer hold overlapping `&mut` slices.
-- The parent order is checked when the solve workspace is built; a bad tree
-  falls back to the serial driver.
-- Three new tests. Three comments in `factorize.rs` corrected: an empty
-  supernode leaves its children's blocks in the worker's store, harmlessly.
-- `cargo test --workspace --release` with the corpus: 1396 passed, 0 failed,
-  27 ignored. Solve bits and times are unchanged. Race checks and timings are
-  in `dev/research/cb-solve-flat-contribs.md`.
+- `scaled_dominance_stats` records whether every stored entry of `D·A·D` is
+  finite, in every row; `mc64_value_bound_passes` rejects when one is not.
+  Same sweep, no extra pass. `Auto` reaches the same cache and is covered.
+- `tests/issue262_mc64_reuse_overflow.rs`: the issue's 2x2, hand oracle
+  x = [1e-156, -1e-3]. Failed before the fix in release
+  (`reuse=true: x2 = -0`), passes after in release and debug. Also checks the
+  cache still hits on an unchanged matrix, and `Auto`.
+- Two unit tests in `value_bound.rs`: the finiteness condition as the lone
+  trigger, and a NaN scaled entry.
+- `cargo test --release`: 1099 passed, 0 failed. fmt and clippy clean.
 
 ## Benchmark Results
-One full-corpus run, accuracy identical to 0.26.0:
+The full corpus is not present in this container
+(`data/benchmark-config.toml ... not found`), so only the built-in set ran.
+Not comparable with the previous session's corpus numbers.
 ```
-dense  inertia 154429/154482, residual 154207/154482, worst 2.46e-1 (POLAK6_0021)
-sparse inertia 154531/154590, residual 154258/154590, worst 2.94e-4 (ERRINBAR_0824)
-dense  small-frontal (<200)     147982     1.41     <= 2.0     PASS
-dense  medium (<500)            152145     1.91     <= 3.0     PASS
-sparse  small-frontal (<200)     153455     1.67     <= 2.0     PASS
-sparse  medium (<500)            153560     1.67     <= 3.0     PASS
+spd_10 .. kkt_100_30: 8 matrices, inertia correct
+KKT summary: inertia 1/1, residual 1/1, worst 1.14e-15
+Sparse: inertia vs MUMPS 2/2, residual 2/2, worst 1.26e-16
 ```
 
 ## Decisions Made
-- Atomics rather than checking every row index, which cost about 11 ms per
-  refined solve at n = 750,000.
+- None architectural.
 
 ## Abandoned Approaches
-- `cb_schedule_is_sound`, the full row check, for that cost.
+- None. (`!(v < INFINITY)` replaced by `!v.is_finite()` for clippy; same
+  behaviour.)
 
 ## Next Session Should
-1. Recalibrate `MIN_COST_PER_FRONT`.
+- Fix the same class on `ScalingStrategy::External`: only the length is
+  checked. Probed in release: `External([1, 1e160])` on diag(1, -1000) gives
+  `Success` with x = [0, -0] (correct [0, -1e-3]); `External([1, NaN])` gives
+  `Success` with x = [NaN, NaN].
+- Consider a release-mode finiteness check on the scaled matrix in general.
+  The finite-front invariant in `dense/factor.rs` is a `debug_assert`; Step 0
+  of `Solver::factor` scans the input but not `D·A·D`.
+- Run the full-corpus benchmark on a machine that has the corpus.
 ```
 
 ## Git Status
 ```
-3d2aca9 session: 2026-12-20-01 checkpoint (release 0.26.1 prep)
-5f454ca release: bump feral to 0.26.1
-8e12343 Merge pull request #260 from jkitchin/parallel-slot-stores-num-threads
-a187619 Merge branch 'parallel-solve-local-contribs' into parallel-slot-stores-num-threads
-4d477bc session: 2026-12-19-02 checkpoint (pounce#965, parallel back-solve)
+76b8304 fix(scaling): reject a reused MC64 scaling that overflows (#262)
+cfbf9b3 Update README.md
+9aa2c19 Merge pull request #261 from jkitchin/claude/release-0.26.1
+f0c10f6 session: 2026-12-20-02 checkpoint (parallel solve hardening) What: the session checkpoint, the journal and the refreshed context.md.
+789bc96 solve: hold the parallel solve's shared vector in atomics, check parent order What: `y` in the contribution-block solve is now `[SharedF64]`, an f64 in a relaxed AtomicU64, so `YPtr` and its `unsafe` are gone. `cb_tree_is_ordered` checks that every parent is numbered after its child when the workspace is built; if not, the serial driver runs. Comments in factorize.rs about leftover `local_contribs` slots corrected.
 ```
 
 ## Test Status
 ```
+test symbolic::tests::schur_symbolic_tail_invariant_reversed_user_order ... ok
+test symbolic::tests::schur_symbolic_tail_invariant_user_order ... ok
+test symbolic::tests::symbolic_factorize_amf_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_auto_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_default_uses_amf_for_small_matrices ... ok
+test symbolic::tests::symbolic_factorize_external_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_kahip_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_metis_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_scotch_produces_valid_perm ... ok
 test symbolic::tests::test_contrib_sizes_nonnegative ... ok
 test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
 test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
-test symbolic::tests::autorace_shared_mc64_selection_matches_independent_arms ... ok
-test numeric::solve::tests::cb_run_parallel_matches_serial_across_plans_and_workers ... ok
-test scaling::infnorm::tests::compute_infnorm_on_worker_matches_serial_issue_237 ... ok
-test dense::factor::contrib_layout_tests::packed_contribution_is_the_square_lower_triangle ... ok
-test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
-test numeric::solver::tests::max_factor_bytes_between_the_predictions_runs_sequential_issue_249 ... ok
 test scaling::infnorm::tests::chunked_sweep_matches_serial_bitwise_issue_237 ... ok
-test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
-test numeric::solve::tests::cb_core_profitable_matches_the_plan_gate ... ok
-test numeric::solver::tests::solver_num_threads_sizes_its_own_pool ... ok
-test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
+test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 
-test result: ok. 512 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 2.43s
+test result: ok. 512 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.47s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-20-02.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-20-03.md)
 
-One full-corpus run, accuracy identical to 0.26.0:
-dense  inertia 154429/154482, residual 154207/154482, worst 2.46e-1 (POLAK6_0021)
-sparse inertia 154531/154590, residual 154258/154590, worst 2.94e-4 (ERRINBAR_0824)
-dense  small-frontal (<200)     147982     1.41     <= 2.0     PASS
-dense  medium (<500)            152145     1.91     <= 3.0     PASS
-sparse  small-frontal (<200)     153455     1.67     <= 2.0     PASS
-sparse  medium (<500)            153560     1.67     <= 3.0     PASS
+The full corpus is not present in this container
+(`data/benchmark-config.toml ... not found`), so only the built-in set ran.
+Not comparable with the previous session's corpus numbers.
+spd_10 .. kkt_100_30: 8 matrices, inertia correct
+KKT summary: inertia 1/1, residual 1/1, worst 1.14e-15
+Sparse: inertia vs MUMPS 2/2, residual 2/2, worst 1.26e-16
 
 ```
 
@@ -261,6 +268,7 @@ tests/issue246_interrupt_threads.rs
 tests/issue249_memory_model.rs
 tests/issue257_interrupt_during_mc64_retry.rs
 tests/issue257_numeric_interrupt.rs
+tests/issue262_mc64_reuse_overflow.rs
 tests/issue52_stats.rs
 tests/issue64_arrow_ordering.rs
 tests/issue65_mc64_fallback.rs
