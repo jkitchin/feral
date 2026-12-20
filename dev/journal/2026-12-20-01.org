@@ -272,3 +272,19 @@ Tests: cargo test --release --workspace 1413 passed, 0 failed; LU tests
 with lu-ft-invariant-check 124 passed. lu_update_alloc_probe fails with
 that feature on both HEAD and this change (the checker itself allocates
 ~1566/update); without it, 10.2 allocs/update.
+
+* 18:20 :issue-232:lu:solve:benchmark:
+Solve cost on piperout-d27 (scratch bench: factor with MarkowitzSuhl,
+then ftran of an A column and btran of e_i, 3000 each): ftran ~60 us,
+btran ~65 us, i.e. one refactor (2.5 ms) costs ~40 solves. callgrind:
+SparseLu::ftran/btran called scale.is_identity() on every solve, which
+reads rperm, d_row and d_col in full when the scale is the identity (the
+default, LuScaling::None): 367k of ~1.02M Ir per ftran. Cached as
+SparseLu::scale_identity at assemble time. Also stopped zeroing scratch,
+scratch_b/c/d at factor time (the solves overwrite or take_zeroed them;
+the FT buffers that must stay zero are still refilled). Result, 3 rounds
+(median / min us): ftran 59.7-96.5 / 58.9-59.4 -> 38.6-57.8 / 35.2-36.9;
+btran 65.4-105.1 / 63.2-63.4 -> 46.3-67.0 / 39.3-40.6. Checksums equal.
+Remaining per-solve O(m): ReachWork::seed scans the dense RHS (~122k Ir)
+and one length-m buffer is zeroed (~140 KB) - inherent to the dense-vector
+interface. cargo test --release --workspace: 1413 passed, 0 failed.

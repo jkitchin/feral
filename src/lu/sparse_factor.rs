@@ -169,6 +169,11 @@ pub struct SparseLu {
     pub(super) params: LuParams,
     /// Two-sided scaling of the factored matrix (identity when unscaled).
     pub(super) scale: LuScale,
+    /// `scale.is_identity()`, computed once per factor. Every `ftran` and
+    /// `btran` branches on it; recomputing it there read all three scale
+    /// vectors (`3m` values) per solve, about a third of a solve's
+    /// instructions at m = 17 470 (issue #232).
+    pub(super) scale_identity: bool,
     /// Inverse of `scale.rperm` (original row -> scaled-row position), so the
     /// sparse FT update can map an entering column's nonzeros into spike space
     /// without an `O(n)` scan.
@@ -286,6 +291,7 @@ impl SparseLu {
             bump_dim: 0,
             params: LuParams::default(),
             scale: LuScale::identity(0),
+            scale_identity: true,
             scale_rperm_inv: Vec::new(),
             scratch: Vec::new(),
             scratch_mark: Vec::new(),
@@ -1287,6 +1293,7 @@ fn assemble_into(
         bump_dim: f_bump_dim,
         params: f_params,
         scale: f_scale,
+        scale_identity: f_scale_identity,
         scale_rperm_inv,
         scratch,
         scratch_mark,
@@ -1376,12 +1383,17 @@ fn assemble_into(
         v.clear();
         v.resize(m, x);
     }
-    refill(scratch, m, 0.0);
+    // The solve buffers only need length `m`: the solves overwrite `scratch`
+    // before reading it and zero `scratch_b`/`c`/`d` on use (`take_zeroed`),
+    // which is why a solve after a solve is correct. Zeroing them here was
+    // 0.56 MB of memory traffic per factor at m = 17 470 (issue #232).
+    scratch.resize(m, 0.0);
+    scratch_b.resize(m, 0.0);
+    scratch_c.resize(m, 0.0);
+    scratch_d.resize(m, 0.0);
+    // The update buffers below must be all-zero / all-false between calls.
     refill(scratch_mark, m, false);
     refill(ft_work, m, 0.0);
-    refill(scratch_b, m, 0.0);
-    refill(scratch_c, m, 0.0);
-    refill(scratch_d, m, 0.0);
     refill(ft_rw, m, 0.0);
     refill(ft_rw_comp, m, 0.0);
     refill(ft_touch_mark, m, false);
@@ -1409,6 +1421,7 @@ fn assemble_into(
     *f_used_markowitz = used_markowitz;
     *f_bump_dim = bump_dim;
     *f_params = params;
+    *f_scale_identity = scale.is_identity();
     *f_scale = scale;
     *last_update_work = 0;
     *update_work_total = 0;
