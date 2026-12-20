@@ -100,3 +100,33 @@ on `NARX_CFy`, and lowering it should be checked there.
 
 About half of the refined solve above is outside the two sweeps (the residual
 and the refinement vectors) and is serial. That now limits the speedup.
+
+## Hardening after review (session 2026-12-20-02)
+
+This replaces "the argument the shared `y` vector already used" above. Each
+task made a `&mut [f64]` over all of `y`, which is an aliasing violation even
+though the entries do not race. `y` is now `[SharedF64]`, an `f64` in a relaxed
+`AtomicU64`, and its access needs no `unsafe`. The blocks still use a raw
+pointer. They rely on every parent being numbered after its child, which
+`cb_tree_is_ordered` checks when the workspace is built.
+
+Rejected: cells behind a raw pointer plus a check of every row index. It cost
+about 11 ms per refined solve at n = 750,000 (14 threads: 20.7 -> 32.0 ms).
+
+Best ms, refined solve, before -> atomics, serial / 2 / 4 / 8 / 14:
+
+- 3x3 blocks, n = 750,000: 32.7 -> 33.0, 33.3 -> 32.7, 25.1 -> 25.6,
+  21.6 -> 21.6, 20.8 -> 20.8
+- 6x6 blocks, n = 360,000: 18.9 -> 18.9, 16.8 -> 16.8, 15.1 -> 14.8,
+  13.0 -> 12.9, 12.9 -> 12.6
+
+Checks (Miri: tree borrows, 24 schedules, smaller fixtures):
+
+- `cb_workspace_reuse_ignores_stale_contributions`: the old code fails 24 of
+  24, 22 of them located in `solve.rs`. The new code fails 3 of 24, all inside
+  `rayon-core` 1.13.0 (`scope/mod.rs:285`). A program of plain safe rayon
+  scopes, with no FERAL code, gives the same report.
+- `cb_parallel_solve_is_race_free_when_two_fronts_share_a_row`: 0 of 24 fail.
+  With the atomics swapped for plain `f64`, 24 of 24 fail.
+- ThreadSanitizer, reports inside `crossbeam_deque` suppressed: 0 reports in 3
+  runs; 3 reports with plain `f64`.
