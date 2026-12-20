@@ -322,3 +322,16 @@ interleaved rounds - no gain, reverted. Interleaved with HiGHS, 5 rounds
 x 200: feral in place median 2.45-2.76 (min 2.35-2.61), HiGHS 2.25-2.59
 (min 2.14-2.46), about 5-10% behind. The remaining time is spread over
 memory-bound passes of 0.1-0.7 ms each; no single phase carries the gap.
+
+* 20:40 :ci:clippy:issue-232:
+CI "check" failed on every commit of this branch since 5c82ff0: the
+pre-commit step runs stable clippy 1.100, which flags needless_range_loop
+in MinHeap4::sift_down (src/lu/markowitz.rs:323); local clippy 1.97 does
+not. Because pre-commit fails first, the test jobs were skipped, so CI never
+ran the tests on this branch. Rewrote the loop over a slice with
+enumerate (same first-minimum rule). With clippy 1.100: fmt, clippy -D
+warnings, diagnostics --all-targets, workspace --all-targets all clean.
+cargo test: 1116 passed, 0 failed, 25 ignored; cargo test --examples 2
+passed. Markowitz digests unchanged (piperout 31399b05c1410d43,
+QPLIB_1157 94782c15ef88618e). Lesson: lint with the toolchain CI uses
+(rustup run stable) before pushing.

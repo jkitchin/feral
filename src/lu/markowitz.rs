@@ -320,10 +320,9 @@ impl MinHeap4 {
             let end = (c0 + 4).min(n);
             let mut best = c0;
             let mut bk = self.data[c0];
-            for c in c0 + 1..end {
-                let ck = self.data[c];
+            for (c, &ck) in self.data[c0 + 1..end].iter().enumerate() {
                 if ck < bk {
-                    best = c;
+                    best = c0 + 1 + c;
                     bk = ck;
                 }
             }
