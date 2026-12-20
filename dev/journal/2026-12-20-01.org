@@ -140,3 +140,25 @@ in place median 5.54 -> 4.28 ms, min 4.96 -> 3.63; fresh median 7.61 ->
 6.03, min 5.99 -> 4.77. HiGHS HFactor::build same window: median 2.10 /
 2.12 / 2.47, min 2.06 ms. Gap in place: ~2.0x on median, ~1.76x on min.
 Ir 749.5M (base) -> 690.0M.
+
+* 18:30 :issue-232:discopt:refactor-policy:highs:
+Stepped back from line-level tuning. Per factorization, callgrind: feral
+~40M Ir (markowitz_into, 14 calls = 601.6M) vs HiGHS HFactor::build
+15.9M Ir (795.6M / 50 builds; its setup, 5.3M per build, is outside the
+timed region). HiGHS split: buildSimple 10.0M, buildKernel 2.7M,
+buildFinish 3.3M. feral's kernel phase (1,543 pivots after the heap is
+built) measured with temporary counters: only ~20.5k entries scanned by
+the search and ~20.5k walked by updates, yet search 0.74 ms, elimination
+0.50 ms, heap build 0.16 ms. The cost is per-pivot overhead (heap pop +
+re-push of every examined column), not arithmetic.
+Bigger lever, outside the factor: discopt's dual simplex refactors every
+48 FT updates unconditionally (dual.rs refac_interval_default, 48).
+HiGHS refactors only when its synthetic solve-cost clock since the last
+build exceeds the build's own cost, with a minimum of 50 updates and a
+limit of 5000 (HEkk::updateFactor, kSyntheticTickReinversionMinUpdateCount
+= 50, simplex_update_limit default 5000). discopt's own doc on
+refac_interval_default reports FtUpdate 1.9% vs LuNumeric 72.6% of LP wall
+over 19 LPs, and that the work-budget gate never fires because the cap
+of 48 trips first. Even matching HiGHS's factor speed exactly would save
+~half the refactor time; refactoring less often scales the whole 7 s.
+The basis is 76% slack columns (13,217 of 17,470 have one entry).
