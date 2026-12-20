@@ -8587,3 +8587,9 @@ with bit-identical output.
 **Consequences.** MarkowitzSuhl pivot order changes on bases that reach
 the switch (it carries no order contract). `Markowitz` is unaffected in
 order and output.
+
+Note (2026-12-20, merge of main into the #232 branch): this branch's
+session checkpoints 2026-12-20-01..04 were renumbered 2026-12-20-03..06
+and its journal 2026-12-20-01.org became 2026-12-20-03.org, because main's
+0.26.1 release sessions had taken those numbers. "Journal 2026-12-20-01"
+in the two entries above means dev/journal/2026-12-20-03.org.
