@@ -6514,3 +6514,20 @@ gate it on a golden pivot test, not on fill.
   fill, so +11% to +31% was not acceptable. Replaced by taking the
   remaining column with the fewest live entries (counts kept in the
   update pass): 41,725 (+3.7%) at 0.5 with the same time gain.
+
+## 2026-12-20: 12-byte packed U entries in SparseLu (issue #232)
+
+- **Tried.** U entries as `UEnt { c: u32, v: f64 }` with
+  `repr(C, packed(4))` (12 bytes instead of 16) in `u_rows`, the factor
+  outputs and the Forrest-Tomlin buffers; `u_above` as `RowStore<u32>`
+  (4 bytes instead of 8). Plan: dev/plans/lu-u-packed-entry.md.
+- **Result.** Bit-identical output, but no speed-up. piperout-d27
+  MarkowitzSuhl in-place refactor median 2.38 -> 2.35 ms (8 interleaved
+  rounds), Markowitz 4.44 -> 4.50 ms. The U remap (0.30 ms) and U
+  column-index build (0.24 ms) phases did not change; ftran/btran did not
+  change. Those passes are not limited by bytes moved.
+- **Also tried.** A `u32` copy of `qcol_inv` for the remap's scattered
+  lookups: remap phase 0.27-0.29 ms with and without.
+- **Why rejected.** ~1% for an ~860-line diff touching the FT update and
+  every solve. Do not retry the byte-count angle for these phases without
+  first isolating where the remap's time goes.

@@ -335,3 +335,22 @@ cargo test: 1116 passed, 0 failed, 25 ignored; cargo test --examples 2
 passed. Markowitz digests unchanged (piperout 31399b05c1410d43,
 QPLIB_1157 94782c15ef88618e). Lesson: lint with the toolchain CI uses
 (rustup run stable) before pushing.
+
+* 21:20 :issue-232:lu-storage:benchmark:negative:
+After #263 merged: tried 12-byte U entries (plan
+dev/plans/lu-u-packed-entry.md). `UEnt { c: u32, v: f64 }`,
+`repr(C, packed(4))`, in u_rows, the factor outputs and the FT update
+buffers; u_above as RowStore<u32>. Bit-identical: all eight real-basis
+digests unchanged, 40-seed outputs identical under both rules (Markowitz
+md5 636cde76). Timing, 8 interleaved rounds x 200 on piperout vs the
+pre-change binary: MarkowitzSuhl in place median 2.38 -> 2.35 ms (min
+2.24 -> 2.21), fresh 2.59 -> 2.54; Markowitz in place 4.44 -> 4.50 (noise).
+Phase timers, 3 rounds: remapU 0.30 -> 0.29-0.31, uabove 0.23-0.25 ->
+0.23-0.25 - unchanged despite 25% fewer bytes. Solves: ftran min 35.2-35.5
+us, btran 39.0-39.3 us vs 35.2-36.9 / 39.3-40.6 before - unchanged.
+Conclusion: those passes are not bandwidth-bound. Rejected and reverted
+(patch kept outside the repo). Follow-up probe: a u32 copy of qcol_inv for
+the remap lookups (70 KB instead of 140 KB): remapU 0.27-0.29 ms both
+ways, so the scattered qcol_inv reads are not its cost either. Not
+committed. What remapU actually spends its 0.28 ms on (per-row sort check
+over 17,470 rows, scattered above_cnt increments) is not yet isolated.
