@@ -331,7 +331,10 @@ impl SparseLu {
         params: LuParams,
     ) -> Result<Self, FeralError> {
         let lu = Self::factor_unchecked(a, symbolic, params)?;
-        lu.check_factor_finite()?;
+        // The Markowitz route has checked already, in `markowitz_into`.
+        if !lu.used_markowitz {
+            lu.check_factor_finite()?;
+        }
         Ok(lu)
     }
 
@@ -358,7 +361,7 @@ impl SparseLu {
         // comparing orderings must pin `GilbertPeierls`. `used_markowitz()`
         // reports which rule ran.
         if params.pivoting.is_markowitz() {
-            return Self::factor_markowitz_unchecked(a, params);
+            return Self::factor_markowitz(a, params);
         }
         // Scaling: factor Ã = D_row Π A D_col (pattern is invariant under row
         // permutation/scaling, so the column ordering `symbolic` still applies).
@@ -757,15 +760,6 @@ impl SparseLu {
     /// special case of this rule rather than a preliminary step: a column
     /// singleton has cost 0 and is taken first.
     pub fn factor_markowitz(a: &SparseColMatrix, params: LuParams) -> Result<Self, FeralError> {
-        let lu = Self::factor_markowitz_unchecked(a, params)?;
-        lu.check_factor_finite()?;
-        Ok(lu)
-    }
-
-    fn factor_markowitz_unchecked(
-        a: &SparseColMatrix,
-        params: LuParams,
-    ) -> Result<Self, FeralError> {
         let mut lu = SparseLu::empty();
         lu.markowitz_into(a, params, false)?;
         Ok(lu)
@@ -786,18 +780,9 @@ impl SparseLu {
     /// `a` may have a different dimension from the previous factor.
     ///
     /// On `Err` (a singular basis under `LuSingularAction::Fail`, invalid
-    /// `params`, a scaling failure) `self` is left as it was: the previous
+    /// `params`, a scaling failure, an elimination that overflowed) `self` is left as it was: the previous
     /// factorization, updates included, is still valid and can still solve.
     pub fn refactor_markowitz(
-        &mut self,
-        a: &SparseColMatrix,
-        params: LuParams,
-    ) -> Result<(), FeralError> {
-        self.refactor_markowitz_unchecked(a, params)?;
-        self.check_factor_finite()
-    }
-
-    fn refactor_markowitz_unchecked(
         &mut self,
         a: &SparseColMatrix,
         params: LuParams,
@@ -860,6 +845,15 @@ impl SparseLu {
         if !keep_work {
             self.markowitz_work = super::markowitz::MarkowitzWork::default();
         }
+
+        // Issue #262: checked here, on the elimination's own output, because
+        // an overflow is an `Err` like any other and must leave `self` alone.
+        super::check_lu_factor_finite(
+            mk.l_val
+                .iter()
+                .copied()
+                .chain(mk.u_ent.iter().map(|&(_, v)| v)),
+        )?;
 
         // ---- success: from here on `self` is overwritten ------------------
         let scale = match scale {

@@ -1,9 +1,10 @@
 //! Issue #262 follow-up: the overflow checks must not turn a solvable
-//! system into an error.
+//! system into an error, nor cost the caller a factor it was promised.
 //!
-//! Refinement forms `A·x`, whose partial sums can overflow although `A`,
-//! `b` and `x` are all finite. That is refinement's own arithmetic, not a
-//! bad right-hand side: the best iterate so far is the answer.
+//! 1. Refinement forms `A·x`, whose partial sums can overflow although `A`,
+//!    `b` and `x` are all finite. That is refinement's own arithmetic, not a
+//!    bad right-hand side: the best iterate so far is the answer.
+//! 2. A refactor that fails on overflow leaves the previous factor usable.
 //!
 //! Oracles are hand calculations, stated with each case.
 
@@ -13,8 +14,8 @@ use feral::numeric::solve::{
 };
 use feral::scaling::ScalingStrategy;
 use feral::{
-    BunchKaufmanParams, CscMatrix, DenseLu, FactorStatus, GeneralMatrix, LuParams, LuPivoting,
-    LuScaling, Solver, SparseColMatrix, SparseLu, SparseLuSymbolic, SymmetricMatrix,
+    BunchKaufmanParams, CscMatrix, DenseLu, FactorStatus, FeralError, GeneralMatrix, LuParams,
+    LuPivoting, LuScaling, Solver, SparseColMatrix, SparseLu, SparseLuSymbolic, SymmetricMatrix,
 };
 
 const S: f64 = 1e308;
@@ -130,6 +131,89 @@ fn lu_refinement_survives_an_overflowing_residual() {
         let mut x = vec![S; 3];
         lu.btran_refined(&g, &mut x).expect("dense btran_refined");
         assert_ones("dense btran", &x);
+    }
+}
+
+/// s · [[1,0,1],[0,1,1],[1,1,-1]]: unscaled, U33 = -s - s - s overflows.
+fn overflowing_basis() -> Vec<Vec<f64>> {
+    vec![vec![S, 0.0, S], vec![0.0, S, S], vec![S, S, -S]]
+}
+
+/// A good basis with a nontrivial pivot order: B = [[0,2,0],[4,0,0],[1,0,8]]
+/// by rows. B·[1,1,1] = [2,4,9].
+fn good_basis() -> Vec<Vec<f64>> {
+    vec![
+        vec![0.0, 4.0, 1.0],
+        vec![2.0, 0.0, 0.0],
+        vec![0.0, 0.0, 8.0],
+    ]
+}
+
+#[test]
+fn failed_sparse_refactor_keeps_the_previous_factor() {
+    let good = SparseColMatrix::from_dense_columns(3, &good_basis()).expect("good");
+    let bad = SparseColMatrix::from_dense_columns(3, &overflowing_basis()).expect("bad");
+    let sym = SparseLuSymbolic::analyze(&bad).expect("symbolic");
+    for pivoting in [
+        LuPivoting::GilbertPeierls,
+        LuPivoting::Markowitz,
+        LuPivoting::MarkowitzSuhl,
+    ] {
+        let p = LuParams {
+            pivoting,
+            ..LuParams::default()
+        };
+        let good_sym = SparseLuSymbolic::analyze(&good).expect("symbolic");
+        let mut lu = SparseLu::factor(&good, &good_sym, p.clone()).expect("factor");
+        // A pending update must survive too: column 2 becomes [0,0,16], so
+        // B·[1,1,1] = [2,4,17].
+        lu.update(2, &[0.0, 0.0, 16.0]).expect("update");
+        for round in 0..2 {
+            let e = lu.refactor(&bad, &sym);
+            assert!(
+                matches!(e, Err(FeralError::NumericalOverflow(_))),
+                "{pivoting:?}: {e:?}"
+            );
+            if pivoting.is_markowitz() {
+                let e = lu.refactor_markowitz(&bad, p.clone());
+                assert!(
+                    matches!(e, Err(FeralError::NumericalOverflow(_))),
+                    "{pivoting:?}: {e:?}"
+                );
+            }
+            assert_eq!(lu.updates_since_refactor(), 1, "{pivoting:?}");
+            let mut x = vec![2.0, 4.0, 17.0];
+            lu.ftran(&mut x).expect("ftran on the kept factor");
+            assert_ones(&format!("{pivoting:?} round {round}"), &x);
+        }
+        lu.refactor(&good, &good_sym).expect("recovers");
+        let mut x = vec![2.0, 4.0, 9.0];
+        lu.ftran(&mut x).expect("ftran");
+        assert_ones("after recovery", &x);
+    }
+}
+
+#[test]
+fn failed_dense_refactor_keeps_the_previous_factor() {
+    let singular = vec![vec![1.0, 2.0, 3.0]; 3];
+    for scaling in [LuScaling::None, LuScaling::InfNorm] {
+        let p = LuParams {
+            scaling,
+            ..LuParams::default()
+        };
+        let mut lu = DenseLu::factor(&good_basis(), 3, p).expect("factor");
+        let mut failures = 0;
+        for bad in [overflowing_basis(), singular.clone()] {
+            // InfNorm factors the huge basis correctly; only count failures.
+            if lu.refactor(&bad).is_err() {
+                failures += 1;
+                let mut x = vec![2.0, 4.0, 9.0];
+                lu.ftran(&mut x).expect("ftran on the kept factor");
+                assert_ones(&format!("{scaling:?}"), &x);
+            }
+            lu.refactor(&good_basis()).expect("recovers");
+        }
+        assert_eq!(failures, if scaling == LuScaling::None { 2 } else { 1 });
     }
 }
 
