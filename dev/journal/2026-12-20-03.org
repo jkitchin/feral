@@ -1,0 +1,32 @@
+#+TITLE: Session 2026-12-20-03
+#+DATE: 2026-12-20
+
+* Issue #262: reused MC64 scaling overflows on a formerly-zero diagonal :mc64:scaling:correctness:
+- Reproduced with the 2x2 from the issue as an integration test
+  (tests/issue262_mc64_reuse_overflow.rs). Before the fix, release build:
+  =reuse=true: x2 = -0 (expected -1e-3)=. Oracle by hand:
+  x2 = 1/(-1000 - 1e-306) = -1e-3, x1 = 1e-156.
+- Cause as reported: =scaled_dominance_stats= aggregates over qualifying rows
+  only, so a row whose diagonal was zero at baseline is never checked, and its
+  MC64 factor (about 1e153 here) is unconstrained. -1000 * 1e306 = -inf.
+- Fix: the same sweep now records whether every stored scaled entry is finite
+  (all rows); =mc64_value_bound_passes= rejects when one is not. No extra pass.
+  Auto reaches the same cache after pinning, so it is covered too.
+- First version used =!(v < INFINITY)=; clippy rejects it
+  (neg_cmp_op_on_partial_ord). Replaced by =!v.is_finite()=.
+- Not covered: a finite but near-overflow scaled matrix. The issue's 342-pair
+  sweep found wrong answers only in the 3 overflow cases.
+
+* Adjacent weaknesses probed :scaling:correctness:
+- Release build, one-off probe (not committed):
+  - =External([1, 1e160])= on diag(1, -1000): =Success=, x = [0, -0];
+    correct is [0, -1e-3]. Same class as #262: user scaling is checked
+    for length only, never for finiteness of s or of D*A*D.
+  - =External([1, NaN])=: =Success=, x = [NaN, NaN].
+  - Identity scaling, [[1e-10, 1e300], [1e300, 1]]: inertia (1,1) and
+    x = [1e-300, 1e-300], both correct (2x2 pivot). Not a bug.
+- InfNorm reuse (#237) is safe against overflow: =rows_within_ratio=
+  bounds every row max above, so an inf entry rejects.
+- Root of the class: the finite-front invariant in =dense/factor.rs= is a
+  =debug_assert=. Input is scanned for non-finite values (Step 0 in
+  =Solver::factor=), but the scaled matrix is not. Left for a follow-up.

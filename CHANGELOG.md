@@ -4,6 +4,17 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed - reused MC64 scaling no longer overflows silently (#262)
+
+`Solver::factor` could reuse cached MC64 scaling factors that overflow on the
+new matrix. This happened when a diagonal entry that was zero when the factors
+were computed became nonzero later, such as a regularization shift on a KKT
+constraint block. An optimized build reported `Success` and returned a wrong
+solution; a debug build panicked. The reuse check now rejects the cached
+factors when any scaled entry is not finite, in any row, and computes MC64
+fresh instead. This affects `Mc64Symmetric` and `Auto` with the MC64 cache on
+(the default).
+
 ## [0.26.1] - 2026-12-20
 
 A patch release: faster parallel factorization and solves, and a per-`Solver`
