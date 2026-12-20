@@ -1663,8 +1663,10 @@ pub struct FactorWorkspace {
     /// supernode index. Blocks of the nodes a task factors inline live
     /// here from the child's factor call to the parent's; blocks of child
     /// tasks are moved in from the shared per-slot store first, and the
-    /// task node's own block is moved out to it last. A task that succeeds
-    /// leaves every slot `None`, so no clearing is needed.
+    /// task node's own block is moved out to it last. A slot can stay
+    /// filled when an empty supernode returns early without taking its
+    /// children's blocks; nothing reads it again before it is overwritten,
+    /// so no clearing is needed.
     /// Pre-sized to `n_snodes` once per worker by the parallel driver;
     /// sequential drivers don't touch this field.
     local_contribs: Vec<Option<ContribBlock<Packed>>>,
@@ -3818,8 +3820,8 @@ pub fn factorize_multifrontal_supernodal_parallel_with_workspace(
             w.row_map.resize(n, usize::MAX);
             w.build_seen.resize(n, false);
             // Per-worker contribution store. Allocated once here instead
-            // of per-task; a task that succeeds leaves every slot `None`
-            // (see run_parallel_task).
+            // of per-task; slots are written before they are read (see the
+            // field's comment).
             w.local_contribs.resize_with(n_snodes, || None);
             Mutex::new(w)
         })
@@ -4487,12 +4489,12 @@ fn run_parallel_task<'a>(
                 recycle_hits.fetch_add(task_recycle_hits, Ordering::Relaxed);
             }
 
-            // Return the pooled vec to the workspace. On the success path
-            // all slots are `None` (children taken by their parents within
-            // this task; the task node's own block published). On the error
-            // path stale slots are harmless: a slot is read only by its
-            // supernode's parent, which is in this failed task, and
-            // `thread_ws` does not outlive the factorization.
+            // Return the pooled vec to the workspace. Slots still filled
+            // are harmless: an empty supernode leaves its children's
+            // blocks behind, and a failed task leaves whatever it had
+            // built. A slot is read only by its supernode's parent, in
+            // this same task, and `thread_ws` does not outlive the
+            // factorization.
             ws.local_contribs = local_contribs;
             task_res
         };

@@ -41,6 +41,18 @@ slower than 2; now 8 and 16 are the fastest settings.
   under 64 work units per front still solve serially.
 - In the parallel telemetry, `node_factors_wait_ns` is now always 0.
 
+### Fixed - undefined behaviour reachable in the parallel solve
+
+- Parallel tasks each held a `&mut` slice over the whole solution vector.
+  The entries they touched did not race, but overlapping `&mut` slices break
+  Rust's aliasing rules. 0.26.0 does this too. The vector is now held in
+  relaxed atomics, with no measurable change in solve time.
+- `SparseFactors` has public fields, so safe code could give a front a parent
+  numbered before it, or make two fronts eliminate one row, and the parallel
+  solve could then race or read out of bounds. The parent order is now
+  checked, with the serial solve as the fallback, and a shared row gives a
+  wrong answer instead of a race. Factors built by FERAL were not affected.
+
 ### Added - per-`Solver` thread count (pounce#965)
 
 - `Solver::with_num_threads(n)`, `set_num_threads(n)` and `num_threads()`
