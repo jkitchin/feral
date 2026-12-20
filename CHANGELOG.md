@@ -4,6 +4,42 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed - no global lock per supernode in the parallel factorization or solve (pounce#965)
+
+- **The problem.** Contribution blocks and node factors sat in two vectors
+  behind one mutex each, taken three times per supernode. On trees of many
+  tiny fronts the factorization gained little from more threads, and the
+  pounce#965 reporter's cases were slower at 16 threads than at 4. The
+  tree-parallel solve locked one shared vector in the same way.
+- **The change.** Blocks that stay inside a task stay in its workspace. Only
+  blocks crossing to a parent task use shared storage, one slot each. Node
+  factors have one write-once slot per supernode. The solve keeps
+  all its blocks in one reused buffer, a separate range per front, with no
+  lock and no allocation per front. It holds all of them at once, where the
+  old code freed each one after its parent read it.
+- **Factorization, measured.** Synthetic radial network, n = 2.25M, 267,253
+  supernodes, 14-core M4 Pro under load, best of 6 interleaved rounds:
+  1 thread 412 → 417 ms, 2: 359 → 290, 4: 350 → 230, 8: 307 → 203,
+  14: 296 → 207. Results are bit-identical.
+- **Solve, measured.** Refined solve, synthetic radial network, n = 750,000,
+  88,900 fronts, same machine under varying load, best times: 1 thread
+  35.9 → 34.1 ms, 2: 38.4 → 34.2, 4: 39.2 → 27.1, 8: 52.8 → 22.9,
+  14: 53.2 → 23.2. Results are bit-identical. The gate that chooses the
+  parallel path (`MIN_COST_PER_FRONT`) is unchanged, so factors averaging
+  under 64 work units per front still solve serially.
+- In the parallel telemetry, `node_factors_wait_ns` is now always 0.
+
+### Added - per-`Solver` thread count (pounce#965)
+
+- `Solver::with_num_threads(n)`, `set_num_threads(n)` and `num_threads()`
+  size one `Solver`'s own pool, ahead of `RAYON_NUM_THREADS` and the
+  hardware count. `0`, the default, derives the count as before.
+- Changing the count keeps the analysis and the factors. Results are
+  bit-identical at every count. A `max_factor_bytes` budget can still send a
+  larger count to the sequential driver.
+- A pool of one worker, requested or derived, runs the sequential drivers,
+  which are faster there than the parallel one.
+
 ## [0.26.0] - 2026-12-08
 
 A minor release: `BunchKaufmanParams` gains a public `interrupt` field, so

@@ -1,0 +1,44 @@
+#+TITLE: Session 2026-12-19-02 journal (PR #260 review fixes)
+
+* 15:00 :parallel:solve:locks:pounce965:
+Review of PR #260 found that the tree-parallel solve still locked one shared
+vector once per child and once per front. Moved it to the factor driver's
+scheme: per-worker store inside a task, one slot per task root across tasks.
+Calibration harness (issue175_cb_gate_calibration), old -> new par/ser over
+the eight fixtures: w=4 0.83-1.59 -> 0.38-0.52, w=8 1.00-1.65 -> 0.35-0.64.
+Load average 75-155, so the absolute times are not reliable. The gate
+constant MIN_COST_PER_FRONT = 64 is unchanged and now looks too high.
+
+* 15:04 :testing:solve:
+Mutation check, in-task slot index shifted by one. Five existing integration
+tests fail (issue177_parallel_entry_point_core, refined_solve_core_stability),
+so the parallel solve was covered through the default plan. Within the solve
+unit tests only the new cb_run_parallel_matches_serial_across_plans_and_workers
+fails; it adds forced plans with mixed children at 1/2/4/8 workers.
+cb_coarsening_threshold_is_arithmetically_inert passes parallel = true, but
+its 40x40 grid is under MIN_TOTAL_COST, so both of its arms run serially.
+
+* 15:04 :testing:parallel:threads:
+solver_num_threads_sizes_its_own_pool used a 40x40 grid that gives too few
+task seeds, so the factorization fell back to the sequential driver
+(n_tasks = 0 at 2 threads). Now 160x160 with an assertion that tasks ran.
+
+* 15:05 :threads:pounce965:
+One-worker pools now run the sequential drivers, inside pool.install so the
+scaling sweeps do not see a caller's larger pool. Basis: 2026-12-19-01
+measured 479 vs 433 ms and 24 vs 19 ms for one worker vs sequential.
+
+* 15:05 :correction:pounce965:
+The changelog said adding threads past about 4 made the factorization
+slower. The synthetic benchmark does not show that: 0.26.0 took 350, 307 and
+296 ms at 4, 8 and 14 threads. It scaled poorly. The slowdown is the
+reporter's, on their cases. The changelog is corrected; the 13:48 entry of
+2026-12-19-01 ("Reproduced the shape") and commit 8920fd3 carry the old
+wording.
+
+* 15:27 :bench:solve:pounce965:
+Second solve timing run, serial arms within 7% of each other: old -> new
+par/ser at w=4 0.86-1.23 -> 0.41-0.59, at w=8 0.77-1.33 -> 0.36-0.60. The
+changelog quotes this run. Corpus bench, two alternating rounds against the
+PR head: accuracy lines identical, sparse small-front p90 1.57 and 1.67
+(head 1.61 and 1.70), all targets pass.

@@ -452,10 +452,22 @@ fn dsolve_single(w: &mut [f64], ff: &crate::dense::factor::FrontalFactors, nelim
 // now confined to scheduling: it decides `cb_run_parallel` vs
 // `cb_run_serial`, and those are byte-identical.
 
-/// One front's forward contribution: the `nrow - nelim` separator-row
-/// values (in frontal separator order) it passes to its parent. Boxed
-/// per node in a slot vector consumed leaves-up.
-type FwdContrib = Vec<f64>;
+/// Layout of the flat forward-contribution buffer. Front `j` passes its
+/// `nrow - nelim` separator-row values (in frontal separator order) to its
+/// parent through `offsets[j]..offsets[j + 1]`; `offsets[n_nodes]` is the
+/// buffer length. The sizes are fixed by the factor, so one buffer serves
+/// every solve against it with no per-front allocation and no locking.
+fn contrib_offsets(nodes: &[NodeFactors]) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(nodes.len() + 1);
+    let mut end = 0usize;
+    offsets.push(end);
+    for nd in nodes {
+        let ff = &nd.frontal_factors;
+        end += ff.nrow - ff.nelim;
+        offsets.push(end);
+    }
+    offsets
+}
 
 /// Build per-node child lists (ascending node index) from the parent
 /// table, for a deterministic child-reduction order in the CB forward.
@@ -478,26 +490,29 @@ fn build_children(node_parents: &[Option<usize>], n_nodes: usize) -> Vec<Vec<usi
 
 /// Assemble + eliminate one front for the CB forward pass, writing the
 /// eliminated finals into `y` (at the front's own eliminated global rows,
-/// disjoint across fronts) and returning its contribution block (or
-/// `None` if it has no separator rows). `row_map` is caller-owned scratch
-/// (length `n`, all `usize::MAX` on entry and restored on exit); `w` is
-/// caller-owned scratch (length ≥ `nrow`). `take_child` yields each
-/// child's already-computed contribution in ascending child order.
+/// disjoint across fronts) and its contribution block — the separator
+/// rows after the L-update — into `contrib_out` (length `nrow - nelim`,
+/// every entry overwritten). `row_map` is caller-owned scratch (length
+/// `n`, all `usize::MAX` on entry and restored on exit); `w` is
+/// caller-owned scratch (length ≥ `nrow`). `child_contrib` yields each
+/// child's already-computed contribution; it is called in ascending child
+/// order.
 #[allow(clippy::too_many_arguments)]
-fn cb_forward_front(
+fn cb_forward_front<'c>(
     node: &NodeFactors,
     children: &[usize],
     y: &mut [f64],
     row_map: &mut [usize],
     w: &mut [f64],
-    mut take_child: impl FnMut(usize) -> Option<FwdContrib>,
+    child_contrib: impl Fn(usize) -> &'c [f64],
+    contrib_out: &mut [f64],
     child_nodes: &[NodeFactors],
-) -> Option<FwdContrib> {
+) {
     let ff = &node.frontal_factors;
     let nrow = ff.nrow;
     let nelim = ff.nelim;
     if nrow == 0 {
-        return None;
+        return;
     }
 
     // global -> local frontal index for this front.
@@ -517,19 +532,18 @@ fn cb_forward_front(
 
     // Extend-add each child's contribution block in ascending order.
     for &child in children {
-        if let Some(cc) = take_child(child) {
-            let cff = &child_nodes[child].frontal_factors;
-            let cnelim = cff.nelim;
-            let cnrow = cff.nrow;
-            for i in cnelim..cnrow {
-                let g = child_nodes[child].row_indices[cff.perm[i]];
-                let local = row_map[g];
-                debug_assert!(
-                    local != usize::MAX && local < nrow,
-                    "CB forward: child separator row {g} not in parent frontal"
-                );
-                w[local] += cc[i - cnelim];
-            }
+        let cc = child_contrib(child);
+        let cff = &child_nodes[child].frontal_factors;
+        let cnelim = cff.nelim;
+        let cnrow = cff.nrow;
+        for i in cnelim..cnrow {
+            let g = child_nodes[child].row_indices[cff.perm[i]];
+            let local = row_map[g];
+            debug_assert!(
+                local != usize::MAX && local < nrow,
+                "CB forward: child separator row {g} not in parent frontal"
+            );
+            w[local] += cc[i - cnelim];
         }
     }
 
@@ -549,18 +563,12 @@ fn cb_forward_front(
     }
 
     // Contribution block = separator rows after the L-update.
-    let contrib = if nrow > nelim {
-        Some(w[nelim..nrow].to_vec())
-    } else {
-        None
-    };
+    contrib_out.copy_from_slice(&w[nelim..nrow]);
 
     // Restore row_map.
     for i in 0..nrow {
         row_map[node.row_indices[ff.perm[i]]] = usize::MAX;
     }
-
-    contrib
 }
 
 /// Backward substitution for one front, shared-vector arithmetic
@@ -598,32 +606,36 @@ fn cb_backward_front(node: &NodeFactors, y: &mut [f64], w: &mut [f64]) {
 /// the parallel CB core; the default `solve_sparse` path is unaffected.
 /// Serial contribution-block forward+backward over `y` in place (`y`
 /// holds the permuted RHS on entry, the permuted solution on exit),
-/// against caller-owned workspace buffers. `contribs` must be all-`None`
-/// and `row_map` all-`usize::MAX` on entry (both restored on exit —
-/// `row_map` by each front, `contribs` by the parent that drains each
-/// child; roots' contributions are left behind, so callers reset
-/// `contribs` between solves).
+/// against caller-owned workspace buffers. `row_map` must be
+/// all-`usize::MAX` on entry and is restored by each front. `contribs` is
+/// the flat contribution buffer laid out by `offsets` (see
+/// [`contrib_offsets`]); its contents on entry are irrelevant, because
+/// every front overwrites its whole block before its parent reads it.
 fn cb_run_serial(
     nodes: &[NodeFactors],
     children: &[Vec<usize>],
     y: &mut [f64],
     row_map: &mut [usize],
     w: &mut [f64],
-    contribs: &mut [Option<FwdContrib>],
+    contribs: &mut [f64],
+    offsets: &[usize],
 ) {
     // Forward: postorder (node_factors order lists children before
     // parents), so every child's contribution is ready at its parent.
     for idx in 0..nodes.len() {
-        let contrib = cb_forward_front(
+        // Children precede parents, so every child block lies wholly
+        // before this front's own.
+        let (done, rest) = contribs.split_at_mut(offsets[idx]);
+        cb_forward_front(
             &nodes[idx],
             &children[idx],
             y,
             row_map,
             w,
-            |c| contribs[c].take(),
+            |c| &done[offsets[c]..offsets[c + 1]],
+            &mut rest[..offsets[idx + 1] - offsets[idx]],
             nodes,
         );
-        contribs[idx] = contrib;
     }
     // Backward: reverse postorder (parents before children).
     for node in nodes.iter().rev() {
@@ -644,6 +656,17 @@ struct YPtr(*mut f64);
 unsafe impl Send for YPtr {}
 unsafe impl Sync for YPtr {}
 
+/// `*mut f64` to the flat forward-contribution buffer, shared by the
+/// forward tasks. Front `j` owns `offsets[j]..offsets[j + 1]`; see the
+/// SAFETY comment in [`cb_fwd_task`] for why access is race-free.
+#[derive(Clone, Copy)]
+struct ContribPtr(*mut f64);
+// SAFETY: the blocks are pairwise disjoint, each is written by exactly one
+// task (the one that owns its front), and it is read only by the parent
+// front, which the task graph orders after that write.
+unsafe impl Send for ContribPtr {}
+unsafe impl Sync for ContribPtr {}
+
 /// Per-worker forward scratch: `row_map` (length `n`, all `usize::MAX`
 /// between fronts) and `w` (length `max_nrow`).
 struct CbScratch {
@@ -653,10 +676,16 @@ struct CbScratch {
 
 /// Parallel contribution-block forward+backward over `y` in place,
 /// against caller-owned pooled buffers (`scratch` per worker, `contribs`
-/// shared). Byte-identical to `cb_run_serial`: the child-reduction order
-/// is fixed (ascending child index) regardless of thread scheduling. The
-/// caller resets `contribs` to all-`None` and provides `scratch` with
-/// `row_map` all-`usize::MAX`; both are left in that state on exit.
+/// shared, laid out by `offsets`). Byte-identical to `cb_run_serial`: the
+/// child-reduction order is fixed (ascending child index) regardless of
+/// thread scheduling. The caller provides `scratch` with `row_map`
+/// all-`usize::MAX`, and it is left in that state on exit.
+///
+/// No lock is taken per front. Contribution blocks used to live in one
+/// `Mutex<Vec<Option<Vec<f64>>>>` that every worker locked once per child
+/// and once per front; on trees of small fronts that made the forward pass
+/// slower on 2 threads than on 1
+/// (`dev/research/cb-solve-flat-contribs.md`).
 #[allow(clippy::too_many_arguments)]
 fn cb_run_parallel(
     nodes: &[NodeFactors],
@@ -664,11 +693,14 @@ fn cb_run_parallel(
     parents: &[Option<usize>],
     plan: &CbTaskPlan,
     scratch: &[std::sync::Mutex<CbScratch>],
-    contribs: &std::sync::Mutex<Vec<Option<FwdContrib>>>,
+    contribs: &mut [f64],
+    offsets: &[usize],
     y: &mut [f64],
     n: usize,
 ) {
     use std::sync::atomic::AtomicUsize;
+    debug_assert_eq!(offsets.last().copied(), Some(contribs.len()));
+    let contribs = ContribPtr(contribs.as_mut_ptr());
     let num_threads = rayon::current_num_threads().max(1);
 
     // ---- Forward: task roots processed leaves-up ----
@@ -685,6 +717,7 @@ fn cb_run_parallel(
             parents,
             plan,
             contribs,
+            offsets,
             scratch,
             y_ptr,
             n,
@@ -706,6 +739,7 @@ fn cb_run_parallel(
             parents,
             plan,
             contribs,
+            offsets,
             scratch,
             y_ptr,
             n,
@@ -776,9 +810,15 @@ const MAX_LOCAL_SHARE: f64 = 0.7;
 /// (`nrow·(nelim+1)`), for tree-parallel execution to pay — about an 8×8
 /// front (issue #175).
 ///
-/// `cb_run_parallel` pays a fixed synchronization cost *per front*: the
-/// shared `contribs` mutex is taken once per child drained and once to
-/// store the front's own block, inside the per-front loop. That cost
+/// **Calibrated against a lock that is gone.** When this was set,
+/// `cb_run_parallel` paid a fixed synchronization cost *per front*: one
+/// shared `contribs` mutex, taken once per child drained and once to
+/// store the front's own block. Contribution blocks now sit in a flat
+/// buffer with no per-front lock, and the same harness shows trees below
+/// this floor winning in parallel too
+/// (`dev/research/cb-solve-flat-contribs.md`). The floor is kept, and is
+/// now conservative, until it is re-derived end to end on a `NARX_CFy`
+/// class problem. What follows is the original rationale. That cost
 /// scales with the number of supernodes, while [`MIN_TOTAL_COST`] is a
 /// floor on *total* work — so a wide, extremely sparse tree can clear
 /// every shape term and still spend the solve synchronizing. That is
@@ -823,7 +863,8 @@ fn cb_gate_shape(fwd_seeds: usize, total: u64, max_local: u64) -> bool {
 }
 
 /// The overhead half of the CB gate (issue #175): is there enough work
-/// per front to amortize `cb_run_parallel`'s per-front synchronization?
+/// per front for tree-parallel execution to pay? See
+/// [`MIN_COST_PER_FRONT`] for why this floor is now conservative.
 ///
 /// Scheduling-only. `cb_core_profitable` must **not** consult this: it
 /// chooses between two numerically distinct cores, and the two answers
@@ -965,8 +1006,7 @@ impl CbTaskPlan {
         }
         let shape_ok = cb_gate_shape(fwd_seeds.len(), total, max_local);
         // Issue #175: the shape terms alone accept wide, extremely sparse
-        // trees whose fronts are too small to pay for the per-front
-        // synchronization `cb_run_parallel` does.
+        // trees of very small fronts.
         let worthwhile = shape_ok && cb_sync_amortized(total, n_nodes);
 
         CbTaskPlan {
@@ -1075,7 +1115,8 @@ struct CbCtx<'a> {
     children: &'a [Vec<usize>],
     parents: &'a [Option<usize>],
     plan: &'a CbTaskPlan,
-    contribs: &'a std::sync::Mutex<Vec<Option<FwdContrib>>>,
+    contribs: ContribPtr,
+    offsets: &'a [usize],
     scratch: &'a [std::sync::Mutex<CbScratch>],
     y_ptr: YPtr,
     n: usize,
@@ -1114,16 +1155,39 @@ fn cb_fwd_task<'a>(
             // contribution — light (in `owned`, already processed) or a
             // task-root child (done via the pending gate) — is ready.
             for &j in &ctx.plan.owned[t] {
-                let contrib = cb_forward_front(
+                // SAFETY: `offsets` is non-decreasing and ends at the
+                // buffer length, so every block is in bounds and blocks
+                // are pairwise disjoint. Front `j` is owned by this task
+                // alone, so nothing else writes its block, and its only
+                // reader (its parent) runs later: in this task, or in the
+                // parent task root, which is spawned only after this
+                // task's AcqRel decrement of `pending_fwd`.
+                let own: &mut [f64] = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        ctx.contribs.0.add(ctx.offsets[j]),
+                        ctx.offsets[j + 1] - ctx.offsets[j],
+                    )
+                };
+                cb_forward_front(
                     &ctx.nodes[j],
                     &ctx.children[j],
                     y,
                     row_map,
                     w,
-                    |c| ctx.contribs.lock().unwrap_or_else(|p| p.into_inner())[c].take(),
+                    // SAFETY: in bounds and disjoint from `own` as above
+                    // (`c != j`). Child `c` has finished: it ran earlier
+                    // in this task, or it is a task root whose AcqRel
+                    // decrement this task's spawn observed. Nothing
+                    // writes its block again in this pass.
+                    |c| unsafe {
+                        std::slice::from_raw_parts(
+                            ctx.contribs.0.add(ctx.offsets[c]),
+                            ctx.offsets[c + 1] - ctx.offsets[c],
+                        )
+                    },
+                    own,
                     ctx.nodes,
                 );
-                ctx.contribs.lock().unwrap_or_else(|p| p.into_inner())[j] = contrib;
             }
         }
         // Signal the parent task root; spawn it when all its task-root
@@ -1179,11 +1243,12 @@ pub(crate) struct CbSolveWorkspace {
     // Serial scratch.
     row_map: Vec<usize>,
     w: Vec<f64>,
-    contribs: Vec<Option<FwdContrib>>,
+    // Forward contribution blocks, back to back; used by both schedules.
+    contribs: Vec<f64>,
+    contrib_offsets: Vec<usize>,
     // Parallel scratch, built lazily on first parallel solve and rebuilt
     // only if the worker count changes.
     par_scratch: Vec<std::sync::Mutex<CbScratch>>,
-    par_contribs: std::sync::Mutex<Vec<Option<FwdContrib>>>,
 }
 
 impl CbSolveWorkspace {
@@ -1213,6 +1278,7 @@ impl CbSolveWorkspace {
             .max()
             .unwrap_or(0);
         let scaled = !matches!(factors.scaling_info, ScalingInfo::NotApplied);
+        let contrib_offsets = contrib_offsets(nodes);
         Self {
             n,
             max_nrow,
@@ -1222,9 +1288,9 @@ impl CbSolveWorkspace {
             y: vec![0.0; n],
             row_map: vec![usize::MAX; n],
             w: vec![0.0; max_nrow],
-            contribs: (0..n_nodes).map(|_| None).collect(),
+            contribs: vec![0.0; contrib_offsets.last().copied().unwrap_or(0)],
+            contrib_offsets,
             par_scratch: Vec::new(),
-            par_contribs: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -1285,26 +1351,18 @@ impl CbSolveWorkspace {
                     })
                     .collect();
             }
-            {
-                let mut pc = self.par_contribs.lock().unwrap_or_else(|p| p.into_inner());
-                pc.clear();
-                pc.resize_with(factors.node_factors.len(), || None);
-            }
             cb_run_parallel(
                 &factors.node_factors,
                 &self.children,
                 &factors.node_parents,
                 &self.plan,
                 &self.par_scratch,
-                &self.par_contribs,
+                &mut self.contribs,
+                &self.contrib_offsets,
                 &mut self.y,
                 n,
             );
         } else {
-            // Roots' contributions are never drained, so reset.
-            for c in self.contribs.iter_mut() {
-                *c = None;
-            }
             cb_run_serial(
                 &factors.node_factors,
                 &self.children,
@@ -1312,6 +1370,7 @@ impl CbSolveWorkspace {
                 &mut self.row_map,
                 &mut self.w,
                 &mut self.contribs,
+                &self.contrib_offsets,
             );
         }
 
@@ -3751,6 +3810,113 @@ mod tests {
             "threshold sweep produced a single decomposition ({lo} task roots) — \
              the invariance assertion above proves nothing"
         );
+    }
+
+    /// pounce#965: a front's block is read by its own task or by the parent
+    /// task, depending on the plan. Every decomposition must give
+    /// `cb_run_serial`'s bits at every worker count, including when one
+    /// workspace is reused for a second right-hand side.
+    ///
+    /// Forces `plan.worthwhile`: the sweep above leaves the gate in
+    /// charge, and the gate turns its grid down, so there both values of
+    /// `parallel` run the serial driver.
+    #[test]
+    fn cb_run_parallel_matches_serial_across_plans_and_workers() {
+        let m = grid_2d(40);
+        let n = m.n;
+        let sym = symbolic_factorize(&m, &SupernodeParams::default()).unwrap();
+        let (factors, _) = factorize_multifrontal(&m, &sym, &make_params()).unwrap();
+        let rhs: Vec<Vec<f64>> = [7usize, 11]
+            .iter()
+            .map(|k| (0..n).map(|i| 1.0 + 0.37 * (i % k) as f64).collect())
+            .collect();
+        let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+
+        let mut serial = CbSolveWorkspace::for_factors(&factors);
+        let want: Vec<Vec<u64>> = rhs
+            .iter()
+            .map(|b| {
+                let mut x = vec![0.0; n];
+                serial.solve_into(&factors, b, &mut x, false);
+                bits(&x)
+            })
+            .collect();
+
+        // Fronts that drain both kinds of child, over the whole sweep.
+        let mut mixed = 0usize;
+        for workers in [1usize, 2, 4, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                for thresh in [1u64, 8, 64, 512, 4096, 32_768, u64::MAX] {
+                    let mut ws = CbSolveWorkspace::for_factors_with_threshold(
+                        &factors,
+                        CbThreshold::Fixed(thresh),
+                    );
+                    ws.plan.worthwhile = true;
+                    let root = &ws.plan.is_task_root;
+                    mixed += ws
+                        .children
+                        .iter()
+                        .filter(|cs| cs.iter().any(|&c| root[c]) && cs.iter().any(|&c| !root[c]))
+                        .count();
+                    for round in 0..3 {
+                        for (b, want) in rhs.iter().zip(&want) {
+                            let mut x = vec![0.0; n];
+                            ws.solve_into(&factors, b, &mut x, true);
+                            assert!(
+                                bits(&x) == *want,
+                                "workers={workers} thresh={thresh} round={round}: \
+                                 parallel and serial solves differ"
+                            );
+                        }
+                    }
+                }
+            });
+        }
+        assert!(mixed > 0, "no front drained both kinds of child");
+    }
+
+    /// The flat contribution buffer is never cleared between solves, so a
+    /// reused workspace must not let one right-hand side leak into the
+    /// next. Poison the whole buffer before each solve and require the
+    /// bits of a fresh serial workspace, on both schedules, over a wide
+    /// tree cut into many tasks and a factor with 2x2 pivots.
+    #[test]
+    fn cb_workspace_reuse_ignores_stale_contributions() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for m in [grid_2d(40), narx_proxy(8, 60, 2)] {
+            let n = m.n;
+            let sym = symbolic_factorize(&m, &SupernodeParams::default()).unwrap();
+            let (factors, _) = factorize_multifrontal(&m, &sym, &make_params()).unwrap();
+            pool.install(|| {
+                let mut ws =
+                    CbSolveWorkspace::for_factors_with_threshold(&factors, CbThreshold::Fixed(64));
+                // Force the schedule: both fixtures are below the gate's
+                // total-work floor, which would run "parallel" serially.
+                ws.plan.worthwhile = true;
+                assert!(ws.plan.fwd_seeds.len() >= 2 && !ws.contribs.is_empty());
+                for round in 0..6usize {
+                    let b: Vec<f64> = (0..n)
+                        .map(|i| ((i * 7 + round * 13) % 11) as f64 - 5.0)
+                        .collect();
+                    let mut want = vec![0.0; n];
+                    CbSolveWorkspace::for_factors(&factors)
+                        .solve_into(&factors, &b, &mut want, false);
+                    ws.contribs.fill(f64::NAN);
+                    let mut got = vec![0.0; n];
+                    ws.solve_into(&factors, &b, &mut got, round % 3 != 2);
+                    for i in 0..n {
+                        assert_eq!(want[i].to_bits(), got[i].to_bits(), "round {round} row {i}");
+                    }
+                }
+            });
+        }
     }
 
     /// Issue #177: `cb_core_profitable` reimplements `CbTaskPlan`'s gate

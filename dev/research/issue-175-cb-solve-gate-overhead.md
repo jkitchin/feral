@@ -166,3 +166,42 @@ the mechanism predicts: the lock traffic is per front, not per task.
   by the pending counters), which would shrink the overhead this gate
   now avoids. That is an optimization, not a gate fix, and needs its own
   `unsafe` safety argument.
+
+## Addendum 2026-12-19: the shared lock is gone (pounce#965)
+
+The mechanism above no longer applies. `cb_run_parallel` keeps a block that
+stays inside a task in the worker's own store and passes only blocks that
+cross a task boundary through shared storage, one slot per task root. The
+slots are never contended: the parent task starts after the child finished.
+
+Same harness, 14-core M4 Pro, load average 75-155, old and new binaries
+interleaved, best of 3 runs of 40 repetitions. par/ser, old -> new:
+
+- narx_w1 (25 per front): w=2 1.27 -> 0.68, w=4 1.52 -> 0.48, w=8 1.53 -> 0.51
+- narx_w2 (28): 1.34 -> 0.72, 1.40 -> 0.45, 1.44 -> 0.48
+- narx_w4 (53): 1.30 -> 0.66, 1.59 -> 0.40, 1.65 -> 0.45
+- narx_w6 (74): 1.15 -> 0.63, 1.36 -> 0.38, 1.27 -> 0.37
+- narx_w8 (103): 0.79 -> 0.58, 1.37 -> 0.39, 1.24 -> 0.35
+- poisson_96 (202): 1.00 -> 0.68, 0.94 -> 0.45, 1.07 -> 0.39
+- poisson_160 (235): 1.10 -> 0.65, 0.95 -> 0.52, 1.00 -> 0.37
+- narx_w3 (305): 0.74 -> 0.67, 0.83 -> 0.50, 1.02 -> 0.64
+
+At one worker the parallel path still costs 1-9% over serial.
+
+In that run the two binaries' serial arms differed by up to 25% on narx_w1,
+which is machine noise. A second run (load 50-125, serial arms within 7%)
+gave the same picture. Ranges over the eight fixtures, old -> new:
+w=2 0.85-1.24 -> 0.60-0.72, w=4 0.86-1.23 -> 0.41-0.59,
+w=8 0.77-1.33 -> 0.36-0.60.
+
+Two consequences:
+
+1. On this host the old lock also lost above the cutoff (narx_w6, narx_w8),
+   which the 4-core calibration did not show.
+2. `MIN_COST_PER_FRONT = 64` is probably too high now: every fixture below
+   it pays at 2 or more workers. It is left unchanged here. Re-derive it on
+   an idle machine, with NARX_CFy itself if possible, before moving it.
+
+The per-task stores timed here were replaced the same day by one flat buffer,
+which takes no lock and allocates nothing per front. See
+`cb-solve-flat-contribs.md`.

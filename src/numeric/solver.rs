@@ -637,6 +637,10 @@ pub struct Solver {
     /// `WorkEstimate::peak_bytes_parallel` exceeded `max_factor_bytes`
     /// while the sequential prediction fitted.
     budget_forced_sequential: bool,
+    /// Worker count for `parallel_pool` requested through
+    /// [`Solver::with_num_threads`]; 0 means "derive it" (see
+    /// `pool_num_threads`).
+    num_threads: usize,
     /// Lazily-built rayon `ThreadPool` reused across every
     /// `factor()` call that dispatches the parallel multifrontal
     /// driver. `None` until first parallel-fire; once built, the
@@ -649,7 +653,8 @@ pub struct Solver {
     /// parked between calls and resume on the next `install`
     /// without re-entering the kernel scheduler for each new task.
     ///
-    /// Thread count: `pool_num_threads()` at first build — the
+    /// Thread count: `num_threads` when non-zero, else
+    /// `pool_num_threads()` at first build — the
     /// `RAYON_NUM_THREADS` override if set and parseable, else
     /// `available_parallelism()`, else 1. This mirrors rayon's own
     /// default without calling `rayon::current_num_threads()`, which
@@ -831,6 +836,7 @@ impl Solver {
             workspace: FactorWorkspace::new(),
             use_parallel: Self::default_use_parallel(),
             budget_forced_sequential: false,
+            num_threads: 0,
             parallel_pool: None,
             race_arms: Vec::new(),
             race_margin: 0.05,
@@ -941,7 +947,10 @@ impl Solver {
     /// compare #102's nested-rayon workspace-mutex self-deadlock.
     fn ensure_parallel_pool(&mut self) -> Option<std::sync::Arc<rayon::ThreadPool>> {
         if self.parallel_pool.is_none() {
-            let n = Self::pool_num_threads();
+            let n = match self.num_threads {
+                0 => Self::pool_num_threads(),
+                n => n,
+            };
             match rayon::ThreadPoolBuilder::new().num_threads(n).build() {
                 Ok(pool) => {
                     self.parallel_pool = Some(std::sync::Arc::new(pool));
@@ -979,13 +988,45 @@ impl Solver {
     /// workspace per worker; see `WorkEstimate::peak_bytes_parallel`. It
     /// ignores `NumericParams::early_assembly`, so
     /// `EarlyAssembly::WideParents` takes effect only where the sequential
-    /// driver runs: with `false`, or when the tree has too little task
+    /// driver runs: with `false`, on a one-worker pool, or when the tree has too little task
     /// parallelism and the parallel entry point hands it to the
     /// sequential driver. A wide tree whose leaves are heavy enough to be
     /// tasks of their own keeps the classic memory profile under `true`.
     pub fn with_parallel(mut self, parallel: bool) -> Self {
         self.use_parallel = parallel;
         self
+    }
+
+    /// Set how many worker threads this `Solver`'s own pool has. `0` (the
+    /// default) derives the count: `RAYON_NUM_THREADS` if set, else the
+    /// hardware count. A non-zero count takes precedence over both, so two
+    /// `Solver`s in one process can use different counts.
+    ///
+    /// The count covers everything the `Solver` runs in its pool: the
+    /// factorization, the refined solves and the scaling sweeps. It
+    /// changes scheduling only; factors and solutions are bit-identical
+    /// at every count. The exception is a `max_factor_bytes` budget: the
+    /// parallel driver's predicted peak grows with the count, so a larger
+    /// one can send a factorization to the sequential driver (same
+    /// factors, see `WorkEstimate::peak_bytes_parallel`).
+    ///
+    /// With [`with_parallel(false)`](Solver::with_parallel) the count is
+    /// unused. A pool of one worker, requested or derived, runs the
+    /// sequential drivers on that worker.
+    pub fn with_num_threads(mut self, num_threads: usize) -> Self {
+        self.set_num_threads(num_threads);
+        self
+    }
+
+    /// [`Solver::with_num_threads`] on an existing `Solver`. A different
+    /// count drops the current pool, and the next `factor` builds the new
+    /// one; the cached analysis and factors are kept. Solves before that
+    /// next `factor` run in the calling thread.
+    pub fn set_num_threads(&mut self, num_threads: usize) {
+        if self.num_threads != num_threads {
+            self.num_threads = num_threads;
+            self.parallel_pool = None;
+        }
     }
 
     /// Choose when the sequential drivers assemble children's contribution
@@ -1573,6 +1614,7 @@ impl Solver {
         p.pivtol_max = self.pivtol_max;
         p.quality_level = self.quality_level;
         p.use_parallel = self.use_parallel;
+        p.num_threads = self.num_threads;
         p.parallel_pool = self.parallel_pool.clone();
         p.ordering_escalation_growth = self.ordering_escalation_growth;
         p.auto_cascade_break_beta = self.auto_cascade_break_beta;
@@ -1699,7 +1741,10 @@ impl Solver {
     /// The numeric phase's pool-or-sequential dispatch (issue #154): run
     /// the parallel driver inside `pool.install` when `use_parallel` is on
     /// and a pool exists, otherwise the sequential driver — never the
-    /// parallel driver bare on the global rayon pool. The two drivers are
+    /// parallel driver bare on the global rayon pool. A one-worker pool
+    /// gets the sequential driver, which is faster there (pounce#965),
+    /// still inside `install` so that rayon code it reaches (the scaling
+    /// sweeps) sees one worker and not the caller's pool. The drivers are
     /// bit-exact, so this choice is scheduling only. An associated
     /// function (not `&mut self`) so callers can pass a `symbolic`
     /// borrowed from `self` next to `&mut self.workspace`.
@@ -1711,12 +1756,14 @@ impl Solver {
         symbolic: &SymbolicFactorization,
         params: &NumericParams,
     ) -> Result<(SparseFactors, Inertia), FeralError> {
-        if let (true, Some(p)) = (use_parallel, pool) {
-            p.install(|| {
+        match pool.filter(|_| use_parallel) {
+            Some(p) if p.current_num_threads() > 1 => p.install(|| {
                 factorize_multifrontal_parallel_with_workspace(matrix, symbolic, params, workspace)
-            })
-        } else {
-            factorize_multifrontal_with_workspace(matrix, symbolic, params, workspace)
+            }),
+            Some(p) => p.install(|| {
+                factorize_multifrontal_with_workspace(matrix, symbolic, params, workspace)
+            }),
+            None => factorize_multifrontal_with_workspace(matrix, symbolic, params, workspace),
         }
     }
 
@@ -2207,13 +2254,15 @@ impl Solver {
         // worker), and its prediction is a bound over every schedule. When
         // that bound exceeds the budget, run this factorization on the
         // sequential driver instead (same factors, bit-exact; issue #154's
-        // no-pool path), so the budget costs speed, not a refusal.
+        // no-pool path), so the budget costs speed, not a refusal. A
+        // one-worker pool runs the sequential driver anyway.
         let pool = match (pool, self.snode_params.max_factor_bytes) {
             (Some(p), Some(budget))
-                if symbolic
-                    .work_estimate()
-                    .peak_bytes_parallel(p.current_num_threads())
-                    > budget =>
+                if p.current_num_threads() > 1
+                    && symbolic
+                        .work_estimate()
+                        .peak_bytes_parallel(p.current_num_threads())
+                        > budget =>
             {
                 self.budget_forced_sequential = true;
                 None
@@ -2988,9 +3037,12 @@ impl Solver {
         // identically on every host; `use_parallel` and the pool now
         // choose only the execution strategy, which is bit-neutral.
         match (self.use_parallel, &self.parallel_pool) {
-            (true, Some(pool)) => pool.install(|| {
-                solve_sparse_refined_auto_into(matrix, factors, rhs, x_out, true, opts)
-            }),
+            (true, Some(pool)) => {
+                let parallel = pool.current_num_threads() > 1;
+                pool.install(|| {
+                    solve_sparse_refined_auto_into(matrix, factors, rhs, x_out, parallel, opts)
+                })
+            }
             _ => solve_sparse_refined_auto_into(matrix, factors, rhs, x_out, false, opts),
         }
     }
@@ -3284,6 +3336,12 @@ impl Solver {
     /// multi-core native host. See `with_parallel`.
     pub fn parallel(&self) -> bool {
         self.use_parallel
+    }
+
+    /// The count set with [`Solver::with_num_threads`]; `0` when it is
+    /// derived from `RAYON_NUM_THREADS` or the hardware.
+    pub fn num_threads(&self) -> usize {
+        self.num_threads
     }
 
     /// Whether the SQD (symmetric quasi-definite) fast-path is enabled.
@@ -4599,6 +4657,139 @@ mod tests {
         );
     }
 
+    /// pounce#965: `with_num_threads` sizes this solver's pool. Two
+    /// solvers in one process can differ, a changed count replaces the
+    /// pool at the next factor without redoing the analysis, an unchanged
+    /// one keeps it, and 0 goes back to the derived count. Factors and
+    /// solutions do not move.
+    #[test]
+    fn solver_num_threads_sizes_its_own_pool() {
+        // 2D grid Laplacian shifted to be indefinite: a branchy tree.
+        let g = 160usize;
+        let n = g * g;
+        let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..n {
+            rows.push(i);
+            cols.push(i);
+            vals.push(4.0 - 1.3 + 0.01 * (i % 7) as f64);
+            for (step, edge) in [(1, i % g + 1 < g), (g, i + g < n)] {
+                if edge {
+                    rows.push(i + step);
+                    cols.push(i);
+                    vals.push(-1.0);
+                }
+            }
+        }
+        let m = CscMatrix::from_triplets(n, &rows, &cols, &vals).expect("matrix");
+        let rhs: Vec<f64> = (0..n).map(|i| 1.0 + (i % 5) as f64).collect();
+        let workers = |s: &Solver| s.parallel_pool.as_ref().map(|p| p.current_num_threads());
+
+        // Force the tree driver past its flop gate; the telemetry shows
+        // that it ran.
+        let stats = std::sync::Arc::new(crate::numeric::factorize::AtomicLockStats::default());
+        let np = NumericParams {
+            min_parallel_flops: Some(0),
+            parallel_telemetry: Some(stats.clone()),
+            ..NumericParams::default()
+        };
+        let solver =
+            || Solver::with_params(np.clone(), SupernodeParams::default()).with_parallel(true);
+
+        let mut a = solver().with_num_threads(2);
+        let mut b = solver().with_num_threads(3);
+        assert!(matches!(a.factor(&m, None), FactorStatus::Success));
+        let tasks = stats.snapshot().n_tasks;
+        assert!(tasks > 0, "grid too small for the task driver");
+        assert!(matches!(b.factor(&m, None), FactorStatus::Success));
+        assert!(stats.snapshot().n_tasks > tasks);
+        assert_eq!((workers(&a), workers(&b)), (Some(2), Some(3)));
+        let xa = a.solve_refined(&m, &rhs).expect("solve");
+        assert_eq!(xa, b.solve_refined(&m, &rhs).expect("solve"));
+
+        // Same count: the pool survives.
+        let before = a.parallel_pool.clone().expect("pool");
+        a.set_num_threads(2);
+        let after = a.parallel_pool.clone().expect("pool kept");
+        assert!(std::sync::Arc::ptr_eq(&before, &after));
+
+        // New count: pool dropped, factors still usable, analysis reused.
+        let analyses = a.symbolic_call_count;
+        a.set_num_threads(4);
+        assert_eq!(workers(&a), None);
+        assert_eq!(xa, a.solve_refined(&m, &rhs).expect("solve without a pool"));
+        assert!(matches!(a.factor(&m, None), FactorStatus::Success));
+        assert_eq!(workers(&a), Some(4));
+        assert_eq!(a.symbolic_call_count, analyses);
+        assert_eq!(xa, a.solve_refined(&m, &rhs).expect("solve"));
+
+        // 0 derives the count again.
+        a.set_num_threads(0);
+        assert!(matches!(a.factor(&m, None), FactorStatus::Success));
+        assert_eq!(workers(&a), Some(Solver::pool_num_threads()));
+    }
+
+    /// A one-worker pool runs the sequential driver: no task is spawned,
+    /// and a memory budget has nothing to send back to it. Same bits as
+    /// two workers.
+    #[test]
+    fn solver_with_one_thread_runs_the_sequential_driver() {
+        let g = 160usize;
+        let n = g * g;
+        let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..n {
+            rows.push(i);
+            cols.push(i);
+            vals.push(2.7 + 0.01 * (i % 7) as f64);
+            for (step, edge) in [(1, i % g + 1 < g), (g, i + g < n)] {
+                if edge {
+                    rows.push(i + step);
+                    cols.push(i);
+                    vals.push(-1.0);
+                }
+            }
+        }
+        let m = CscMatrix::from_triplets(n, &rows, &cols, &vals).expect("matrix");
+        let rhs: Vec<f64> = (0..n).map(|i| 1.0 + (i % 5) as f64).collect();
+
+        let run = |threads: usize, budget: Option<usize>| {
+            let stats = std::sync::Arc::new(crate::numeric::factorize::AtomicLockStats::default());
+            let np = NumericParams {
+                min_parallel_flops: Some(0),
+                parallel_telemetry: Some(stats.clone()),
+                ..NumericParams::default()
+            };
+            let mut s = Solver::with_params(np, SupernodeParams::default())
+                .with_parallel(true)
+                .with_num_threads(threads);
+            if let Some(b) = budget {
+                s = s.with_max_factor_bytes(Some(b));
+            }
+            assert!(matches!(s.factor(&m, None), FactorStatus::Success));
+            let x = s.solve_refined(&m, &rhs).expect("solve");
+            let bits: Vec<u64> = x.iter().map(|v| v.to_bits()).collect();
+            let est = s.last_symbolic.as_ref().expect("analysis").work_estimate();
+            (
+                bits,
+                stats.snapshot().n_tasks,
+                s.ran_sequential_for_budget(),
+                (est.peak_bytes, est.peak_bytes_parallel(1)),
+            )
+        };
+
+        let (x1, tasks1, _, (seq, par1)) = run(1, None);
+        let (x2, tasks2, _, _) = run(2, None);
+        assert_eq!(tasks1, 0, "one worker must not run the task driver");
+        assert!(tasks2 > 0, "two workers must");
+        assert_eq!(x1, x2);
+
+        // A budget between the two predictions is not what made it
+        // sequential.
+        assert!(par1 > seq);
+        let (x1b, _, for_budget, _) = run(1, Some(seq));
+        assert!(!for_budget);
+        assert_eq!(x1, x1b);
+    }
+
     /// When `use_parallel` is false, the lazy pool must never be
     /// built — there's no need for one and we don't want to spawn
     /// worker threads we won't use.
@@ -5253,19 +5444,20 @@ mod tests {
         eprintln!();
     }
 
-    /// Diagnostic: profile rayon-parallel lock contention across the
-    /// large-matrix corpus. Wires
+    /// Diagnostic: profile the parallel driver's shared storage across
+    /// the large-matrix corpus. Wires
     /// `NumericParams::parallel_telemetry` and reports per-matrix
-    /// wait/hold time on the two global mutexes
-    /// (`contrib_blocks` and `node_factors_out`) plus the aggregate
+    /// wait/hold time on the task-boundary contribution slots and store
+    /// time on the write-once `node_factors_out` cells, plus the aggregate
     /// time spent inside `factor_one_supernode`. Aggregated body time
     /// across N workers can exceed wall time by up to N×, which
     /// reveals worker idleness when (body / N) < wall.
     ///
     /// Motivation: post-perf session 2026-05-12-01, cont-201 sits at
-    /// ~30% of its 4.83× node-level parallel ceiling. Two suspects
-    /// are global-mutex contention and rayon task-spawn overhead;
-    /// this test produces evidence for/against the mutex hypothesis.
+    /// ~30% of its 4.83× node-level parallel ceiling. The suspects were
+    /// two global mutexes and rayon task-spawn overhead. The mutexes are
+    /// gone (pounce#965), so the waits should be near zero; the test now
+    /// shows that and splits the rest of the time by phase.
     ///
     /// Ignored by default — same gating as
     /// `solver_parallel_threadcount_sweep`.
@@ -5320,14 +5512,14 @@ mod tests {
         };
 
         eprintln!(
-            "\n  Parallel lock-contention + phase breakdown (T={} threads)",
+            "\n  Parallel shared-storage + phase breakdown (T={} threads)",
             n_threads
         );
         eprintln!(
-            "  matrix                 wall_ms  body_ms_agg  body/T   contrib_wait_ms  contrib_hold_ms  nf_wait_ms  nf_hold_ms  n_tasks  body_frac  wait_frac"
+            "  matrix                 wall_ms  body_ms_agg  body/T   contrib_wait_ms  contrib_hold_ms  nf_store_ms  n_tasks  body_frac  wait_frac"
         );
         eprintln!(
-            "  ---------------------- -------- ----------- -------- ---------------- ---------------- ----------- ----------- -------- --------- ---------"
+            "  ---------------------- -------- ----------- -------- ---------------- ---------------- ----------- -------- --------- ---------"
         );
 
         for path in &paths {
@@ -5380,9 +5572,6 @@ mod tests {
                     .store(0, std::sync::atomic::Ordering::Relaxed);
                 stats
                     .contrib_hold_ns
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
-                stats
-                    .node_factors_wait_ns
                     .store(0, std::sync::atomic::Ordering::Relaxed);
                 stats
                     .node_factors_hold_ns
@@ -5439,7 +5628,7 @@ mod tests {
             } else {
                 0.0
             };
-            let total_wait_ms = (snap.contrib_wait_ns + snap.node_factors_wait_ns) as f64 / 1e6;
+            let total_wait_ms = snap.contrib_wait_ns as f64 / 1e6;
             let wait_frac_agg = if body_ms_agg > 0.0 {
                 total_wait_ms / body_ms_agg
             } else {
@@ -5447,14 +5636,13 @@ mod tests {
             };
 
             eprintln!(
-                "  {:22} {:8.1} {:11.1} {:8.1} {:16.3} {:16.3} {:11.3} {:11.3} {:8} {:8.2}× {:8.2}%",
+                "  {:22} {:8.1} {:11.1} {:8.1} {:16.3} {:16.3} {:11.3} {:8} {:8.2}× {:8.2}%",
                 name,
                 wall_ms,
                 body_ms_agg,
                 body_per_t,
                 snap.contrib_wait_ns as f64 / 1e6,
                 snap.contrib_hold_ns as f64 / 1e6,
-                snap.node_factors_wait_ns as f64 / 1e6,
                 snap.node_factors_hold_ns as f64 / 1e6,
                 snap.n_tasks,
                 body_frac,
@@ -5505,7 +5693,6 @@ mod tests {
             let rayon_idle = (scope_capacity - task_wall_agg).max(0.0);
             let in_task_locks = (snap.contrib_wait_ns
                 + snap.contrib_hold_ns
-                + snap.node_factors_wait_ns
                 + snap.node_factors_hold_ns
                 + snap.ws_lock_wait_ns) as f64
                 / 1e6;
@@ -6075,6 +6262,7 @@ mod tests {
     fn race_probe_inherits_every_configured_field() {
         let s = Solver::new()
             .with_parallel(false)
+            .with_num_threads(3)
             .with_fma(true)
             .with_fma_large_fronts(4096)
             .with_static_pivoting(true)
@@ -6103,6 +6291,7 @@ mod tests {
         assert_eq!(p.snode_params.nemin, s.snode_params.nemin, "snode_params");
         // Top-level configuration fields.
         assert_eq!(p.use_parallel, s.use_parallel, "use_parallel");
+        assert_eq!(p.num_threads, s.num_threads, "num_threads");
         assert_eq!(p.pivtol_max, s.pivtol_max, "pivtol_max");
         assert_eq!(p.quality_level, s.quality_level, "quality_level");
         assert_eq!(

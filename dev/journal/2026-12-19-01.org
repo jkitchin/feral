@@ -1,0 +1,28 @@
+#+TITLE: Session 2026-12-19-01 journal (pounce#965, parallel driver locks, thread count)
+
+* 13:48 :parallel:locks:pounce965:
+A pounce user measured 2-4 threads beating both 1 and 16 on multiconductor
+OPF. Reproduced the shape with a synthetic radial network of 3x3 blocks
+(n = 2.25M, 267,253 supernodes, max front 264). Cause: the two global
+mutexes in the parallel driver, taken three times per supernode. Telemetry
+at 14 threads with per-slot locks: contrib wait 5159 -> 62 ms. Workspace
+provisioning was the first suspect and was wrong: 7-8 ms at 14 threads.
+A first prototype gave every supernode its own locked slot; it slowed one
+thread (386 -> 411 ms). The committed version keeps inlined nodes' blocks
+in the task workspace and only shares blocks that cross tasks.
+
+* 13:57 :parallel:timing:pounce965:
+Stock 0.26.0 against the branch, 6 interleaved rounds, 8 refactorizations
+each, load average 80-115. Best factor ms, stock -> branch:
+- n = 2.25M: 1 thr 412 -> 417; 2: 359 -> 290; 4: 350 -> 230;
+  8: 307 -> 203; 14: 296 -> 207
+- n = 120k: 1 thr 20 -> 20; 2: 18 -> 16; 4: 17 -> 14; 8: 17 -> 13;
+  14: 16 -> 14
+Solution hashes identical throughout. One worker in the parallel driver is
+slower than with_parallel(false): best 479 vs 433 ms, 24 vs 19 ms.
+
+* 14:30 :bench:pounce965:
+First bench run on the branch: sparse small-front p90 2.09 (target 2.0,
+FAIL; last checkpoint 1.58). Reran main and branch alternately, two rounds
+each: main 2.02 and 1.88, branch 1.90 and 2.00. Same spread, so machine
+load. Accuracy lines identical in all five runs.

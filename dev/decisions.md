@@ -8524,3 +8524,19 @@ measured heap peak on grids and a KKT, within 1.03–1.08× sequential and
 1.20–1.25× parallel. Stored terms equal the factors' real buffer lengths.
 `peak_contrib_bytes` keeps its classic square meaning (tried-and-rejected
 2026-11-12).
+
+## 2026-12-19-02: a one-worker pool runs the sequential drivers; the solve gate constant stays at 64 (pounce#965)
+
+- **One worker.** When a `Solver`'s pool has one worker, requested or
+  derived, the factorization and the refined solve run their sequential
+  drivers inside `pool.install`. Factors and solutions are bit-identical.
+  Evidence: 479 vs 433 ms and 24 vs 19 ms for the parallel driver on one
+  worker against the sequential one (journal 2026-12-19-01). `install` is
+  kept so that the scaling sweeps see one worker when the caller is itself
+  inside a larger rayon pool. `ran_sequential_for_budget` stays `false`
+  there, since the budget is not the reason.
+- **Solve gate.** The tree-parallel solve no longer takes a shared lock per
+  front, which is what `MIN_COST_PER_FRONT = 64` was calibrated against. The
+  constant is left alone because the only new timings come from a heavily
+  loaded machine. They suggest it is too high
+  (`dev/research/issue-175-cb-solve-gate-overhead.md`, addendum).
