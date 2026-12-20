@@ -78,3 +78,23 @@ at each elimination, and when dead entries exceed half the heap (and
 40-seed sweep. callgrind 832.9M -> 737.8M Ir. Interleaved 8 x 150:
 in place median 4.96 -> 4.57, min 4.50 -> 4.18 ms; fresh median 6.72 ->
 6.12, min 5.35 -> 5.13.
+
+* 15:40 :issue-232:profile:gather:
+Per-line profile via callgrind --dump-instr + addr2line -i (outermost
+markowitz.rs frame; script in scratchpad). Hot lines in
+markowitz_factor: live heap pop 12.6%, gather's position search in the
+column 11.3%, row-list build in setup 5.9%, stale pop 4.0%, swap_remove
+2.8%, heap push 2.4%.
+Change: column entries carry the slot of their record in the row list
+(CEnt {row, rslot, val}, still 16 bytes) and row records carry the
+entry's position in the column ((u32, u32)). swap_remove updates the moved
+entry's record; fill pushes write both. The gather reads cols[j][cpos]
+and checks the row; a stale record (entry removed by cancellation) fails
+the check and falls back to the search. A column holds each row at most
+once, so the result is the search's. Digests identical (piperout-d27, 3
+seeds, 40-seed sweep). Ir only 737.8M -> 728.3M, but wall clock moved:
+in place median 4.38 -> 3.92 / 4.93 -> 4.26 ms, min 4.17 -> 3.65 /
+4.10 -> 3.56 (two 8 x 150 runs, opposite order). The search cost was
+cache misses reading whole columns, not instructions. This also explains
+the rejected deferred-removal attempt: it removed the same search but
+added flush passes over the same columns.

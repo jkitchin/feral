@@ -29,7 +29,10 @@
 //! row-wise *index-only* list (`row_cols[i]`) that is allowed to carry stale and
 //! duplicate entries and is deduplicated with a mark array when a pivot row is
 //! gathered. Both are packed into one buffer each ([`Lists`]) rather than one
-//! `Vec` per column or row (issue #232).
+//! `Vec` per column or row (issue #232). Each column entry knows the slot of
+//! its record in its row's list, and each row record the entry's position in
+//! its column, so gathering a pivot row reads its entries directly instead
+//! of searching each column for them ([`CEnt`]).
 //!
 //! The count heaps that drive the general pivot search are built only when the
 //! singleton stacks first run dry, from a log of what they would have held, so
@@ -397,8 +400,8 @@ impl RowCounts {
 pub(super) struct MarkowitzWork {
     ccnt: Vec<usize>,
     rcnt: Vec<usize>,
-    cols: Lists<(usize, f64)>,
-    row_cols: Lists<usize>,
+    cols: Lists<CEnt>,
+    row_cols: Lists<(u32, u32)>,
     alive_r: Vec<bool>,
     alive_c: Vec<bool>,
     col_singletons: Vec<usize>,
@@ -418,6 +421,47 @@ pub(super) struct MarkowitzWork {
     upos: Vec<usize>,
     scanned: Vec<usize>,
     heap_cnt: Vec<u32>,
+    rfill: Vec<u32>,
+}
+
+/// One entry of the active submatrix's column lists: its row, the slot of
+/// its record in that row's list (`row_cols[row][rslot] = (column,
+/// position)`), and its value. The two indices let the pivot-row gather
+/// read an entry directly instead of searching its column (issue #232).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct CEnt {
+    row: u32,
+    rslot: u32,
+    val: f64,
+}
+
+/// `cols[j].swap_remove(k)`, keeping the moved entry's row record pointing
+/// at its new position.
+#[inline]
+fn col_swap_remove(cols: &mut Lists<CEnt>, row_cols: &mut Lists<(u32, u32)>, j: usize, k: usize) {
+    cols.swap_remove(j, k);
+    if k < cols.len[j] {
+        let e = cols.get(j)[k];
+        if let Some(rec) = row_cols.get_mut(e.row as usize).get_mut(e.rslot as usize) {
+            rec.1 = k as u32;
+        }
+    }
+}
+
+/// Append `(i, v)` to column `j` and its record to row `i`.
+#[inline]
+fn col_push(cols: &mut Lists<CEnt>, row_cols: &mut Lists<(u32, u32)>, j: usize, i: usize, v: f64) {
+    let rslot = row_cols.len[i] as u32;
+    let pos = cols.len[j] as u32;
+    cols.push(
+        j,
+        CEnt {
+            row: i as u32,
+            rslot,
+            val: v,
+        },
+    );
+    row_cols.push(i, (j as u32, pos));
 }
 
 /// `v` becomes `n` copies of `x`, keeping its allocation.
@@ -477,8 +521,17 @@ pub(super) fn markowitz_factor(
         mut upos,
         mut scanned,
         mut heap_cnt,
+        mut rfill,
     } = std::mem::take(work);
     let m = a.m;
+    // Heap keys and the list records store row and column indices (and
+    // positions within a row or column, which are below `m`) as `u32`.
+    if m > u32::MAX as usize {
+        return Err(FeralError::InvalidInput(format!(
+            "threshold-Markowitz LU supports dimension up to {}, got {m}",
+            u32::MAX
+        )));
+    }
 
     let mut a_max = 0.0_f64;
     for &v in a.values.iter() {
@@ -500,6 +553,9 @@ pub(super) fn markowitz_factor(
         }
     }
     // Column lists are laid out in input order, so they are a straight copy.
+    // Row lists are filled in the same order, so an entry's slot in its row's
+    // list is that row's running count (`rfill`).
+    refill(&mut rfill, m, 0);
     let nz = a.col_ptr[0]..a.col_ptr[m];
     cols.reset_filled(
         &ccnt,
@@ -507,13 +563,23 @@ pub(super) fn markowitz_factor(
             .iter()
             .zip(a.values[nz].iter())
             .filter(|&(_, &v)| v != 0.0)
-            .map(|(&i, &v)| (i, v)),
+            .map(|(&i, &v)| {
+                let rslot = rfill[i];
+                rfill[i] += 1;
+                CEnt {
+                    row: i as u32,
+                    rslot,
+                    val: v,
+                }
+            }),
     );
     row_cols.reset(&rcnt);
     for j in 0..m {
+        let mut pos = 0u32;
         for idx in a.col_ptr[j]..a.col_ptr[j + 1] {
             if a.values[idx] != 0.0 {
-                row_cols.push(a.row_idx[idx], j);
+                row_cols.push(a.row_idx[idx], (j as u32, pos));
+                pos += 1;
             }
         }
     }
@@ -562,12 +628,6 @@ pub(super) fn markowitz_factor(
     // Entries are `(count, column)` packed as `count << 32 | column`
     // (`ckey`), which orders exactly like the tuple for values below 2^32 and
     // makes each heap comparison and move one `u64` (issue #232).
-    if m > u32::MAX as usize {
-        return Err(FeralError::InvalidInput(format!(
-            "threshold-Markowitz LU supports dimension up to {}, got {m}",
-            u32::MAX
-        )));
-    }
     cheap_log.clear();
     cheap_log.extend((0..m).map(|j| ckey(ccnt[j], j)));
     row_counts.reset(&rcnt);
@@ -619,9 +679,9 @@ pub(super) fn markowitz_factor(
             if !alive_c[j] || ccnt[j] != 1 {
                 continue;
             }
-            let (i, v) = cols.get(j)[0];
-            if v.abs() > ztol {
-                fast = Some((i, j));
+            let e = cols.get(j)[0];
+            if e.val.abs() > ztol {
+                fast = Some((e.row as usize, j));
                 break;
             }
         }
@@ -633,22 +693,20 @@ pub(super) fn markowitz_factor(
                 // Find the one live column holding it. `row_cols` carries stale
                 // entries, so this is a search, not a lookup.
                 let mut found = None;
-                for &j in row_cols.get(i).iter() {
+                for &(j, _) in row_cols.get(i).iter() {
+                    let j = j as usize;
                     if !alive_c[j] {
                         continue;
                     }
-                    if let Some(&(_, v)) = cols.get(j).iter().find(|&&(r, _)| r == i) {
-                        found = Some((j, v));
+                    if let Some(e) = cols.get(j).iter().find(|e| e.row as usize == i) {
+                        found = Some((j, e.val));
                         break;
                     }
                 }
                 // A row singleton still has to pass the threshold against its
                 // own column — it is a cheap pivot, not a free one.
                 if let Some((j, v)) = found {
-                    let colmax = cols
-                        .get(j)
-                        .iter()
-                        .fold(0.0_f64, |a, &(_, x)| a.max(x.abs()));
+                    let colmax = cols.get(j).iter().fold(0.0_f64, |a, e| a.max(e.val.abs()));
                     if v.abs() > ztol && v.abs() >= u_thresh * colmax {
                         fast = Some((i, j));
                         break;
@@ -712,7 +770,7 @@ pub(super) fn markowitz_factor(
             let colmax = cols
                 .get(j)
                 .iter()
-                .fold(0.0_f64, |acc, &(_, v)| acc.max(v.abs()));
+                .fold(0.0_f64, |acc, e| acc.max(e.val.abs()));
             if colmax <= ztol {
                 // Numerically empty column: not a pivot candidate, and the
                 // reason this basis is singular if nothing else is left.
@@ -720,7 +778,8 @@ pub(super) fn markowitz_factor(
                 continue;
             }
             let bar = u_thresh * colmax;
-            for &(i, v) in cols.get(j).iter() {
+            for e in cols.get(j).iter() {
+                let (i, v) = (e.row as usize, e.val);
                 if v.abs() < bar {
                     continue;
                 }
@@ -768,11 +827,10 @@ pub(super) fn markowitz_factor(
                             None => return Err(FeralError::SingularBasis { column: col }),
                         };
                         let mag = abs_floor.max(f64::MIN_POSITIVE);
-                        match cols.get_mut(col).iter_mut().find(|(i, _)| *i == row) {
-                            Some(e) => e.1 = if e.1 < 0.0 { -mag } else { mag },
+                        match cols.get_mut(col).iter_mut().find(|e| e.row as usize == row) {
+                            Some(e) => e.val = if e.val < 0.0 { -mag } else { mag },
                             None => {
-                                cols.push(col, (row, mag));
-                                row_cols.push(row, col);
+                                col_push(&mut cols, &mut row_cols, col, row, mag);
                                 rcnt[row] += 1;
                                 ccnt[col] += 1;
                                 // Reached only with no fast pivot, so the
@@ -791,32 +849,42 @@ pub(super) fn markowitz_factor(
         let pv = cols
             .get(pj)
             .iter()
-            .find(|&&(i, _)| i == pi)
-            .map(|&(_, v)| v)
+            .find(|e| e.row as usize == pi)
+            .map(|e| e.val)
             .ok_or(FeralError::SingularBasis { column: pj })?;
 
         // ---- gather the pivot column (→ L) and pivot row (→ U) ------------
         lvec.clear();
         let inv = 1.0 / pv;
-        for &(i, v) in cols.get(pj).iter() {
-            if i != pi {
-                lvec.push((i, v * inv));
+        for e in cols.get(pj).iter() {
+            if e.row as usize != pi {
+                lvec.push((e.row as usize, e.val * inv));
             }
         }
         uvec.clear();
         upos.clear();
-        for &j in row_cols.get(pi).iter() {
+        for &(j, cpos) in row_cols.get(pi).iter() {
+            let j = j as usize;
             if j == pj || !alive_c[j] || row_seen[j] {
                 continue;
             }
             row_seen[j] = true;
-            if let Some(k) = cols.get(j).iter().position(|&(i, _)| i == pi) {
-                uvec.push((j, cols.get(j)[k].1));
+            // The record's position is current unless the entry was taken
+            // out by a cancellation (then it is stale, and the row check or
+            // the bound fails). A column holds each row at most once, so an
+            // entry that passes the check is the one the search would find.
+            let col = cols.get(j);
+            let k = match col.get(cpos as usize) {
+                Some(e) if e.row as usize == pi => Some(cpos as usize),
+                _ => col.iter().position(|e| e.row as usize == pi),
+            };
+            if let Some(k) = k {
+                uvec.push((j, col[k].val));
                 upos.push(k);
             }
         }
-        for &j in row_cols.get(pi).iter() {
-            row_seen[j] = false;
+        for &(j, _) in row_cols.get(pi).iter() {
+            row_seen[j as usize] = false;
         }
 
         alive_r[pi] = false;
@@ -873,13 +941,14 @@ pub(super) fn markowitz_factor(
                 // position. Every column-singleton pivot lands here, so on a
                 // near-triangular basis this skips most column walks
                 // (issue #232).
-                cols.swap_remove(j, pos);
+                col_swap_remove(&mut cols, &mut row_cols, j, pos);
             } else {
                 let mut k = 0;
                 while k < cols.len[j] {
-                    let (i, v) = cols.get(j)[k];
+                    let e = cols.get(j)[k];
+                    let (i, v) = (e.row as usize, e.val);
                     if i == pi {
-                        cols.swap_remove(j, k); // consumed into the U row
+                        col_swap_remove(&mut cols, &mut row_cols, j, k); // consumed into the U row
                         continue;
                     }
                     if uval != 0.0 && lmark[i] {
@@ -893,10 +962,10 @@ pub(super) fn markowitz_factor(
                                 dirty_mark[i] = true;
                                 dirty_rows.push(i);
                             }
-                            cols.swap_remove(j, k);
+                            col_swap_remove(&mut cols, &mut row_cols, j, k);
                             continue;
                         }
-                        cols.get_mut(j)[k].1 = nv;
+                        cols.get_mut(j)[k].val = nv;
                     }
                     k += 1;
                 }
@@ -907,9 +976,8 @@ pub(super) fn markowitz_factor(
                         }
                         let nv = -uval * lv;
                         if nv != 0.0 {
-                            cols.push(j, (i, nv));
+                            col_push(&mut cols, &mut row_cols, j, i, nv);
                             rcnt[i] += 1;
-                            row_cols.push(i, j);
                             if !dirty_mark[i] {
                                 dirty_mark[i] = true;
                                 dirty_rows.push(i);
@@ -977,6 +1045,7 @@ pub(super) fn markowitz_factor(
         upos,
         scanned,
         heap_cnt,
+        rfill,
     };
 
     Ok(MarkowitzFactor {
