@@ -8644,3 +8644,21 @@ in the two entries above means dev/journal/2026-12-20-03.org.
   check in a refactor path goes before the first write to `self`.
 - Numbering: this branch's session and journal 2026-12-20-03 became -07 when
   main was merged, because main's #232 sessions had taken the number.
+
+## 2026-12-20: front overflow is checked where a value could be lost, not on entry (#262)
+
+- Supersedes layers 1 and 2 of "overflow during factorization or solve is a
+  `NumericalOverflow` error" above. Those were separate passes over every
+  front and over the stored factor, and cost 3-17% of factor time.
+- Now: (1) the growth scan each kernel already made over `L` at exit also
+  finds non-finite values, in the same pass; (2) a pivot column is checked
+  when it is about to be zeroed (`erase_finite`). Everywhere else a
+  non-finite value carries into `L`, `D` or the contribution block; a column
+  maximum ignores NaN, so zeroing is the one place it could vanish.
+- The contribution block is not scanned: each of its rows is fully summed in
+  an ancestor. Kept rows of a Schur factorization are not, so the returned
+  complement is scanned.
+- `D A D` is scanned entry by entry only if its infinity norm, computed
+  anyway, is not finite.
+- Consequence: a first factorization that overflows returns its error before
+  the MC64 zero-pivot retry (#65) is considered.

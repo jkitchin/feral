@@ -18,12 +18,11 @@ wrong answer, and debug builds panicked on an internal assertion. For example,
 `ScalingStrategy::Identity` returned `Success` and x = `[0.5, 0.5, 0]` where the
 answer is `[0.25, 0.25, 0.25]`. Now:
 
-- `Solver::factor` and `factorize_multifrontal_with_schur` refuse a frontal
-  matrix with a non-finite entry before factoring it, and a stored factor (or
-  Schur block) with a non-finite entry after, with `NumericalOverflow`. A
+- `Solver::factor` and `factorize_multifrontal_with_schur` refuse, with
+  `NumericalOverflow`, a factorization whose assembly or elimination
+  overflowed, and a Schur block with a non-finite entry. A
   refused factorization stores nothing, so `solve()` returns `NoFactor`
-  instead of using an older factor. The dense front kernels' former
-  debug-only assertion is now this check in every build.
+  instead of using an older factor.
 - Every solve (`Solver::solve*`, `solve_sparse*`, the dense `solve` and
   `solve_refined`, and LU `ftran`/`btran` in all variants) returns
   `InvalidInput` for a non-finite right-hand side and `NumericalOverflow` for a
@@ -50,9 +49,10 @@ The rescaling strategies (`Auto`, `InfNorm`, `Mc64Symmetric`, and
 `LuScaling::InfNorm`) factor and solve the overflow examples correctly; the
 checks only fire where the arithmetic leaves the double range.
 
-Cost: the checks add about 4-10% to sparse factor time (measured 4.3-9.9% on
-2D/3D Laplacians and a banded KKT matrix, n = 8,000-90,000); see
-`dev/sessions/2026-12-20-07.md`.
+Cost: none measurable on sparse factorization. The check shares the pass that
+already looked for growth in `L`; on 2D/3D Laplacians and banded KKT matrices
+(n = 60-150,000) the solver executes 0.3-1.3% fewer instructions than before.
+See the last entries of `dev/journal/2026-12-20-08.org`.
 
 ### Fixed - reused MC64 scaling no longer overflows silently (#262)
 
