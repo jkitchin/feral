@@ -6463,3 +6463,18 @@ gate it on a golden pivot test, not on fill.
   authoring container (0.96–0.98×, identical allocation counts), but
   replaced by a rule that is main's for blocks under 64 KiB:
   `RECYCLE_SMALL = 8192` entries and in-place growth for small blocks.
+
+## 2026-12-20 — issue #232: deferred column removals in the singleton peel
+
+- **Leaving the pivot row's removals from other columns pending during the
+  singleton phase**, taking U-row values from a row-wise copy of the input,
+  and replaying each column's removals (in pivot-step order, swap_remove
+  semantics, via a row-to-position map) when the column is next read or
+  when the heaps are built. Correct: digests identical on piperout-d27
+  (31399b05c1410d43) and three synthetic seeds. Not faster: callgrind
+  863M -> 902M Ir (5 reps), in-place min 4.94 -> 5.15 ms, fresh 6.00 ->
+  6.10 ms (interleaved, 6 x 200 reps). The motivating count (561k column
+  entries "scanned" by the gather's position search) summed full column
+  lengths; the search stops at the match and reads contiguous memory, so
+  it was a few percent of the peel, less than the flushes, the extra
+  `row_val0` array and the per-step checks cost. Diff kept out of tree.

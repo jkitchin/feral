@@ -30,3 +30,23 @@ Min of 6 interleaved runs x 200 reps: fresh 6.09 -> 5.83 ms, in place
 std BinaryHeap as oracle.
 Reverse-order U-row pool push (so pivot k reuses row k's buffer): no
 measurable change (in place 4.77 vs 4.76), reverted.
+
+* 14:00 :issue-232:rejected:singleton-peel:
+Deferred column removals in the singleton phase (replay pending removals
+per column in pivot-step order, swap_remove semantics, U values from a
+row-wise copy). Digests identical (31399b05c1410d43 + 3 seeds) but no
+gain: Ir 863M -> 902M; in-place min 4.94 -> 5.15 ms, fresh 6.00 -> 6.10.
+The 561k "scanned entries" figure that motivated it summed whole column
+lengths; position() stops at the match on contiguous data. Lesson: count
+work the way the code does it before building on the count. Recorded in
+tried-and-rejected.md; reverted.
+
+* 14:10 :issue-232:assemble:
+Post-processing walked the 17k separately allocated U rows four times
+(remap+sort 0.26 ms, u_above count + fill 0.33, max|U| 0.18; min of 300,
+temporary timers). The Markowitz path now gathers the u_above counts and
+max|U| in its remap/sort pass and hands them to assemble_into (UStats);
+other callers compute them in one fused pass instead of two. max over
+|v| is order-independent, counts exact: digests identical. Interleaved
+6 x 200: in place min 4.95 -> 4.65 ms, fresh 5.90 -> 6.00 (noise);
+Ir 863.2M -> 852.6M. All 16 tests/lu_* and lib lu:: tests pass.

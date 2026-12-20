@@ -820,10 +820,23 @@ impl SparseLu {
         // smallest in row `k` and sorting puts the diagonal first — which is the
         // storage contract the Forrest-Tomlin update reads. Remapped in place:
         // each row keeps its buffer.
+        //
+        // The same pass gathers what `assemble_into` would otherwise walk the
+        // rows twice more for (its `UStats`): each row is a separate
+        // allocation, so on a near-triangular basis with m = 17 470 every
+        // pass over them cost ~0.2 ms in pointer chasing (issue #232).
         let mut u_rows = mk.u_rows_orig;
+        let mut stats = UStats {
+            above_cnt: vec![0usize; m],
+            u_max: 0.0,
+        };
         for (k, r) in u_rows.iter_mut().enumerate() {
             for e in r.iter_mut() {
                 e.0 = qcol_inv[e.0];
+                stats.u_max = stats.u_max.max(e.1.abs());
+                if e.0 != k {
+                    stats.above_cnt[e.0] += 1;
+                }
             }
             r.sort_unstable_by_key(|&(c, _)| c);
             debug_assert_eq!(r.first().map(|&(c, _)| c), Some(k));
@@ -847,6 +860,7 @@ impl SparseLu {
             false,
             true,
             0,
+            Some(stats),
         );
         Ok(())
     }
@@ -1131,8 +1145,35 @@ fn assemble(
         used_dense_bump,
         used_markowitz,
         reach_visits,
+        None,
     );
     lu
+}
+
+/// What [`assemble_into`] needs from a whole pass over the `U` rows: per
+/// column, how many rows hold it off the diagonal (to size `u_above`), and
+/// `max|U|`. A caller that already walks the rows passes it in.
+struct UStats {
+    above_cnt: Vec<usize>,
+    u_max: f64,
+}
+
+impl UStats {
+    fn of(u_rows: &[Vec<(usize, f64)>], m: usize) -> Self {
+        let mut st = UStats {
+            above_cnt: vec![0usize; m],
+            u_max: 0.0,
+        };
+        for (i, row) in u_rows.iter().enumerate() {
+            for &(c, v) in row.iter() {
+                st.u_max = st.u_max.max(v.abs());
+                if c != i {
+                    st.above_cnt[c] += 1;
+                }
+            }
+        }
+        st
+    }
 }
 
 /// [`assemble`] into an existing `SparseLu`, overwriting every field and
@@ -1160,6 +1201,7 @@ fn assemble_into(
     used_dense_bump: bool,
     used_markowitz: bool,
     reach_visits: usize,
+    u_stats: Option<UStats>,
 ) {
     let SparseLu {
         m: f_m,
@@ -1234,14 +1276,10 @@ fn assemble_into(
     // sizes each one up front.
     u_above.truncate(m);
     u_above.resize_with(m, Vec::new);
-    let mut u_above_cnt = vec![0usize; m];
-    for (i, row) in u_rows.iter().enumerate() {
-        for &(c, _) in row.iter() {
-            if c != i {
-                u_above_cnt[c] += 1;
-            }
-        }
-    }
+    let UStats {
+        above_cnt: u_above_cnt,
+        u_max,
+    } = u_stats.unwrap_or_else(|| UStats::of(&u_rows, m));
     for (list, &n) in u_above.iter_mut().zip(u_above_cnt.iter()) {
         list.clear();
         list.reserve(n);
@@ -1262,13 +1300,7 @@ fn assemble_into(
     }
 
     // `max|U|` at factor: denominator of the element-growth monitor (L5).
-    let mut u_max0 = 0.0_f64;
-    for row in u_rows.iter() {
-        for &(_, v) in row.iter() {
-            u_max0 = u_max0.max(v.abs());
-        }
-    }
-    *f_u_max0 = u_max0.max(f64::MIN_POSITIVE);
+    *f_u_max0 = u_max.max(f64::MIN_POSITIVE);
 
     // The outgoing U rows become free buffers for the next factor's rows and
     // for the FT update's row rebuilds. Bounded so a long-lived factor whose
