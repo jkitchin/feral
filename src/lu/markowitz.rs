@@ -246,19 +246,20 @@ impl MinHeap4 {
     /// Heapify `data` in place, reusing its buffer.
     fn from_vec(data: Vec<u64>) -> Self {
         let mut h = Self { data };
-        let n = h.data.len();
+        h.heapify();
+        h
+    }
+
+    /// Restore the heap order over whatever `data` holds.
+    fn heapify(&mut self) {
+        let n = self.data.len();
         if n > 1 {
             let mut i = (n - 2) / 4 + 1;
             while i > 0 {
                 i -= 1;
-                h.sift_down(i);
+                self.sift_down(i);
             }
         }
-        h
-    }
-
-    fn into_vec(self) -> Vec<u64> {
-        self.data
     }
 
     fn len(&self) -> usize {
@@ -331,6 +332,98 @@ impl MinHeap4 {
             i = best;
         }
         self.data[i] = key;
+    }
+}
+
+/// The column-count priority queue: one [`MinHeap4`] per count (issue #232).
+///
+/// Keys are `count << 32 | column` (`ckey`), so the smallest key lives in the
+/// lowest non-empty bucket and is that bucket's smallest: popping from there
+/// gives the sequence one heap over all keys gives, duplicates included. What
+/// changes is depth. Most entries are old, larger counts of live columns
+/// (kept because a fill can bring a column back to them); here they sit in
+/// buckets the search rarely reaches instead of deepening every pop.
+#[derive(Debug, Clone, Default)]
+struct CountBuckets {
+    b: Vec<MinHeap4>,
+    /// No bucket below this one holds a key.
+    lo: usize,
+    len: usize,
+}
+
+impl CountBuckets {
+    /// Empty, keeping the buckets' buffers.
+    fn clear(&mut self) {
+        for h in self.b.iter_mut() {
+            h.data.clear();
+        }
+        self.lo = 0;
+        self.len = 0;
+    }
+
+    #[inline]
+    fn bucket(&mut self, c: usize) -> &mut MinHeap4 {
+        if c >= self.b.len() {
+            self.b.resize_with(c + 1, MinHeap4::default);
+        }
+        &mut self.b[c]
+    }
+
+    /// Replace the contents with `keys`.
+    fn build(&mut self, keys: impl Iterator<Item = u64>) {
+        self.clear();
+        for k in keys {
+            self.bucket(ckey_count(k)).data.push(k);
+            self.len += 1;
+        }
+        for h in self.b.iter_mut() {
+            h.heapify();
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn push(&mut self, k: u64) {
+        let c = ckey_count(k);
+        self.bucket(c).push(k);
+        self.len += 1;
+        self.lo = self.lo.min(c);
+    }
+
+    /// Smallest key.
+    #[inline]
+    fn peek(&mut self) -> Option<u64> {
+        while let Some(h) = self.b.get(self.lo) {
+            if let Some(k) = h.peek() {
+                return Some(k);
+            }
+            self.lo += 1;
+        }
+        None
+    }
+
+    /// Remove the smallest key (no-op when empty).
+    #[inline]
+    fn pop(&mut self) {
+        if self.peek().is_some() {
+            self.b[self.lo].pop();
+            self.len -= 1;
+        }
+    }
+
+    /// Drop every key `keep` rejects.
+    fn retain(&mut self, mut keep: impl FnMut(&u64) -> bool) {
+        self.len = 0;
+        for h in self.b.iter_mut() {
+            if !h.data.is_empty() {
+                h.retain(&mut keep);
+                self.len += h.len();
+            }
+        }
+        self.lo = 0;
     }
 }
 
@@ -411,7 +504,7 @@ pub(super) struct MarkowitzWork {
     col_singletons: Vec<usize>,
     row_singletons: Vec<usize>,
     cheap_log: Vec<u64>,
-    cheap: Vec<u64>,
+    cheap: CountBuckets,
     row_counts: RowCounts,
     lscat: Vec<f64>,
     lmark: Vec<bool>,
@@ -511,7 +604,7 @@ pub(super) fn markowitz_factor(
         mut col_singletons,
         mut row_singletons,
         mut cheap_log,
-        cheap: cheap_storage,
+        mut cheap,
         mut row_counts,
         mut lscat,
         mut lmark,
@@ -641,11 +734,7 @@ pub(super) fn markowitz_factor(
     // heap, at O(1) amortised each.
     refill(&mut heap_cnt, m, 0);
     let mut dead_in_heap = 0usize;
-    let mut cheap = MinHeap4::from_vec({
-        let mut v = cheap_storage;
-        v.clear();
-        v
-    });
+    cheap.clear();
 
     // ---- workspaces ------------------------------------------------------
     refill(&mut lscat, m, 0.0);
@@ -717,13 +806,12 @@ pub(super) fn markowitz_factor(
         }
 
         if fast.is_none() && !heaps_built {
-            let mut v = std::mem::take(&mut cheap).into_vec();
-            v.clear();
-            v.extend(cheap_log.drain(..).filter(|&k| alive_c[ckey_col(k)]));
-            for &k in v.iter() {
-                heap_cnt[ckey_col(k)] += 1;
-            }
-            cheap = MinHeap4::from_vec(v);
+            cheap.build(
+                cheap_log
+                    .drain(..)
+                    .filter(|&k| alive_c[ckey_col(k)])
+                    .inspect(|&k| heap_cnt[ckey_col(k)] += 1),
+            );
             heaps_built = true;
         }
 
@@ -1032,7 +1120,7 @@ pub(super) fn markowitz_factor(
         col_singletons,
         row_singletons,
         cheap_log,
-        cheap: cheap.into_vec(),
+        cheap,
         row_counts,
         lscat,
         lmark,
@@ -1062,7 +1150,58 @@ pub(super) fn markowitz_factor(
 
 #[cfg(test)]
 mod tests {
-    use super::{Lists, MinHeap4, RowCounts};
+    use super::{ckey, ckey_col, CountBuckets, Lists, MinHeap4, RowCounts};
+
+    /// `CountBuckets` must pop exactly what one `BinaryHeap` over the same
+    /// keys pops (the oracle), under random builds, pushes, pops and
+    /// `retain`s, keys packed by `ckey` as in the elimination.
+    #[test]
+    fn count_buckets_match_binary_heap() {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let mut seed: u64 = 0x0DDB_A11C_0FFE_E123;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut q = CountBuckets::default();
+        for round in 0..20 {
+            let init: Vec<u64> = (0..next(300))
+                .map(|_| ckey(next(12) as usize, next(40) as usize))
+                .collect();
+            q.build(init.iter().copied());
+            let mut o: BinaryHeap<Reverse<u64>> = init.into_iter().map(Reverse).collect();
+            for step in 0..3_000 {
+                match next(10) {
+                    0..=3 => {
+                        assert_eq!(q.peek(), o.peek().map(|r| r.0), "round {round} step {step}");
+                        q.pop();
+                        o.pop();
+                    }
+                    4 => {
+                        let drop = next(40) as usize;
+                        q.retain(|&k| ckey_col(k) != drop);
+                        o.retain(|r| ckey_col(r.0) != drop);
+                    }
+                    _ => {
+                        let k = ckey(next(12) as usize, next(40) as usize);
+                        q.push(k);
+                        o.push(Reverse(k));
+                    }
+                }
+                assert_eq!(q.len(), o.len(), "round {round} step {step}");
+            }
+            let mut rest = Vec::new();
+            while let Some(k) = q.peek() {
+                rest.push(k);
+                q.pop();
+            }
+            let want: Vec<u64> = std::iter::from_fn(|| o.pop().map(|r| r.0)).collect();
+            assert_eq!(rest, want, "round {round}");
+        }
+    }
 
     /// `MinHeap4` must pop exactly the sequence `std`'s `BinaryHeap` pops
     /// (the oracle), duplicates included, under random pushes, pops and

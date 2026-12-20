@@ -110,3 +110,13 @@ seeds, 40-seed sweep). Ir 729.3M -> 707.1M. Wall clock flat: in place
 median 3.94 -> 3.90 and 4.22 -> 3.98 ms, min 3.62 -> 3.57 / 3.68 ->
 3.69. Simulated L1 misses that hit L2 are cheap on this VM; the
 simulator overstates them.
+
+* 16:50 :issue-232:heap:
+Live heap pop was the hottest line (13.7% of elimination Ir, ~480 Ir
+per pop): the heap keeps old larger counts of live columns (a fill can
+revive them, so they cannot be dropped). CountBuckets: one MinHeap4 per
+count; keys order by count first, so the lowest non-empty bucket's min is
+the global min and the pop sequence is the single heap's. Unit test vs
+BinaryHeap with push/pop/retain. Digests identical (piperout-d27, 3
+seeds, 40 seeds). Ir 707.1M -> 690.0M; in place median 4.84 -> 4.72,
+min 3.80 -> 3.68 ms (8 x 150, VM busier than earlier runs).
