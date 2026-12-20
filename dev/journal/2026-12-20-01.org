@@ -126,3 +126,17 @@ Flat U staging buffer in the elimination (sequential remap/sort, one copy
 into pooled Vec rows): digests identical, Ir +20M, in place flat (3.89 ->
 3.96 median, 12 x 150), fresh worse (5.47 -> 5.79). Rejected; recorded in
 tried-and-rejected.md.
+
+* 17:40 :issue-232:inline:rejected:
+#[inline(always)] on col_swap_remove / col_push: digests identical
+(piperout-d27, 40 seeds), Ir 690.0M -> 688.7M (-0.2%), wall clock within
+noise (in place median 4.65 vs 4.98 ms, the wrong way). Not committed;
+too small to record in tried-and-rejected.
+
+* 17:55 :issue-232:benchmark:
+Session close. cargo test --release --workspace: 1394 passed, 0 failed,
+27 ignored. Final 8 x 200 interleaved, base 8e12343 vs head 944abb8:
+in place median 5.54 -> 4.28 ms, min 4.96 -> 3.63; fresh median 7.61 ->
+6.03, min 5.99 -> 4.77. HiGHS HFactor::build same window: median 2.10 /
+2.12 / 2.47, min 2.06 ms. Gap in place: ~2.0x on median, ~1.76x on min.
+Ir 749.5M (base) -> 690.0M.

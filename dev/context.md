@@ -1,101 +1,52 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-20T14:13:17Z
+Generated: 2026-12-20T14:58:58Z
 
 ## Latest Session
-File: dev/sessions/2026-12-20-01.md
+File: dev/sessions/2026-12-20-02.md
 ```
-# Session 2026-12-20-01
+# Session 2026-12-20-02
 
 ## Goal
-Issue #232: threshold-Markowitz sparse LU about 2x slower than HiGHS
-HFactor on discopt's near-triangular piperout-d27 basis. Pivots must stay
-bit-identical (decisions.md 2026-11-13, `tests/lu_markowitz_golden.rs`).
+Continue #232 after checkpoint 2026-12-20-01: close more of the gap
+between the threshold-Markowitz sparse LU and HiGHS HFactor on discopt's
+piperout-d27 basis, keeping pivots and factors bit-identical
+(decisions.md 2026-11-13, `tests/lu_markowitz_golden.rs`).
 
 ## Accomplished
-- Measured on the real basis for the first time on one machine. Basis
-  from discopt commit b155b355; HiGHS 1.15.1 built here (Release, static)
-  with the issue's `hfactor_bench.cpp`. discopt's branch already calls
-  `refactor_markowitz`, so in-place time is the figure that matters.
-- Phase split before the changes (in place, min of 300, temporary
-  timers): setup 0.64 ms, singleton peel 1.43, kernel 1.69 (search ~70%
-  of it: 31,844 heap pops, 22,622 stale), post-processing 0.89.
-- d2adfc1: 4-ary min-heap for the column counts (same pop sequence as the
-  binary heap; unit test against `std::BinaryHeap`).
-- 82c425f: `u_above` counts and `max|U|` gathered in the Markowitz remap
-  pass (`UStats`), so post-processing makes two passes over the U rows
-  instead of four.
-- babdaa1: column lists filled by straight copy (`Lists::reset_filled`;
-  unit test against reset + push).
-- Digests identical after every change: piperout-d27 31399b05c1410d43,
-  synthetic seeds 200fc855bc09dc10 / 0c4508fb7a46a918 / 36d53d4060eb6c35.
-- Final, 10 interleaved rounds x 150 reps, same window:
+- ed8cf9a: dead columns' entries dropped from the count heap in bulk
+  once they are over half of it (live pops 31.8k -> 12.4k).
+- 33fc2d6: column entries carry their slot in the row list, and row
+  records carry the position in the column, so the pivot-row gather
+  reads entries directly instead of searching each column.
+- 0bb1663: row and column lists built in one pass (`Lists::reset_full`).
+- 944abb8: `CountBuckets`, one 4-ary heap per count. Keys order by count
+  first, so the pop sequence equals the single heap's (unit test against
+  `std::BinaryHeap` with push/pop/retain).
+- Every change: digests identical on piperout-d27 (31399b05c1410d43) and
+  a 40-seed synthetic sweep.
+- callgrind, 5 reps: 749.5M Ir (base 8e12343) -> 833.0M (checkpoint 01)
+  -> 690.0M (now).
+- Final, 8 interleaved rounds x 200 reps, same window:
 
-  | piperout-d27 | 8e12343 (base) | this branch | HiGHS HFactor::build |
+  | piperout-d27 | 8e12343 (base) | 944abb8 (head) | HiGHS HFactor::build |
   |---|---|---|---|
-  | in place, median of medians | 6.25 ms | 5.31 ms | 2.35 ms |
-  | in place, min | 5.35 ms | 4.67 ms | 2.08 ms |
-  | fresh, median of medians | 7.84 ms | 7.96 ms | - |
-  | fresh, min | 6.18 ms | 5.65 ms | - |
+  | in place, median of medians | 5.54 ms | 4.28 ms | 2.10-2.47 ms |
+  | in place, min | 4.96 ms | 3.63 ms | 2.06 ms |
+  | fresh, median of medians | 7.61 ms | 6.03 ms | - |
+  | fresh, min | 5.99 ms | 4.77 ms | - |
 
-- `cargo test --release --workspace`: 1393 passed, 0 failed, 27 ignored.
+- `cargo test --release --workspace`: 1394 passed, 0 failed, 27 ignored.
 
 **Unfavourable:**
-- About 2.2x to HiGHS remains in place (5.31 vs 2.35 ms median).
-- The fresh-path median did not move (7.84 vs 7.96 ms, within noise);
-  only its min improved.
-- callgrind instruction count is higher than the base (749M -> 833M Ir,
-  5 reps): the 4-ary heap adds +114M Ir. The other two changes take off
-  30M. The wall-clock gain is from fewer heap levels, not from less work.
-- This VM's noise on a min-of-200 is about +-0.3 ms; single changes below
-  that were judged by callgrind Ir plus repeated interleaved runs.
+- About 2.0x on median (1.76x on min) to HiGHS remains in place.
+- VM noise is large: the same head binary measured 3.89-4.72 ms in place
+  median across runs today. Decisions were made on Ir plus interleaved
+  runs, not single timings.
 
 ## Benchmark Results
-Corpus not linked in this container (as in 2026-11-13-02); the bench does
-not exercise the LU.
+Corpus not linked in this container; the bench does not exercise the LU.
 ```
-KKT summary: 2 matrices (1 dense-eligible n <= 1000, 1 skipped n > 1000, 0 parse-skipped)
-```
-
-## Git Status
-```
-babdaa1 Markowitz LU: fill the column lists by straight copy (#232)
-82c425f SparseLu: gather U-row stats in the Markowitz remap pass (#232)
-d2adfc1 Markowitz LU: 4-ary min-heap for the column counts (#232)
-8e12343 Merge pull request #260 from jkitchin/parallel-slot-stores-num-threads
-a187619 Merge branch 'parallel-solve-local-contribs' into parallel-slot-stores-num-threads
-```
-
-## Test Status
-```
-test symbolic::tests::schur_symbolic_tail_invariant_reversed_user_order ... ok
-test symbolic::tests::schur_symbolic_tail_invariant_user_order ... ok
-test symbolic::tests::symbolic_factorize_amf_produces_valid_perm ... ok
-test symbolic::tests::symbolic_factorize_auto_produces_valid_perm ... ok
-test symbolic::tests::symbolic_factorize_default_uses_amf_for_small_matrices ... ok
-test symbolic::tests::symbolic_factorize_external_produces_valid_perm ... ok
-test symbolic::tests::symbolic_factorize_kahip_produces_valid_perm ... ok
-test symbolic::tests::symbolic_factorize_metis_produces_valid_perm ... ok
-test symbolic::tests::symbolic_factorize_scotch_produces_valid_perm ... ok
-test symbolic::tests::test_contrib_sizes_nonnegative ... ok
-test symbolic::tests::test_perm_inverse_consistency ... ok
-test symbolic::tests::test_symbolic_factorize_basic ... ok
-test symbolic::tests::test_symbolic_factorize_dense ... ok
-test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
-test scaling::infnorm::tests::chunked_sweep_matches_serial_bitwise_issue_237 ... ok
-test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
-
-test result: ok. 509 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 3.29s
-
-```
-
-## Benchmark
-```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-20-01.md)
-
-Corpus not linked in this container (as in 2026-11-13-02); the bench does
-not exercise the LU.
 KKT summary: 2 matrices (1 dense-eligible n <= 1000, 1 skipped n > 1000, 0 parse-skipped)
   Inertia match: 1/1 (100.0%)
   Residual pass: 1/1 (100.0%)
@@ -104,7 +55,55 @@ Sparse solver: 2/2 total
   Inertia match vs MUMPS: 2/2 (100.0%)
   Residual pass: 2/2 (100.0%)
   Worst residual: 1.26e-16 (densecol_kkt_300_0000)
-Identical to 2026-11-13-02.
+```
+
+## Git Status
+```
+20ff92f dev logs: record the rejected flat-U staging buffer (#232)
+944abb8 Markowitz LU: one count heap per count bucket (#232)
+0bb1663 Markowitz LU: build row and column lists in one pass (#232)
+33fc2d6 Markowitz LU: read pivot-row entries directly, not by column search (#232)
+ed8cf9a Markowitz LU: drop dead columns' heap entries in bulk (#232)
+```
+
+## Test Status
+```
+test symbolic::tests::schur_symbolic_tail_invariant_reversed_user_order ... ok
+test symbolic::tests::schur_symbolic_tail_invariant_user_order ... ok
+test symbolic::tests::symbolic_factorize_amf_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_auto_produces_valid_perm ... ok
+test scaling::infnorm::tests::chunked_sweep_matches_serial_bitwise_issue_237 ... ok
+test symbolic::tests::symbolic_factorize_default_uses_amf_for_small_matrices ... ok
+test symbolic::tests::symbolic_factorize_external_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_metis_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_scotch_produces_valid_perm ... ok
+test symbolic::tests::test_contrib_sizes_nonnegative ... ok
+test symbolic::tests::symbolic_factorize_kahip_produces_valid_perm ... ok
+test symbolic::tests::test_perm_inverse_consistency ... ok
+test symbolic::tests::test_symbolic_factorize_basic ... ok
+test symbolic::tests::test_symbolic_factorize_dense ... ok
+test symbolic::tests::test_symbolic_factorize_kkt ... ok
+test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
+test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
+
+test result: ok. 510 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 3.68s
+
+```
+
+## Benchmark
+```
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-20-02.md)
+
+Corpus not linked in this container; the bench does not exercise the LU.
+KKT summary: 2 matrices (1 dense-eligible n <= 1000, 1 skipped n > 1000, 0 parse-skipped)
+  Inertia match: 1/1 (100.0%)
+  Residual pass: 1/1 (100.0%)
+  Worst residual: 1.14e-15 (densecol_kkt_300_0000)
+Sparse solver: 2/2 total
+  Inertia match vs MUMPS: 2/2 (100.0%)
+  Residual pass: 2/2 (100.0%)
+  Worst residual: 1.26e-16 (densecol_kkt_300_0000)
+Identical to 2026-12-20-01.
 
 ```
 
@@ -141,18 +140,6 @@ measured heap peak on grids and a KKT, within 1.03–1.08× sequential and
   (`dev/research/issue-175-cb-solve-gate-overhead.md`, addendum).
 
 ## Recent Tried-and-Rejected
-  cores): 1.164× geomean refactor time vs main, max 1.70× (SSI_2597), 29/61
-  over 15% slower; 1.019× with main's reuse restored. Not reproduced in the
-  authoring container (0.96–0.98×, identical allocation counts), but
-  replaced by a rule that is main's for blocks under 64 KiB:
-  `RECYCLE_SMALL = 8192` entries and in-place growth for small blocks.
-
-## 2026-12-20 — issue #232: deferred column removals in the singleton peel
-
-- **Leaving the pivot row's removals from other columns pending during the
-  singleton phase**, taking U-row values from a row-wise copy of the input,
-  and replaying each column's removals (in pivot-step order, swap_remove
-  semantics, via a row-to-position map) when the column is next read or
   when the heaps are built. Correct: digests identical on piperout-d27
   (31399b05c1410d43) and three synthetic seeds. Not faster: callgrind
   863M -> 902M Ir (5 reps), in-place min 4.94 -> 5.15 ms, fresh 6.00 ->
@@ -161,6 +148,18 @@ measured heap peak on grids and a KKT, within 1.03–1.08× sequential and
   lengths; the search stops at the match and reads contiguous memory, so
   it was a few percent of the peel, less than the flushes, the extra
   `row_val0` array and the per-step checks cost. Diff kept out of tree.
+
+## 2026-12-20 — issue #232: flat U buffer inside the Markowitz elimination
+
+- **Writing U rows back to back in one buffer during the elimination**, then
+  remapping/sorting/gathering stats sequentially and copying each row into a
+  recycled `Vec` once. Digests identical (piperout-d27, 3 seeds, 40-seed
+  sweep). Not faster: callgrind 690.0M -> 710.4M Ir (the extra copy);
+  piperout-d27 interleaved 12 x 150: in-place median 3.89 -> 3.96 ms, min
+  3.63 -> 3.67; fresh median 5.47 -> 5.79, min 4.78 -> 5.08. The per-row
+  buffers are touched once either way; the gain from sequential remap did
+  not cover the copy. A real gain here needs `SparseLu` itself to store U
+  flat (FT update, solves), not a staging buffer.
 
 ## Source Files
 ```
@@ -348,5 +347,4 @@ tests/threshold_consistency.rs
 tests/tiny_fast_path.rs
 tests/wide_star/mod.rs
 tests/wide_tree_memory.rs
-
-(truncated from 351 lines to 350 line budget)
+```

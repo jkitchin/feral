@@ -6,15 +6,18 @@ All notable changes to FERAL will be documented in this file.
 
 ### Changed - faster threshold-Markowitz sparse LU refactorization (issue #232)
 
-- Three changes to `SparseLu::factor_markowitz` / `refactor_markowitz`. The
-  pivot search's count heap has four children per node. The column lists
-  are filled by a straight copy of the input. After the elimination, the
-  `U` rows are walked twice instead of four times. Pivots and factors are
-  bit-identical; the golden pivot-order test is unchanged.
-- **Measured** on discopt's piperout-d27 basis (m = 17,470), in-place
-  refactor, 10 interleaved rounds on one noisy VM: median 6.25 → 5.31 ms,
-  min 5.35 → 4.67 ms. HiGHS 1.15.1 `HFactor::build` on the same machine
-  and basis: 2.35 ms median, so about 2.2x remains.
+- Speed-ups to `SparseLu::factor_markowitz` / `refactor_markowitz`, with
+  pivots and factors bit-identical (the golden pivot-order test is
+  unchanged). The column-count heap is split into one 4-ary heap per
+  count. Dead columns' heap entries are dropped in bulk. Column and row
+  lists point at each other, so the pivot row is read without searching
+  columns. Both lists are built in one pass. The `U` rows are walked twice
+  after the elimination instead of four times.
+- **Measured** on discopt's piperout-d27 basis (m = 17,470), 8 interleaved
+  rounds of 200 on one noisy VM. In-place refactor: median 5.54 -> 4.28 ms,
+  min 4.96 -> 3.63 ms. Fresh factor: median 7.61 -> 6.03 ms. HiGHS 1.15.1
+  `HFactor::build` on the same machine and basis: 2.10 ms median,
+  2.06 ms min, so about 1.8-2.0x remains.
 
 ### Changed - no global lock per supernode in the parallel factorization or solve (pounce#965)
 
