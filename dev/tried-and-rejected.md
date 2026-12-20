@@ -6490,3 +6490,16 @@ gate it on a golden pivot test, not on fill.
   buffers are touched once either way; the gain from sequential remap did
   not cover the copy. A real gain here needs `SparseLu` itself to store U
   flat (FT update, solves), not a staging buffer.
+
+## 2026-12-20: ordered-map walk for the Markowitz column search (issue #232)
+
+- Replaced the per-count heaps with a `BTreeMap<key, copies>` walked in
+  key order, so live candidates are read in place instead of popped and
+  re-pushed; stale keys met by the walk are removed after it. Pivots stay
+  exact: piperout-d27 digest 31399b05c1410d43 and the 40-seed sweep
+  unchanged.
+- Slower: piperout-d27 interleaved 6 x 200, in place median 4.32 -> 6.11 ms,
+  min 3.65 -> 5.37; fresh median 6.63 -> 8.42. callgrind 690M -> 911M Ir
+  (5 reps). B-tree search and node inserts cost ~300 Ir per elimination
+  push, more than the pops they replace. An exact in-place walk needs a
+  structure whose insert is as cheap as a 4-ary heap push.

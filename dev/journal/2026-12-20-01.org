@@ -162,3 +162,15 @@ over 19 LPs, and that the work-budget gate never fires because the cap
 of 48 trips first. Even matching HiGHS's factor speed exactly would save
 ~half the refactor time; refactoring less often scales the whole 7 s.
 The basis is 76% slack columns (13,217 of 17,470 have one entry).
+
+* 19:10 :issue-232:rejected:search:
+Ordered-map (BTreeMap) walk of the column-count multiset instead of
+pop/re-push: digests identical (piperout-d27 + 40 seeds), so the
+pop/re-push is provably a no-op on the multiset for live entries, but
+in place median 4.32 -> 6.11 ms and 690M -> 911M Ir. Recorded in
+tried-and-rejected.md.
+Per-factor Ir attribution (callgrind --dump-instr, markowitz.rs line
+ranges, 14 factorizations): setup 4.4M, heap structs 4.0M (heap pop line
+alone 2.9M, ~233 Ir per pop), gather 3.9M, search loop 3.2M, update loop
+2.7M, list helpers 2.4M, U/L output 2.0M, heap build 1.0M, stacks 1.0M.
+Heap + search together ~8M of ~31M in markowitz.rs.
