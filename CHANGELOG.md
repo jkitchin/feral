@@ -36,6 +36,15 @@ answer is `[0.25, 0.25, 0.25]`. Now:
   equilibration keeps the known cases in range; this is a backstop).
 - The 2x2-pivot non-finite check now reports `NumericalOverflow` instead of
   `InvalidInput`.
+- An LU `refactor` or `refactor_markowitz` that fails, on overflow or on a
+  singular basis, leaves the previous factor and its updates usable.
+  `DenseLu::refactor` did not before: its next `ftran` could return a wrong
+  answer as `Ok`.
+- An overflow inside iterative refinement's own residual is not an error. The
+  refined solves return the best finite solution so far; the refined LU solves
+  returned `NaN` there before.
+- Condition estimates return `inf` when the inverse norm exceeds the double
+  range.
 
 The rescaling strategies (`Auto`, `InfNorm`, `Mc64Symmetric`, and
 `LuScaling::InfNorm`) factor and solve the overflow examples correctly; the

@@ -8629,3 +8629,18 @@ in the two entries above means dev/journal/2026-12-20-03.org.
   the fix.
 - Solve outputs: an exact solution beyond the double range has no correct
   representable answer, so an error is right even then.
+
+## 2026-12-20: where an overflow is not a `NumericalOverflow` error (#262)
+
+- Refinement's residual. `A·x` can overflow in its partial sums although `A`,
+  `b` and `x` are finite. The correction solves inside the refinement loops
+  are therefore unchecked; the loops return the best finite iterate and the
+  public entry point checks that. Layer 3 of the entry above applies to the
+  caller's right-hand side and the returned solution, not to solves feral
+  makes on the way.
+- Condition estimates. A probe solve that overflows means the inverse norm is
+  at or beyond the double range, so the estimate is `inf`.
+- A failed LU refactor, whatever the error, leaves `self` unchanged. A new
+  check in a refactor path goes before the first write to `self`.
+- Numbering: this branch's session and journal 2026-12-20-03 became -07 when
+  main was merged, because main's #232 sessions had taken the number.

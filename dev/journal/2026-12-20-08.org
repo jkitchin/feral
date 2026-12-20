@@ -1,0 +1,26 @@
+#+TITLE: Session 2026-12-20-08
+#+DATE: 2026-12-20
+
+* 13:30 :review:overflow:refinement:
+PR #264 review fixes. Regression against main: s*[[1,1,-1],[1,-1,1],[-1,1,1]],
+b = s*[1,1,1], s = 1e308 (x = ones). main answers; the branch returned
+=InvalidInput("right-hand side entry 0 is non-finite (-inf)")= from dense and
+sparse solve_refined. Cause: the correction solve had become a checked solve,
+and the residual's partial sum s + s overflows. Same cause in the condition
+estimator: diag(1e-309, 1) gave NumericalOverflow, so
+solve_sparse_refined_with_diagnostics failed too. Fixed by unchecked
+correction solves and an =inf= estimate.
+
+* 13:35 :review:lu:refactor:
+refactor_markowitz checked for overflow after replacing self, so Err destroyed
+the previous factor (updates_since_refactor 0, expected 1).
+DenseLu::refactor replaced perm/scale before it could fail: after a failed
+refactor ftran gave Ok([0.5, 2.0, 1.0625]) for [1, 1, 1]. main gives
+[2.25, 2.0, -0.03125] on the same test, so that fault is older than #262.
+Both now check before the first write to self.
+
+* 13:45 :lu:dense:overflow:
+Dense LU multiplies by 1/pivot. For a pivot below about 5.6e-309 the reciprocal is inf
+and 0*inf = NaN, so DenseLu refuses diag(1e-309, 1) with zero_pivot_tol = 0
+although its L and U are representable; SparseLu factors it. The refusal is
+honest (the NaN was stored before #262). Not changed.
