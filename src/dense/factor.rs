@@ -481,21 +481,71 @@ pub(crate) fn ssids_det_floor_fail(d11: f64, d21: f64, d22: f64) -> bool {
 /// 1e6 are catastrophic and need IR for any reasonable accuracy.
 const L_GROWTH_THRESHOLD: f64 = 1e6;
 
-/// Sets `*needs_refinement = true` when any `|L_ij| > L_GROWTH_THRESHOLD`.
-/// Called at every dense-factor exit path so callers using plain
-/// `Solver::solve` (rather than `solve_refined`) get a programmatic
-/// signal — `factors.needs_refinement` — that the factor is too
-/// unstable for plain forward/back substitution.
-fn flag_growth_for_refinement(l: &[f64], needs_refinement: &mut bool) {
-    if *needs_refinement {
-        return;
-    }
-    for &v in l {
-        if v.abs() > L_GROWTH_THRESHOLD {
+/// The exit scan of every dense factorization: one pass over the stored
+/// `L` that answers two questions at once.
+///
+/// - Growth: sets `*needs_refinement = true` when any
+///   `|L_ij| > L_GROWTH_THRESHOLD`, so callers using plain
+///   `Solver::solve` (rather than `solve_refined`) get a programmatic
+///   signal, `factors.needs_refinement`, that the factor is too unstable
+///   for plain forward/back substitution.
+/// - Issue #262: returns `NumericalOverflow` when `L` or `D` holds a
+///   non-finite value: an assembly sum or the elimination overflowed. The
+///   factor, and the inertia counted from it, must
+///   not be returned.
+///
+/// Growth, `±inf` and NaN all have `|v|` bits above those of `T`, so the
+/// common case needs one integer test per entry ([`any_magnitude_above`]).
+/// Only a chunk that trips is looked at again.
+/// Running here, per front, keeps the cost inside the (parallel) front
+/// work and on data the extraction has just written.
+fn check_factor_exit(
+    l: &[f64],
+    d_diag: &[f64],
+    d_subdiag: &[f64],
+    needs_refinement: &mut bool,
+) -> Result<(), FeralError> {
+    use crate::numeric::solver::first_non_finite;
+    const CHUNK: usize = 1024;
+    let overflow = |what: &str, at: usize, v: f64| {
+        Err(FeralError::NumericalOverflow(format!(
+            "factorization produced a non-finite {what} value at index {at} of a front \
+             ({v}); the input was finite, so the elimination overflowed (a rescaling \
+             strategy such as ScalingStrategy::Auto keeps it in range)"
+        )))
+    };
+    for (c, chunk) in l.chunks(CHUNK).enumerate() {
+        if any_magnitude_above(0, chunk, L_GROWTH_THRESHOLD) >> 63 != 0 {
+            if let Some(i) = first_non_finite(chunk) {
+                return overflow("L", c * CHUNK + i, chunk[i]);
+            }
             *needs_refinement = true;
-            return;
         }
     }
+    if let Some(i) = first_non_finite(d_diag) {
+        return overflow("D", i, d_diag[i]);
+    }
+    if let Some(i) = first_non_finite(d_subdiag) {
+        return overflow("D off-diagonal", i, d_subdiag[i]);
+    }
+    Ok(())
+}
+
+/// Branch-free scan: returns `acc` with the sign bit (bit 63) also set when
+/// some entry has `|v| > limit` or is NaN. `limit` is finite and positive;
+/// with `limit = f64::MAX` the bit means "not finite".
+///
+/// Without its sign bit, an `f64`'s bit pattern orders like its magnitude,
+/// with `inf` and then NaN on top. Adding `2^63 - 1 - bits(limit)` carries
+/// into bit 63 exactly when the pattern exceeds `bits(limit)`, and cannot
+/// wrap. Mask, add and OR on 64-bit lanes vectorize without narrowing.
+#[inline(always)]
+fn any_magnitude_above(acc: u64, values: &[f64], limit: f64) -> u64 {
+    const MAGNITUDE: u64 = !(1u64 << 63);
+    let bias = MAGNITUDE - limit.to_bits();
+    values
+        .iter()
+        .fold(acc, |acc, v| acc | ((v.to_bits() & MAGNITUDE) + bias))
 }
 
 /// Threshold-partial-pivoting acceleration mode.
@@ -1037,25 +1087,16 @@ pub(crate) fn effective_front_fma(params: &BunchKaufmanParams, nrow: usize) -> b
     params.fma || params.fma_min_front_rows.is_some_and(|t| nrow >= t)
 }
 
-/// Issue #262: the input is validated finite, so a non-finite stored
-/// factor value means the elimination overflowed. Refuse it rather than
-/// return factors and an inertia counted from them.
-fn check_dense_factors_finite(f: &Factors) -> Result<(), FeralError> {
-    for (name, v) in [
-        ("L", &f.l),
-        ("D", &f.d_diag),
-        ("D off-diagonal", &f.d_subdiag),
-        ("equilibration", &f.d_eq),
-    ] {
-        if let Some(i) = crate::numeric::solver::first_non_finite(v) {
-            return Err(FeralError::NumericalOverflow(format!(
-                "dense factorization produced a non-finite {name} value at index {i} ({}) \
-                 from a finite matrix; the elimination overflowed",
-                v[i]
-            )));
-        }
+/// Issue #262: refuse a non-finite equilibration vector; the solve
+/// multiplies by it. `L` and `D` are covered by [`check_factor_exit`].
+fn check_equilibration_finite(d_eq: &[f64]) -> Result<(), FeralError> {
+    match crate::numeric::solver::first_non_finite(d_eq) {
+        None => Ok(()),
+        Some(i) => Err(FeralError::NumericalOverflow(format!(
+            "dense equilibration factor {i} is non-finite ({})",
+            d_eq[i]
+        ))),
     }
-    Ok(())
 }
 
 /// Factorization result: P·L·D_bk·Lᵀ·Pᵀ = D_eq·A·D_eq.
@@ -1101,15 +1142,6 @@ pub struct Factors {
 /// Factor a symmetric indefinite matrix using Bunch-Kaufman pivoting.
 /// Applies equilibration transparently before factoring.
 pub fn factor(
-    matrix: &crate::dense::matrix::SymmetricMatrix,
-    params: &BunchKaufmanParams,
-) -> Result<(Factors, Inertia), FeralError> {
-    let (factors, inertia) = factor_unchecked(matrix, params)?;
-    check_dense_factors_finite(&factors)?;
-    Ok((factors, inertia))
-}
-
-fn factor_unchecked(
     matrix: &crate::dense::matrix::SymmetricMatrix,
     params: &BunchKaufmanParams,
 ) -> Result<(Factors, Inertia), FeralError> {
@@ -1260,7 +1292,7 @@ fn factor_unchecked(
                 &mut needs_refinement,
                 &mut n_tiny,
             )?;
-            set_l_column_identity(&mut a, n, k);
+            set_l_column_identity(&mut a, n, k)?;
             // No fused values — next column wasn't updated
             k += 1;
             continue;
@@ -1502,7 +1534,8 @@ fn factor_unchecked(
 
     let inertia = Inertia::new(pos, neg, zero);
 
-    flag_growth_for_refinement(&l, &mut needs_refinement);
+    check_factor_exit(&l, &d_diag, &subdiag, &mut needs_refinement)?;
+    check_equilibration_finite(&d_eq)?;
 
     Ok((
         Factors {
@@ -1546,15 +1579,6 @@ pub fn factor_single_front(
     matrix: &crate::dense::matrix::SymmetricMatrix,
     params: &BunchKaufmanParams,
 ) -> Result<(Factors, Inertia), FeralError> {
-    let (factors, inertia) = factor_single_front_unchecked(matrix, params)?;
-    check_dense_factors_finite(&factors)?;
-    Ok((factors, inertia))
-}
-
-fn factor_single_front_unchecked(
-    matrix: &crate::dense::matrix::SymmetricMatrix,
-    params: &BunchKaufmanParams,
-) -> Result<(Factors, Inertia), FeralError> {
     matrix.validate()?;
     let n = matrix.n;
 
@@ -1570,6 +1594,7 @@ fn factor_single_front_unchecked(
     let eq_matrix = crate::dense::matrix::SymmetricMatrix { n, data: eq_data };
 
     let front = factor_frontal_blocked(&eq_matrix, n, false, params)?;
+    check_equilibration_finite(&d_eq)?;
 
     // With may_delay=false and ncol=n, nelim==n, contrib is empty, and
     // the FrontalFactors fields map 1:1 to Factors plus d_eq.
@@ -2018,33 +2043,6 @@ pub fn factor_frontal_with_profile(
     )
 }
 
-/// Issue #262: refuse a non-finite front before the pivot search sees
-/// it. The input matrix and `D·A·D` are checked finite upstream, but an
-/// assembly sum of finite values, or a child's Schur update, can still
-/// overflow, and an `inf` column maximum makes every pivot test fail (the
-/// 2026-05-17 dtoc2 hang). This was a `debug_assert` in the in-place
-/// kernel: a release build factored the front and reported `Success`, a
-/// debug build panicked. Called once per front by each kernel entry point
-/// (`factor_frontal_in_place_with_scratch`,
-/// `factor_frontal_blocked_with_layout`,
-/// `factor_frontal_diagonal_with_layout`); only the lower triangle is
-/// read, one vectorized scan per column.
-fn check_front_finite(matrix: &crate::dense::matrix::SymmetricMatrix) -> Result<(), FeralError> {
-    let nrow = matrix.n;
-    for j in 0..nrow {
-        let col = &matrix.data[j * nrow + j..(j + 1) * nrow];
-        if let Some(i) = crate::numeric::solver::first_non_finite(col) {
-            return Err(FeralError::NumericalOverflow(format!(
-                "frontal matrix entry ({}, {j}) is non-finite ({}) after assembly; \
-                 the input was finite, so an assembly sum or Schur update overflowed",
-                j + i,
-                col[i]
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Issue #13 — scalar-fallback in-place + scratch-pooled variant of
 /// [`factor_frontal`].
 ///
@@ -2053,8 +2051,9 @@ fn check_front_finite(matrix: &crate::dense::matrix::SymmetricMatrix) -> Result<
 /// removing both the per-call `vec![0.0; nrow*nrow]` copy and the
 /// per-call `vec![0.0; nrow]` subdiag allocation that `factor_frontal`
 /// pays. Also skips `SymmetricMatrix::validate()`: the multifrontal
-/// driver assembles fronts from value-checked CSC data, and
-/// [`check_front_finite`] scans the assembled front once (issue #262).
+/// driver assembles fronts from value-checked CSC data. An assembly sum
+/// or a child's Schur update can still overflow; that is refused by
+/// `erase_finite` and `check_factor_exit`, not on entry (issue #262).
 ///
 /// Bit-exact with `factor_frontal` on valid (finite) input — identical
 /// pivot loop, identical extract logic.
@@ -2066,7 +2065,6 @@ pub(crate) fn factor_frontal_in_place_with_scratch(
     scratch: &mut FactorScratch,
     contrib_layout: ContribLayout,
 ) -> Result<FrontalFactors, FeralError> {
-    check_front_finite(matrix)?;
     factor_frontal_in_place_with_scratch_impl(
         matrix,
         ncol,
@@ -2286,7 +2284,7 @@ fn factor_frontal_in_place_with_scratch_impl(
         perm_inv[p] = i;
     }
 
-    flag_growth_for_refinement(&l, &mut needs_refinement);
+    check_factor_exit(&l, &d_diag, &subdiag[..nelim], &mut needs_refinement)?;
 
     let result = FrontalFactors {
         nrow,
@@ -2374,9 +2372,10 @@ pub fn factor_frontal_blocked(
 /// In-place blocked-panel BK LDLᵀ. Factors directly into `matrix.data`
 /// (which is treated as scratch storage); on return the lower-triangle
 /// content of `matrix.data` is undefined. Skips the input `validate()`
-/// scan; the caller is responsible for ensuring the lower triangle is
-/// finite. The multifrontal driver assembles fronts from a value-checked
-/// CSC, so per-front re-validation is redundant.
+/// scan: the multifrontal driver assembles fronts from a value-checked
+/// CSC. A non-finite value that an assembly sum produces anyway is refused
+/// during elimination or left in the contribution block, never dropped
+/// (issue #262, `erase_finite`).
 ///
 /// W-3a from `dev/plans/dense-kernel-speedup.md`: eliminates the
 /// `nrow * nrow` duplicate allocation + lower-triangle copy that the
@@ -2500,8 +2499,6 @@ pub(crate) fn factor_frontal_blocked_with_layout(
     // run the multifrontal driver with either kernel without
     // patching call sites. This is a diagnostic flag only — the
     // default (false) preserves the production dispatch.
-    check_front_finite(matrix)?;
-
     if FORCE_SCALAR_FRONTAL.load(std::sync::atomic::Ordering::Relaxed) {
         return factor_frontal(matrix, ncol, may_delay, params);
     }
@@ -2560,8 +2557,7 @@ pub(crate) fn factor_frontal_blocked_with_layout(
         // the data in `matrix.data` and was about to factor it in
         // place). The `_with_scratch` variant skips both and reuses
         // `scratch.subdiag`/`scratch.contrib_pool` — bit-identical
-        // result on finite input. Issue #262: the front was checked
-        // finite above, so call the body and skip the wrapper's scan.
+        // result on finite input.
         return factor_frontal_in_place_with_scratch_impl(
             matrix,
             ncol,
@@ -2865,10 +2861,10 @@ pub(crate) fn factor_frontal_blocked_with_layout(
         perm_inv[p] = i;
     }
 
-    flag_growth_for_refinement(&l, &mut needs_refinement);
-
     // Return the pack pool to the scratch for the next front.
     scratch.pack_pool = pack_pool;
+
+    check_factor_exit(&l, &d_diag, &subdiag[..nelim], &mut needs_refinement)?;
 
     Ok(FrontalFactors {
         nrow,
@@ -3009,7 +3005,6 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
             ncol, nrow
         )));
     }
-    check_front_finite(matrix)?;
     if ncol == 0 {
         return Ok(FrontalFactors {
             nrow,
@@ -3111,7 +3106,7 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
     let perm_inv = perm.clone();
 
     let mut needs_refinement = false;
-    flag_growth_for_refinement(&l, &mut needs_refinement);
+    check_factor_exit(&l, &d_diag, &[], &mut needs_refinement)?;
 
     Ok(FrontalFactors {
         nrow,
@@ -3230,7 +3225,7 @@ fn lblt_panel_frontal(
                 needs_refinement,
                 n_tiny,
             )?;
-            set_l_column_identity(a, nrow, col);
+            set_l_column_identity(a, nrow, col)?;
             // The L column is all zeros (below diagonal); the diagonal is
             // unchanged (or perturbed in place by `count_1x1_inertia`
             // under `PerturbToEps`). Subsequent replay with
@@ -4885,7 +4880,7 @@ fn scalar_pivot_step(
 
     if gamma0 == 0.0 {
         count_1x1_inertia(a, nrow, k, params, pos, neg, zero, needs_refinement, n_tiny)?;
-        set_l_column_identity(a, nrow, k);
+        set_l_column_identity(a, nrow, k)?;
         return Ok(PivotStepResult::Advanced(1));
     }
 
@@ -5376,9 +5371,7 @@ fn try_reject_1x1_frontal(
                     // update, not algebra.
                     *needs_refinement = true;
                     *zero += 1;
-                    for i in (k + 1)..nrow {
-                        a[k * nrow + i] = 0.0;
-                    }
+                    set_l_column_identity(a, nrow, k)?;
                     a[k * nrow + k] = 0.0;
                     return Ok(PivotOutcome::Rejected);
                 }
@@ -6018,9 +6011,7 @@ fn do_1x1_pivot(
                     // SSIDS `ldlt_tpp.cxx:179-204` and MA57.
                     *needs_refinement = true;
                     *zero += 1;
-                    for i in (k + 1)..n {
-                        a[k * n + i] = 0.0;
-                    }
+                    set_l_column_identity(a, n, k)?;
                     a[k * n + k] = 0.0;
                     // D1 (dev/research/repo-review-2026-06-09.md): no
                     // rank-1 update ran (column k was zeroed), so the
@@ -6171,10 +6162,8 @@ fn do_2x2_pivot(
 
     if d10_abs < f64::EPSILON * 1e-10 {
         // Degenerate 2×2 block — treat L columns as zero
-        for i in (k + 2)..n {
-            a[k * n + i] = 0.0;
-            a[(k + 1) * n + i] = 0.0;
-        }
+        erase_finite(&mut a[k * n + k + 2..(k + 1) * n], k)?;
+        erase_finite(&mut a[(k + 1) * n + k + 2..(k + 2) * n], k + 1)?;
         // D1 (dev/research/repo-review-2026-06-09.md): no rank-2 update
         // ran, so the trailing submatrix is unchanged. As in the 1×1
         // strict-zero branch, returning a fabricated `(0.0, k+3)` would
@@ -6456,22 +6445,46 @@ fn count_2x2_inertia(
     }
 }
 
-/// Set L column at position k to the identity column (1 on diagonal, 0 below).
-fn set_l_column_identity(a: &mut [f64], n: usize, k: usize) {
-    for i in (k + 1)..n {
-        a[k * n + i] = 0.0;
+/// Set L column at position k to the identity column (1 on diagonal, 0
+/// below). Refuses a non-finite column, see [`erase_finite`].
+fn set_l_column_identity(a: &mut [f64], n: usize, k: usize) -> Result<(), FeralError> {
+    erase_finite(&mut a[k * n + k + 1..(k + 1) * n], k)
+}
+
+/// Zero the sub-diagonal entries of pivot column `k`, or refuse if one is
+/// not finite (issue #262).
+///
+/// Every other path carries a non-finite value on into `L`, `D` or the
+/// contribution block, where `check_factor_exit` or an ancestor front
+/// refuses it. Only zeroing a column erases it, and that can happen
+/// unnoticed: column maxima are found with `v > max`, which is false for
+/// NaN, so a column whose only nonzero entries are NaN looks like a zero
+/// column. Checking here costs nothing on a front that zeroes no column.
+fn erase_finite(col: &mut [f64], k: usize) -> Result<(), FeralError> {
+    if let Some(i) = crate::numeric::solver::first_non_finite(col) {
+        return Err(FeralError::NumericalOverflow(format!(
+            "pivot column {k} of a front holds a non-finite value ({}); \
+             the input was finite, so an assembly sum or Schur update overflowed",
+            col[i]
+        )));
     }
+    col.fill(0.0);
+    Ok(())
 }
 
 #[cfg(test)]
 mod growth_flag_tests {
     use super::*;
 
+    fn scan(l: &[f64], flag: &mut bool) {
+        assert!(check_factor_exit(l, &[], &[], flag).is_ok());
+    }
+
     #[test]
     fn growth_below_threshold_does_not_flag() {
         let l = vec![1.0, 2.78, -2.5, 0.0, 100.0, -999_999.0];
         let mut flag = false;
-        flag_growth_for_refinement(&l, &mut flag);
+        scan(&l, &mut flag);
         assert!(!flag, "max|L| = 999_999 < 1e6 should not flag");
     }
 
@@ -6479,7 +6492,7 @@ mod growth_flag_tests {
     fn growth_above_threshold_flags() {
         let l = vec![1.0, 2.0, 1.5e6, -3.0];
         let mut flag = false;
-        flag_growth_for_refinement(&l, &mut flag);
+        scan(&l, &mut flag);
         assert!(flag, "max|L| = 1.5e6 > 1e6 must flag");
     }
 
@@ -6487,7 +6500,7 @@ mod growth_flag_tests {
     fn catastrophic_growth_flags() {
         let l = vec![1.0, 1.0, 8.06e16, 1.0];
         let mut flag = false;
-        flag_growth_for_refinement(&l, &mut flag);
+        scan(&l, &mut flag);
         assert!(flag, "max|L| = 8e16 (bratu3d-class) must flag");
     }
 
@@ -6495,7 +6508,7 @@ mod growth_flag_tests {
     fn negative_large_entry_flags() {
         let l = vec![-2e10, 1.0];
         let mut flag = false;
-        flag_growth_for_refinement(&l, &mut flag);
+        scan(&l, &mut flag);
         assert!(flag, "negative large |L| must flag");
     }
 
@@ -6503,7 +6516,7 @@ mod growth_flag_tests {
     fn already_set_flag_is_preserved() {
         let l = vec![0.0, 0.0]; // would not flag on its own
         let mut flag = true; // pre-set by zero-pivot path
-        flag_growth_for_refinement(&l, &mut flag);
+        scan(&l, &mut flag);
         assert!(flag, "must not clobber pre-set flag");
     }
 
@@ -6511,19 +6524,234 @@ mod growth_flag_tests {
     fn empty_l_does_not_flag() {
         let l: Vec<f64> = vec![];
         let mut flag = false;
-        flag_growth_for_refinement(&l, &mut flag);
+        scan(&l, &mut flag);
         assert!(!flag);
     }
 
+    /// The comparison is strict, so a value at the threshold is not growth.
     #[test]
-    fn nan_and_inf_in_l_flag() {
-        // NaN.abs() is NaN; NaN > x is always false, so NaN alone does
-        // not trigger. But Inf does, and a real factor with NaN almost
-        // always also has Inf. This is an explicit doc of behavior.
-        let l_inf = vec![1.0, f64::INFINITY];
+    fn threshold_itself_does_not_flag() {
         let mut flag = false;
-        flag_growth_for_refinement(&l_inf, &mut flag);
-        assert!(flag, "Inf entry must trigger");
+        scan(&[1e6, -1e6], &mut flag);
+        assert!(!flag);
+    }
+
+    /// Issue #262: a non-finite value in any stored array is refused, at
+    /// every position across the 1024-entry chunk boundary, including
+    /// after a chunk that only has growth and when the refinement flag is
+    /// already set (the old scan returned early then).
+    #[test]
+    fn non_finite_value_in_any_array_is_refused() {
+        let mut fired = 0;
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for pos in [0, 1, 1023, 1024, 2047, 2048, 2500] {
+                for preset in [false, true] {
+                    let mut l = vec![0.5; 2501];
+                    l[2] = 1e9;
+                    l[pos] = bad;
+                    let mut flag = preset;
+                    match check_factor_exit(&l, &[1.0], &[0.0], &mut flag) {
+                        Err(FeralError::NumericalOverflow(m)) => {
+                            assert!(m.contains(&format!("index {pos} ")), "{m}")
+                        }
+                        other => panic!("L[{pos}] = {bad}: {other:?}"),
+                    }
+                    fired += 1;
+                }
+            }
+            for (d, e) in [([1.0, bad], [0.0, 0.0]), ([1.0, 1.0], [bad, 0.0])] {
+                let mut flag = false;
+                assert!(matches!(
+                    check_factor_exit(&[1.0, 0.5], &d, &e, &mut flag),
+                    Err(FeralError::NumericalOverflow(_))
+                ));
+                fired += 1;
+            }
+            assert!(check_equilibration_finite(&[1.0, bad]).is_err());
+        }
+        assert_eq!(fired, 3 * (7 * 2 + 2));
+        assert!(check_equilibration_finite(&[1.0, 2.0]).is_ok());
+    }
+
+    /// The bit test against the IEEE comparison it replaces, at the edges:
+    /// zeros, subnormals, both sides of each limit, infinities and NaNs of
+    /// either sign.
+    #[test]
+    fn magnitude_test_matches_the_float_comparison() {
+        let t = L_GROWTH_THRESHOLD;
+        let up = f64::from_bits(t.to_bits() + 1);
+        let down = f64::from_bits(t.to_bits() - 1);
+        let mut hits = 0;
+        for v in [
+            0.0,
+            5e-324,
+            f64::MIN_POSITIVE,
+            1.0,
+            down,
+            t,
+            up,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+            f64::from_bits(0x7ff0_0000_0000_0001),
+            f64::from_bits(u64::MAX >> 1),
+        ] {
+            for v in [v, -v] {
+                for limit in [t, f64::MAX] {
+                    let got = any_magnitude_above(0, &[0.0, v, 1.0], limit) >> 63 != 0;
+                    assert_eq!(got, v.is_nan() || v.abs() > limit, "{v} vs {limit}");
+                    hits += usize::from(got);
+                }
+            }
+        }
+        // Per sign: above 1e6 are up, MAX, inf, 3 NaNs; not finite are 4.
+        assert_eq!(hits, 2 * (6 + 4));
+    }
+
+    /// Growth in a later chunk is still found.
+    #[test]
+    fn growth_past_the_first_chunk_flags() {
+        let mut l = vec![0.5; 3000];
+        l[2999] = -2e6;
+        let mut flag = false;
+        scan(&l, &mut flag);
+        assert!(flag);
+    }
+
+    /// A non-finite value in the trailing block is not refused by the
+    /// front that holds it, but must leave in the contribution block, where
+    /// the parent's check sees it. Front: 12 fully-summed columns (panel
+    /// path) or 2 (scalar path) of 16, dominant diagonal.
+    #[test]
+    fn non_finite_trailing_value_reaches_the_contribution_block() {
+        for ncol in [2usize, 12] {
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let n = 16;
+                let mut m = crate::dense::matrix::SymmetricMatrix {
+                    n,
+                    data: vec![0.0; n * n],
+                };
+                for j in 0..n {
+                    for i in j..n {
+                        m.data[j * n + i] = if i == j { 40.0 } else { 1.0 };
+                    }
+                }
+                m.data[13 * n + 14] = bad;
+                let f = factor_frontal_blocked_in_place(
+                    &mut m,
+                    ncol,
+                    true,
+                    &BunchKaufmanParams::default(),
+                )
+                .unwrap();
+                assert_eq!(f.nelim, ncol);
+                let c = f.contrib_dim;
+                let at = (13 - ncol) * c + (14 - ncol);
+                assert!(!f.contrib[at].is_finite(), "ncol {ncol}, {bad}");
+                let mut parent = crate::dense::matrix::SymmetricMatrix {
+                    n: c,
+                    data: f.contrib.clone(),
+                };
+                assert!(matches!(
+                    factor_frontal_blocked_in_place(
+                        &mut parent,
+                        c,
+                        false,
+                        &BunchKaufmanParams::default()
+                    ),
+                    Err(FeralError::NumericalOverflow(_))
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod non_finite_front_tests {
+    use super::*;
+
+    /// Issue #262: whatever the pivoting does, a non-finite value in a
+    /// fully-summed column is refused or is still visible in the
+    /// contribution block. Random small and panel-sized fronts, all three
+    /// kernels, every zero-pivot action. Without the check in
+    /// `erase_finite` about 0.6 % of these are accepted with finite factors.
+    #[test]
+    fn non_finite_value_is_never_silently_dropped() {
+        let mut seed = 12345u64;
+        let mut rnd = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        for it in 0..40_000 {
+            let n = match rnd(40) {
+                0 => 70 + rnd(30) as usize,
+                1..=9 => 12 + rnd(24) as usize,
+                _ => 1 + rnd(10) as usize,
+            };
+            let ncol = if rnd(2) == 0 {
+                n
+            } else {
+                1 + rnd(n as u64) as usize
+            };
+            let (density, diag, tiny) = (1 + rnd(10), rnd(3), rnd(4) == 0);
+            let mut data = vec![0.0; n * n];
+            for c in 0..n {
+                for r in c..n {
+                    let mut v = if rnd(10) < density {
+                        rnd(2001) as f64 / 1000.0 - 1.0
+                    } else {
+                        0.0
+                    };
+                    if r == c {
+                        v *= [0.0, 10.0, 1.0][diag as usize];
+                    }
+                    if tiny && rnd(3) == 0 {
+                        v *= 1e-18;
+                    }
+                    data[c * n + r] = v;
+                }
+            }
+            for _ in 0..1 + rnd(3) {
+                let j = rnd(ncol as u64) as usize;
+                let i = j + rnd((n - j) as u64) as usize;
+                data[j * n + i] = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY][rnd(3) as usize];
+            }
+            let params = BunchKaufmanParams {
+                on_zero_pivot: match rnd(3) {
+                    0 => ZeroPivotAction::ForceAccept,
+                    1 => ZeroPivotAction::Fail,
+                    _ => ZeroPivotAction::PerturbToEps { abs_floor: 1e-10 },
+                },
+                tpp_method: if rnd(2) == 0 {
+                    TppMethod::Maxfromm
+                } else {
+                    TppMethod::Plain
+                },
+                ..BunchKaufmanParams::default()
+            };
+            let delay = rnd(2) == 0;
+            let mut m = crate::dense::matrix::SymmetricMatrix { n, data };
+            let result = match it % 3 {
+                0 => factor_frontal_blocked_in_place(&mut m, ncol, delay, &params),
+                // Not `factor_frontal`, whose `validate()` refuses these first.
+                1 => factor_frontal_in_place_with_scratch(
+                    &mut m,
+                    ncol,
+                    delay,
+                    &params,
+                    &mut FactorScratch::new(),
+                    ContribLayout::Square,
+                ),
+                _ => factor_frontal_diagonal_in_place(&mut m, ncol, &params),
+            };
+            if let Ok(f) = result {
+                let d = f.contrib_dim;
+                let visible = (0..d).any(|c| (c..d).any(|r| !f.contrib[c * d + r].is_finite()));
+                assert!(visible, "case {it}: n {n}, ncol {ncol}, delay {delay}");
+            }
+        }
     }
 }
 
@@ -6765,41 +6993,6 @@ mod sym2_inertia_tests {
         // [[2, 1], [1, 2]] — eigenvalues 3 and 1 ⇒ inertia (2, 0, 0).
         let inertia = count_2x2_inertia_val(2.0, 1.0, 2.0).unwrap();
         assert_eq!(inertia, Inertia::new(2, 0, 0), "got {inertia}");
-    }
-
-    /// Issue #262: the dense factor check, defense in depth (the public
-    /// path equilibrates, so no finite input is known to reach it). A real
-    /// factor passes; the same factor with one stored value corrupted to
-    /// each non-finite kind, in each array, is refused.
-    #[test]
-    fn dense_factor_check_refuses_each_non_finite_array() {
-        let m = crate::dense::matrix::SymmetricMatrix::from_lower_triangle(
-            2,
-            &[(0, 0, 4.0), (1, 0, 1.0), (1, 1, 3.0)],
-        );
-        let (f, _) = factor(&m, &BunchKaufmanParams::default()).unwrap();
-        assert!(check_dense_factors_finite(&f).is_ok());
-        let mut fired = 0;
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            for which in 0..4 {
-                let (mut g, _) = factor(&m, &BunchKaufmanParams::default()).unwrap();
-                match which {
-                    0 => g.l[1] = bad,
-                    1 => g.d_diag[1] = bad,
-                    2 => g.d_subdiag[0] = bad,
-                    _ => g.d_eq[0] = bad,
-                }
-                assert!(
-                    matches!(
-                        check_dense_factors_finite(&g),
-                        Err(FeralError::NumericalOverflow(_))
-                    ),
-                    "array {which}, value {bad}"
-                );
-                fired += 1;
-            }
-        }
-        assert_eq!(fired, 12);
     }
 
     /// Issue #122B: a non-finite 2×2 block must be rejected, never

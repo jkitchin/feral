@@ -2628,24 +2628,13 @@ impl Solver {
         if let Some(s) = self.last_symbolic.as_mut() {
             s.cached_mc64 = None;
         }
-        // Issue #262: the kernels refuse a front that is non-finite after
-        // assembly, but an elimination can still overflow within a front
-        // (finite input, `inf` or NaN produced by a Schur update). That used
-        // to be stored and reported as `Success`, with an inertia counted
-        // from non-finite pivots. Refuse it here, once, for every driver.
-        // The `Err` arm below clears the stored factor so `solve()` cannot
-        // use this one or a previous one.
-        let result = match result {
-            Ok((factors, inertia)) => match factors.first_non_finite_entry() {
-                Some(where_) => Err(FeralError::NumericalOverflow(format!(
-                    "factorization produced a non-finite value: {where_}; the input was \
-                     finite, so the elimination overflowed (a rescaling strategy such as \
-                     ScalingStrategy::Auto keeps it in range)"
-                ))),
-                None => Ok((factors, inertia)),
-            },
-            Err(e) => Err(e),
-        };
+        // Issue #262: the dense kernels refuse a front whose assembly or
+        // elimination overflowed, so an `Ok` factor is finite. That used to be stored and reported as `Success`, with
+        // an inertia counted from non-finite pivots. The `Err` arm below
+        // clears the stored factor so `solve()` cannot use a previous one.
+        debug_assert!(result
+            .as_ref()
+            .map_or(true, |(f, _)| f.first_non_finite_entry().is_none()));
         match result {
             Ok((factors, inertia)) => {
                 // Step 5: stash; PartialSingular maps to Singular.
@@ -2885,23 +2874,12 @@ impl Solver {
                             _ => (partial_singular, inertia),
                         }
                     };
-                // Issue #262: a re-analysis adoption replaced the stored
-                // factor with a trial one; hold it to the same check.
-                if !matches!(self.reanalysis, ReanalysisPolicy::Never) {
-                    if let Some(where_) = self
-                        .last_factors
-                        .as_ref()
-                        .and_then(|f| f.first_non_finite_entry())
-                    {
-                        self.last_factors = None;
-                        self.last_inertia = None;
-                        self.last_nnz_a = None;
-                        self.last_pattern_reused = None;
-                        return FactorStatus::FatalError(FeralError::NumericalOverflow(format!(
-                            "factorization produced a non-finite value: {where_}"
-                        )));
-                    }
-                }
+                // Issue #262: an adopted trial factor came through the same
+                // kernels, so it is finite too.
+                debug_assert!(self
+                    .last_factors
+                    .as_ref()
+                    .is_none_or(|f| f.first_non_finite_entry().is_none()));
                 if partial_singular {
                     FactorStatus::Singular
                 } else if let Some(expected) = check_inertia {

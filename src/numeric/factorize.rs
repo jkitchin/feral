@@ -9,7 +9,10 @@ use crate::inertia::Inertia;
 use crate::numeric::contrib::{
     extend_add, Accumulator, Accumulators, AssemblyInputs, BlockLayout, ContribBlock, Packed,
 };
-use crate::scaling::{compute_scaling_dense_fast, compute_scaling_with_cache, ScalingStrategy};
+use crate::scaling::{
+    check_scaled_matrix_finite, compute_scaling_dense_fast, compute_scaling_factors_checked,
+    ScalingStrategy,
+};
 use crate::sparse::csc::CscMatrix;
 use crate::symbolic::{Supernode, SymbolicFactorization};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1507,8 +1510,12 @@ impl SparseFactors {
     /// reads: `d_diag`, `d_subdiag` (first `nelim` of each) and the
     /// strict lower part of each eliminated L column. Inputs to the
     /// numeric phase are finite (the matrix and `D·A·D` are checked), so a
-    /// hit means the elimination itself overflowed. One pass over the
-    /// stored factor with the vectorized exponent scan; entries outside
+    /// hit means the elimination itself overflowed.
+    ///
+    /// Only used in `debug_assert!`s: the dense kernels refuse such a
+    /// front as they finish it (`check_factor_exit`), inside the parallel
+    /// work. Running this serial pass in release cost up to 14% of a
+    /// 10-thread factorization. Entries outside
     /// those ranges (scratch, the unit diagonal) are not read, so a stale
     /// value in a recycled buffer cannot trip it.
     pub(crate) fn first_non_finite_entry(&self) -> Option<String> {
@@ -2410,13 +2417,10 @@ fn factorize_multifrontal_with_schur_inner(
 
     // Issue #237: return the permuted matrix to the cache for reuse.
     ws.restore_permuted(permuted);
-    // Issue #262: same check as `Solver::factor`, plus the returned Schur
-    // complement, which the caller factors or solves with next.
-    if let Some(where_) = factors.first_non_finite_entry() {
-        return Err(FeralError::NumericalOverflow(format!(
-            "factorization produced a non-finite value: {where_}"
-        )));
-    }
+    // Issue #262: the kernels checked each front's factor; the returned
+    // Schur complement, which the caller factors or solves with next, is
+    // the one block no later front checks.
+    debug_assert_eq!(factors.first_non_finite_entry(), None);
     if let Some(i) = crate::numeric::solver::first_non_finite(&schur.data) {
         return Err(FeralError::NumericalOverflow(format!(
             "Schur complement entry {i} is non-finite ({}); the elimination overflowed",
@@ -2507,7 +2511,7 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
     // instead of a second Hungarian.
     let t_phase = tic();
     let (scaling_user, scaling_info) =
-        compute_scaling_with_cache(matrix, &params.scaling, symbolic.cached_mc64.as_ref())?;
+        compute_scaling_factors_checked(matrix, &params.scaling, symbolic.cached_mc64.as_ref())?;
     bd.scaling_us = toc(t_phase);
     // `PartialSingular` is routine for IPM hosts factorizing
     // structurally rank-deficient KKT systems; structurally singular
@@ -2566,11 +2570,14 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
     // `on_zero_pivot == Fail`. See
     // `dev/research/f01-rankdef-underreporting.md`.
     let t_phase = tic();
-    let local_params = apply_post_scaling_overrides(
-        params,
-        scaled_matrix_infnorm(&permuted, &scaling_pivot_order),
-        n,
-    );
+    let scaled_norm = scaled_matrix_infnorm(&permuted, &scaling_pivot_order);
+    // Issue #262: the norm is finite only if every entry of `D·A·D` is, so
+    // the entry-by-entry check (and its error) is needed only when it is
+    // not. A row sum of finite entries can overflow too; that passes.
+    if !scaled_norm.is_finite() {
+        check_scaled_matrix_finite(matrix, &scaling_user, &params.scaling)?;
+    }
+    let local_params = apply_post_scaling_overrides(params, scaled_norm, n);
     let params: &NumericParams = local_params.as_ref().unwrap_or(params);
     bd.infnorm_tol_us = toc(t_phase);
 
@@ -3761,7 +3768,7 @@ pub fn factorize_multifrontal_supernodal_parallel_with_workspace(
     // MC64 cache if present (see the sequential driver for details).
     let t_phase = telemetry.map(|_| std::time::Instant::now());
     let (scaling_user, scaling_info) =
-        compute_scaling_with_cache(matrix, &params.scaling, symbolic.cached_mc64.as_ref())?;
+        compute_scaling_factors_checked(matrix, &params.scaling, symbolic.cached_mc64.as_ref())?;
     if params.warn_partial_singular {
         if let crate::scaling::ScalingInfo::PartialSingular { n_unmatched } = &scaling_info {
             eprintln!(
@@ -3803,11 +3810,14 @@ pub fn factorize_multifrontal_supernodal_parallel_with_workspace(
     // F-01: raise the per-supernode BK `zero_tol` to the Wilkinson
     // backward error floor `n · EPS · ||A_scaled||_inf`. See sequential
     // driver above and `dev/research/f01-rankdef-underreporting.md`.
-    let local_params = apply_post_scaling_overrides(
-        params,
-        scaled_matrix_infnorm(&permuted, &scaling_pivot_order),
-        n,
-    );
+    let scaled_norm = scaled_matrix_infnorm(&permuted, &scaling_pivot_order);
+    // Issue #262: the norm is finite only if every entry of `D·A·D` is, so
+    // the entry-by-entry check (and its error) is needed only when it is
+    // not. A row sum of finite entries can overflow too; that passes.
+    if !scaled_norm.is_finite() {
+        check_scaled_matrix_finite(matrix, &scaling_user, &params.scaling)?;
+    }
+    let local_params = apply_post_scaling_overrides(params, scaled_norm, n);
     let params: &NumericParams = local_params.as_ref().unwrap_or(params);
 
     // Issue #56 Lever A.1: reuse `symbolic.permuted_pattern` — see the
@@ -4607,6 +4617,9 @@ fn run_parallel_task<'a>(
 /// Used by the F-01 fix to compute a post-scaling relative null-pivot
 /// threshold for the BK kernel. See
 /// `dev/research/f01-rankdef-underreporting.md`. O(nnz).
+///
+/// The result is `+inf` when any scaled entry is `±inf` or NaN (issue
+/// #262; `f64::max` alone would drop a NaN row sum).
 fn scaled_matrix_infnorm(permuted: &CscMatrix, scaling: &[f64]) -> f64 {
     let n = permuted.n;
     let mut row_sum = vec![0.0_f64; n];
@@ -4621,7 +4634,13 @@ fn scaled_matrix_infnorm(permuted: &CscMatrix, scaling: &[f64]) -> f64 {
             }
         }
     }
-    row_sum.into_iter().fold(0.0_f64, f64::max)
+    row_sum.into_iter().fold(0.0_f64, |acc, r| {
+        if r.is_nan() {
+            f64::INFINITY
+        } else {
+            acc.max(r)
+        }
+    })
 }
 
 /// Row-sum infinity norm of a symmetric matrix stored densely in the

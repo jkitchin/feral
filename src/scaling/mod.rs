@@ -347,7 +347,7 @@ pub(crate) fn compute_scaling_with_cache(
     strategy: &ScalingStrategy,
     cache: Option<&Mc64Cache>,
 ) -> Result<(Vec<f64>, ScalingInfo), FeralError> {
-    let (scaling, info) = compute_scaling_unchecked(matrix, strategy, cache)?;
+    let (scaling, info) = compute_scaling_factors_checked(matrix, strategy, cache)?;
     if matches!(strategy, ScalingStrategy::Identity) {
         // `D·A·D == A`. `Solver::factor` scans it already, but the public
         // free-function drivers (`factorize_multifrontal_with_schur`) do
@@ -364,18 +364,17 @@ pub(crate) fn compute_scaling_with_cache(
     Ok((scaling, info))
 }
 
-/// Refuse a scaling the factorization cannot use: a factor that is
-/// zero or not finite (`D` singular or undefined), or a stored entry
-/// of `D·A·D` that is not finite. Issue #262: an overflowing scaled
-/// entry reaches the dense kernels, whose finiteness invariant is only
-/// a `debug_assert`, and a release build reports `Success` with a
-/// wrong solution. One O(nnz) pass; `matrix.values` is already known
-/// to be finite.
-fn check_scaled_matrix_finite(
+/// [`compute_scaling_with_cache`] without the pass over the entries of
+/// `D·A·D`: only the vector itself is checked (every factor finite and
+/// nonzero), which is O(n). For the sparse drivers, which compute
+/// `‖D·A·D‖∞` right after anyway and call [`check_scaled_matrix_finite`]
+/// only when that norm is not finite (issue #262).
+pub(crate) fn compute_scaling_factors_checked(
     matrix: &CscMatrix,
-    scaling: &[f64],
     strategy: &ScalingStrategy,
-) -> Result<(), FeralError> {
+    cache: Option<&Mc64Cache>,
+) -> Result<(Vec<f64>, ScalingInfo), FeralError> {
+    let (scaling, info) = compute_scaling_unchecked(matrix, strategy, cache)?;
     let name = strategy_name(strategy);
     if scaling.len() != matrix.n {
         return Err(FeralError::InvalidInput(format!(
@@ -390,6 +389,20 @@ fn check_scaled_matrix_finite(
             scaling[i]
         )));
     }
+    Ok((scaling, info))
+}
+
+/// Refuse a scaling that makes a stored entry of `D·A·D` non-finite.
+/// Issue #262: an overflowing scaled entry reaches the dense kernels,
+/// whose finiteness invariant was only a `debug_assert`, and a release
+/// build reported `Success` with a wrong solution. One O(nnz) pass;
+/// `scaling` has passed [`compute_scaling_factors_checked`].
+pub(crate) fn check_scaled_matrix_finite(
+    matrix: &CscMatrix,
+    scaling: &[f64],
+    strategy: &ScalingStrategy,
+) -> Result<(), FeralError> {
+    let name = strategy_name(strategy);
     for j in 0..matrix.n {
         let sj = scaling[j];
         let range = matrix.col_ptr[j]..matrix.col_ptr[j + 1];
@@ -521,7 +534,8 @@ fn compute_scaling_auto_with_cache(
         // Auto picked InfNorm-class — no fallback needed. Cache is
         // unused; MC64 was speculative work for compression and has
         // no payoff on this branch.
-        return compute_scaling(matrix, &picked);
+        // Unchecked: this runs inside a checked entry point already.
+        return compute_scaling_unchecked(matrix, &picked, None);
     }
 
     let mc64_from_cache = |matrix: &CscMatrix| -> Result<(Vec<f64>, ScalingInfo), FeralError> {
