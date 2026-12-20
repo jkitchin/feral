@@ -8540,3 +8540,28 @@ measured heap peak on grids and a KKT, within 1.03–1.08× sequential and
   constant is left alone because the only new timings come from a heavily
   loaded machine. They suggest it is too high
   (`dev/research/issue-175-cb-solve-gate-overhead.md`, addendum).
+
+## 2026-12-20 — A second Markowitz rule, `LuPivoting::MarkowitzSuhl`, with no pivot-order contract (issue #232)
+
+**Decision.** `LuPivoting` gains `MarkowitzSuhl`: the same threshold test,
+cost, search budget, zero tolerance, singular handling and `SparseLu`
+output as `Markowitz`, organised as Suhl and Suhl (1990) do for LP bases
+(count-only triangular peel on the input, then a kernel searched through
+count linked lists). Its pivot order is explicitly not a compatibility
+promise and may change between releases. `Markowitz` stays the default
+and keeps its 0.22 order (2026-11-13 entry, pounce). Both share
+`assemble_into`, so the in-place refactor equals a fresh factor under
+either rule. `LuPivoting::is_markowitz()` is the dispatch test.
+
+**Why.** The 0.22 order ties `Markowitz` to a lazy count heap and per-entry
+list mutation; the gap to HiGHS `HFactor::build` was spread over every
+phase of that layout (~43M vs 15.9M Ir per factorization on
+piperout-d27). discopt's simplex needs refactorization speed, not that
+order. Decided with the maintainer; the alternative, changing
+`Markowitz` itself, would break pounce's contract.
+
+**Evidence.** piperout-d27 in place median 4.22 -> 2.70 ms (HiGHS
+2.14-2.43 in the same window); QPLIB_1157 8.14 -> 4.40 ms (HiGHS 3.79),
+fill 51,254 -> 40,224; fill lower on all 40 synthetic bases (geomean
+0.989). tests/lu_markowitz_suhl.rs; tests/lu_refactor_inplace.rs under
+both rules; golden test unchanged. Journal 2026-12-20-01.

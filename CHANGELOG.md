@@ -4,6 +4,24 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Added - `LuPivoting::MarkowitzSuhl`, a faster threshold-Markowitz rule for LP bases (issue #232)
+
+- A second Markowitz pivot rule, selected with `LuParams::pivoting`. It
+  peels the triangular part of the basis by counts on the input, then
+  factors the remaining kernel with rows and columns in linked lists by
+  count (Suhl and Suhl 1990). Same threshold test, cost, search budget,
+  singular handling and `SparseLu` output as `Markowitz`, including the
+  in-place `refactor_markowitz`. Its pivot order differs and carries no
+  compatibility promise; `Markowitz` stays the default and keeps the 0.22
+  order. `LuPivoting::is_markowitz()` reports either rule.
+- **Measured** (in-place refactor, median): discopt's piperout-d27 basis
+  4.22 -> 2.70 ms against 2.14-2.43 ms for HiGHS 1.15.1 `HFactor::build`
+  on the same machine; QPLIB_1157 8.14 -> 4.40 ms (HiGHS 3.79) with 22%
+  less fill. Fill is lower than `Markowitz` on all 40 synthetic
+  near-triangular bases tested.
+- `LuPivoting` is not `#[non_exhaustive]`, so an exhaustive `match` on it
+  outside feral needs the new arm.
+
 ### Changed - faster threshold-Markowitz sparse LU refactorization (issue #232)
 
 - Speed-ups to `SparseLu::factor_markowitz` / `refactor_markowitz`, with

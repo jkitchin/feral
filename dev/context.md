@@ -1,69 +1,69 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-20T14:58:58Z
+Generated: 2026-12-20T15:33:10Z
 
 ## Latest Session
-File: dev/sessions/2026-12-20-02.md
+File: dev/sessions/2026-12-20-03.md
 ```
-# Session 2026-12-20-02
+# Session 2026-12-20-03
 
 ## Goal
-Continue #232 after checkpoint 2026-12-20-01: close more of the gap
-between the threshold-Markowitz sparse LU and HiGHS HFactor on discopt's
-piperout-d27 basis, keeping pivots and factors bit-identical
-(decisions.md 2026-11-13, `tests/lu_markowitz_golden.rs`).
+Issue #232, continued: bring feral's sparse LU refactorization level with
+HiGHS `HFactor::build` on LP bases. After 2026-12-20-02 the 0.22 rule
+was still ~2x HiGHS, with the gap spread over every phase. The maintainer
+chose a separate pivot rule for discopt, leaving `Markowitz` (and
+pounce) on the 0.22 order.
 
 ## Accomplished
-- ed8cf9a: dead columns' entries dropped from the count heap in bulk
-  once they are over half of it (live pops 31.8k -> 12.4k).
-- 33fc2d6: column entries carry their slot in the row list, and row
-  records carry the position in the column, so the pivot-row gather
-  reads entries directly instead of searching each column.
-- 0bb1663: row and column lists built in one pass (`Lists::reset_full`).
-- 944abb8: `CountBuckets`, one 4-ary heap per count. Keys order by count
-  first, so the pop sequence equals the single heap's (unit test against
-  `std::BinaryHeap` with push/pop/retain).
-- Every change: digests identical on piperout-d27 (31399b05c1410d43) and
-  a 40-seed synthetic sweep.
-- callgrind, 5 reps: 749.5M Ir (base 8e12343) -> 833.0M (checkpoint 01)
-  -> 690.0M (now).
-- Final, 8 interleaved rounds x 200 reps, same window:
+- Per-phase instruction comparison with HiGHS on piperout-d27: feral ~43M
+  Ir per factorization vs 15.9M (triangular + setup ~20M vs 10.0M, kernel
+  ~8M vs 2.7M, post ~8M vs 3.3M).
+- Filed jkitchin/discopt#2705: discopt refactors every 48 updates; HiGHS
+  uses a solve-cost clock (min 50, max 5000). discopt#1008's sweep of
+  100/200/500 could not pass feral's default `max_updates = 64`. Not
+  measured here.
+- Research note dev/research/lu-markowitz-suhl-2026-12-20.md, plan
+  dev/plans/lu-markowitz-suhl.md.
+- 2173245: `LuPivoting::MarkowitzSuhl` (src/lu/markowitz_suhl.rs):
+  count-only peel of column then row singletons on the input, kernel with
+  count linked lists. Shares `assemble_into`. tests/lu_markowitz_suhl.rs
+  (15 tests, external oracles); tests/lu_refactor_inplace.rs runs under
+  both rules.
+- bff05ec: kernel update walks each column as one slice, stamp array for
+  seen rows. Output identical; QPLIB_1157 in place 5.16 -> 4.40 ms.
+- Results, in place median (min-of-runs in the journal):
 
-  | piperout-d27 | 8e12343 (base) | 944abb8 (head) | HiGHS HFactor::build |
+  | basis | Markowitz | MarkowitzSuhl | HiGHS |
   |---|---|---|---|
-  | in place, median of medians | 5.54 ms | 4.28 ms | 2.10-2.47 ms |
-  | in place, min | 4.96 ms | 3.63 ms | 2.06 ms |
-  | fresh, median of medians | 7.61 ms | 6.03 ms | - |
-  | fresh, min | 5.99 ms | 4.77 ms | - |
+  | piperout-d27 (m 17,470) | 4.22 ms | 2.70 ms | 2.14-2.43 ms |
+  | QPLIB_1157 (m 3,937) | 8.14 ms | 4.40 ms | 3.79 ms |
+  | QPLIB_3852 (m 1,760) | 0.161 ms | 0.148 ms | 0.102 ms |
+  | bchoco06 (m 833) | 0.097 ms | 0.061 ms | 0.053 ms |
 
-- `cargo test --release --workspace`: 1394 passed, 0 failed, 27 ignored.
+  Fill: piperout 51,945 -> 51,783; QPLIB_1157 51,254 -> 40,224;
+  bchoco06 2,459 -> 2,464; 40 synthetic bases lower on all 40 (geomean
+  0.989).
+- `cargo test --release --workspace`: 1409 passed, 0 failed, 27 ignored.
 
 **Unfavourable:**
-- About 2.0x on median (1.76x on min) to HiGHS remains in place.
-- VM noise is large: the same head binary measured 3.89-4.72 ms in place
-  median across runs today. Decisions were made on Ir plus interleaved
-  runs, not single timings.
+- Still not at parity: ~1.1-1.25x HiGHS on piperout median, 1.16x on
+  QPLIB_1157, 1.45x on QPLIB_3852, 1.15x on bchoco06.
+- The shared post phase (U-row remap/sort, L row index, Vec-per-row U)
+  is ~8M Ir vs HiGHS's 3.3M on piperout and was not changed.
+- bchoco06 fill +5 entries (+0.2%).
+- Rejected: ordered-map (BTreeMap) walk for the 0.22 search, exact but
+  in place 4.32 -> 6.11 ms (tried-and-rejected.md 2026-12-20).
 
 ## Benchmark Results
-Corpus not linked in this container; the bench does not exercise the LU.
-```
-KKT summary: 2 matrices (1 dense-eligible n <= 1000, 1 skipped n > 1000, 0 parse-skipped)
-  Inertia match: 1/1 (100.0%)
-  Residual pass: 1/1 (100.0%)
-  Worst residual: 1.14e-15 (densecol_kkt_300_0000)
-Sparse solver: 2/2 total
-  Inertia match vs MUMPS: 2/2 (100.0%)
-  Residual pass: 2/2 (100.0%)
-  Worst residual: 1.26e-16 (densecol_kkt_300_0000)
 ```
 
 ## Git Status
 ```
-20ff92f dev logs: record the rejected flat-U staging buffer (#232)
-944abb8 Markowitz LU: one count heap per count bucket (#232)
-0bb1663 Markowitz LU: build row and column lists in one pass (#232)
-33fc2d6 Markowitz LU: read pivot-row entries directly, not by column search (#232)
-ed8cf9a Markowitz LU: drop dead columns' heap entries in bulk (#232)
+bff05ec MarkowitzSuhl: walk each updated column as one slice, stamp seen rows (#232)
+2173245 SparseLu: add LuPivoting::MarkowitzSuhl, a faster Markowitz rule for LP bases (#232)
+7278fba research+plan: second Markowitz pivot rule in the Suhl-Suhl layout (#232)
+5e16d7f journal: #232 discopt refactor-policy issue and the HiGHS phase gap
+7773e46 dev logs: record the rejected ordered-map column search (#232)
 ```
 
 ## Test Status
@@ -72,87 +72,76 @@ test symbolic::tests::schur_symbolic_tail_invariant_reversed_user_order ... ok
 test symbolic::tests::schur_symbolic_tail_invariant_user_order ... ok
 test symbolic::tests::symbolic_factorize_amf_produces_valid_perm ... ok
 test symbolic::tests::symbolic_factorize_auto_produces_valid_perm ... ok
-test scaling::infnorm::tests::chunked_sweep_matches_serial_bitwise_issue_237 ... ok
 test symbolic::tests::symbolic_factorize_default_uses_amf_for_small_matrices ... ok
 test symbolic::tests::symbolic_factorize_external_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_kahip_produces_valid_perm ... ok
 test symbolic::tests::symbolic_factorize_metis_produces_valid_perm ... ok
 test symbolic::tests::symbolic_factorize_scotch_produces_valid_perm ... ok
 test symbolic::tests::test_contrib_sizes_nonnegative ... ok
-test symbolic::tests::symbolic_factorize_kahip_produces_valid_perm ... ok
 test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
+test symbolic::tests::autorace_shared_mc64_selection_matches_independent_arms ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 510 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 3.68s
+test result: ok. 510 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 3.76s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-20-02.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-20-03.md)
 
 Corpus not linked in this container; the bench does not exercise the LU.
 KKT summary: 2 matrices (1 dense-eligible n <= 1000, 1 skipped n > 1000, 0 parse-skipped)
   Inertia match: 1/1 (100.0%)
   Residual pass: 1/1 (100.0%)
   Worst residual: 1.14e-15 (densecol_kkt_300_0000)
+
+--- Sparse solver validation ---
 Sparse solver: 2/2 total
   Inertia match vs MUMPS: 2/2 (100.0%)
   Residual pass: 2/2 (100.0%)
   Worst residual: 1.26e-16 (densecol_kkt_300_0000)
-Identical to 2026-12-20-01.
+Identical to 2026-12-20-02.
 
 ```
 
 ## Recent Decisions
-of the 2026-11-12 packing decision, not a requirement. The pool's
-`reserve` reuse let a block keep a larger buffer's capacity, which no
-schedule-free bound could cover. The parallel bound is loose (1.7× on AMF,
-3.0× on AMD), so refusing on it would reject jobs that fit. Falling back
-to the bit-exact sequential driver costs only time.
-
-**Evidence.** `dev/research/issue-249-memory-gap.md` and journal
-2026-11-24-03. Primal2, sequential: AMF predicted 4.92 vs measured
-4.86 GB (old 3.53); AMD 8.58 vs 8.56 (old 8.30). AMF parallel, 4
-threads: 7.63 → 5.89 GB, wall 69 → 60 s. `tests/issue249_memory_model.rs`: the prediction bounds the
-measured heap peak on grids and a KKT, within 1.03–1.08× sequential and
-1.20–1.25× parallel. Stored terms equal the factors' real buffer lengths.
-`peak_contrib_bytes` keeps its classic square meaning (tried-and-rejected
-2026-11-12).
-
-## 2026-12-19-02: a one-worker pool runs the sequential drivers; the solve gate constant stays at 64 (pounce#965)
-
-- **One worker.** When a `Solver`'s pool has one worker, requested or
-  derived, the factorization and the refined solve run their sequential
-  drivers inside `pool.install`. Factors and solutions are bit-identical.
-  Evidence: 479 vs 433 ms and 24 vs 19 ms for the parallel driver on one
-  worker against the sequential one (journal 2026-12-19-01). `install` is
-  kept so that the scaling sweeps see one worker when the caller is itself
-  inside a larger rayon pool. `ran_sequential_for_budget` stays `false`
-  there, since the budget is not the reason.
 - **Solve gate.** The tree-parallel solve no longer takes a shared lock per
   front, which is what `MIN_COST_PER_FRONT = 64` was calibrated against. The
   constant is left alone because the only new timings come from a heavily
   loaded machine. They suggest it is too high
   (`dev/research/issue-175-cb-solve-gate-overhead.md`, addendum).
 
+## 2026-12-20 — A second Markowitz rule, `LuPivoting::MarkowitzSuhl`, with no pivot-order contract (issue #232)
+
+**Decision.** `LuPivoting` gains `MarkowitzSuhl`: the same threshold test,
+cost, search budget, zero tolerance, singular handling and `SparseLu`
+output as `Markowitz`, organised as Suhl and Suhl (1990) do for LP bases
+(count-only triangular peel on the input, then a kernel searched through
+count linked lists). Its pivot order is explicitly not a compatibility
+promise and may change between releases. `Markowitz` stays the default
+and keeps its 0.22 order (2026-11-13 entry, pounce). Both share
+`assemble_into`, so the in-place refactor equals a fresh factor under
+either rule. `LuPivoting::is_markowitz()` is the dispatch test.
+
+**Why.** The 0.22 order ties `Markowitz` to a lazy count heap and per-entry
+list mutation; the gap to HiGHS `HFactor::build` was spread over every
+phase of that layout (~43M vs 15.9M Ir per factorization on
+piperout-d27). discopt's simplex needs refactorization speed, not that
+order. Decided with the maintainer; the alternative, changing
+`Markowitz` itself, would break pounce's contract.
+
+**Evidence.** piperout-d27 in place median 4.22 -> 2.70 ms (HiGHS
+2.14-2.43 in the same window); QPLIB_1157 8.14 -> 4.40 ms (HiGHS 3.79),
+fill 51,254 -> 40,224; fill lower on all 40 synthetic bases (geomean
+0.989). tests/lu_markowitz_suhl.rs; tests/lu_refactor_inplace.rs under
+both rules; golden test unchanged. Journal 2026-12-20-01.
+
 ## Recent Tried-and-Rejected
-  when the heaps are built. Correct: digests identical on piperout-d27
-  (31399b05c1410d43) and three synthetic seeds. Not faster: callgrind
-  863M -> 902M Ir (5 reps), in-place min 4.94 -> 5.15 ms, fresh 6.00 ->
-  6.10 ms (interleaved, 6 x 200 reps). The motivating count (561k column
-  entries "scanned" by the gather's position search) summed full column
-  lengths; the search stops at the match and reads contiguous memory, so
-  it was a few percent of the peel, less than the flushes, the extra
-  `row_val0` array and the per-step checks cost. Diff kept out of tree.
-
-## 2026-12-20 — issue #232: flat U buffer inside the Markowitz elimination
-
-- **Writing U rows back to back in one buffer during the elimination**, then
-  remapping/sorting/gathering stats sequentially and copying each row into a
   recycled `Vec` once. Digests identical (piperout-d27, 3 seeds, 40-seed
   sweep). Not faster: callgrind 690.0M -> 710.4M Ir (the extra copy);
   piperout-d27 interleaved 12 x 150: in-place median 3.89 -> 3.96 ms, min
@@ -160,6 +149,19 @@ measured heap peak on grids and a KKT, within 1.03–1.08× sequential and
   buffers are touched once either way; the gain from sequential remap did
   not cover the copy. A real gain here needs `SparseLu` itself to store U
   flat (FT update, solves), not a staging buffer.
+
+## 2026-12-20: ordered-map walk for the Markowitz column search (issue #232)
+
+- Replaced the per-count heaps with a `BTreeMap<key, copies>` walked in
+  key order, so live candidates are read in place instead of popped and
+  re-pushed; stale keys met by the walk are removed after it. Pivots stay
+  exact: piperout-d27 digest 31399b05c1410d43 and the 40-seed sweep
+  unchanged.
+- Slower: piperout-d27 interleaved 6 x 200, in place median 4.32 -> 6.11 ms,
+  min 3.65 -> 5.37; fresh median 6.63 -> 8.42. callgrind 690M -> 911M Ir
+  (5 reps). B-tree search and node inserts cost ~300 Ir per elimination
+  push, more than the pops they replace. An exact in-place walk needs a
+  structure whose insert is as cheap as a 4-ary heap push.
 
 ## Source Files
 ```
@@ -190,6 +192,7 @@ src/lu/dense_matrix.rs
 src/lu/dense_solve.rs
 src/lu/dense_update.rs
 src/lu/markowitz.rs
+src/lu/markowitz_suhl.rs
 src/lu/mod.rs
 src/lu/scaling.rs
 src/lu/sparse_factor.rs
@@ -310,6 +313,7 @@ tests/lu_ft_widebump.rs
 tests/lu_hyper_sparse.rs
 tests/lu_markowitz.rs
 tests/lu_markowitz_golden.rs
+tests/lu_markowitz_suhl.rs
 tests/lu_real_bases.rs
 tests/lu_refactor_inplace.rs
 tests/lu_scaling.rs
@@ -344,7 +348,5 @@ tests/stress_tests.rs
 tests/symbolic_profiler.rs
 tests/task_plan_parity.rs
 tests/threshold_consistency.rs
-tests/tiny_fast_path.rs
-tests/wide_star/mod.rs
-tests/wide_tree_memory.rs
-```
+
+(truncated from 354 lines to 350 line budget)
