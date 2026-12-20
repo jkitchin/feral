@@ -1,6 +1,6 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-20T16:48:44Z
+Generated: 2026-12-20T17:50:50Z
 
 ## Latest Session
 File: dev/sessions/2026-12-20-03.md
@@ -48,20 +48,22 @@ Sparse: inertia vs MUMPS 2/2, residual 2/2, worst 1.26e-16
 - None. (`!(v < INFINITY)` replaced by `!v.is_finite()` for clippy; same
   behaviour.)
 
-## Next Session Should
-- Assembly sums of finite scaled entries can still overflow in principle;
-  the dense finiteness invariant is still checked only in debug builds.
-  No case is known; a probe would be the first step.
-- Run the full-corpus benchmark on a machine that has the corpus.
+## Follow-up 2: overflow inside the arithmetic (user request)
+- New error `FeralError::NumericalOverflow` (API addition; `FeralError` is
+  not `#[non_exhaustive]`, so an exhaustive `match` downstream must add an
+  arm).
+- Inputs: `Identity` now scans the matrix values too (other strategies
+  were already covered by the D·A·D check); every solve entry point
+  refuses a non-finite right-hand side (`InvalidInput`).
 ```
 
 ## Git Status
 ```
+73c8f18 fix(numeric): overflow inside factorization or solve is an error (#262)
+7bd4b2e session: 2026-12-20-03 follow-up (scaled-matrix finiteness check)
+cd7148f fix(scaling): refuse a non-finite scaled matrix in release builds (#262)
 c9759f6 session: 2026-12-20-03 checkpoint (#262 MC64 reuse overflow)
 76b8304 fix(scaling): reject a reused MC64 scaling that overflows (#262)
-cfbf9b3 Update README.md
-9aa2c19 Merge pull request #261 from jkitchin/claude/release-0.26.1
-f0c10f6 session: 2026-12-20-02 checkpoint (parallel solve hardening) What: the session checkpoint, the journal and the refreshed context.md.
 ```
 
 ## Test Status
@@ -81,10 +83,10 @@ test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
 test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
-test scaling::infnorm::tests::chunked_sweep_matches_serial_bitwise_issue_237 ... ok
+test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 
-test result: ok. 512 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.36s
+test result: ok. 513 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 5.04s
 
 ```
 
@@ -102,29 +104,6 @@ Sparse: inertia vs MUMPS 2/2, residual 2/2, worst 1.26e-16
 ```
 
 ## Recent Decisions
-2026-11-12).
-
-## 2026-12-19-02: a one-worker pool runs the sequential drivers; the solve gate constant stays at 64 (pounce#965)
-
-- **One worker.** When a `Solver`'s pool has one worker, requested or
-  derived, the factorization and the refined solve run their sequential
-  drivers inside `pool.install`. Factors and solutions are bit-identical.
-  Evidence: 479 vs 433 ms and 24 vs 19 ms for the parallel driver on one
-  worker against the sequential one (journal 2026-12-19-01). `install` is
-  kept so that the scaling sweeps see one worker when the caller is itself
-  inside a larger rayon pool. `ran_sequential_for_budget` stays `false`
-  there, since the budget is not the reason.
-- **Solve gate.** The tree-parallel solve no longer takes a shared lock per
-  front, which is what `MIN_COST_PER_FRONT = 64` was calibrated against. The
-  constant is left alone because the only new timings come from a heavily
-  loaded machine. They suggest it is too high
-  (`dev/research/issue-175-cb-solve-gate-overhead.md`, addendum).
-
-## 2026-12-20: refuse a non-finite scaled matrix (#262)
-
-- `compute_scaling_with_cache` returns `InvalidInput` when a non-Identity
-  scaling has a zero or non-finite factor, or makes an entry of `D·A·D`
-  non-finite. A refusal, not a silent fallback to identity scaling: the
   caller supplied or triggered the bad scaling and should know, and the
   dense kernels' finiteness invariant already panics on it in debug builds.
   No matrix in the test suite trips it (1104 passed). Cost about 1% of
@@ -132,6 +111,29 @@ Sparse: inertia vs MUMPS 2/2, residual 2/2, worst 1.26e-16
 - The MC64 reuse check (`mc64_value_bound_passes`) rejects a non-finite
   scaled entry first, so a stale cache recomputes MC64 rather than
   erroring.
+
+## 2026-12-20: overflow during factorization or solve is a `NumericalOverflow` error (#262)
+
+- New variant `FeralError::NumericalOverflow(String)`, distinct from
+  `InvalidInput`: the input was finite and feral's own arithmetic left the
+  double range. A caller can react differently (rescale, regularize) than to
+  bad input. Accepted cost: `FeralError` is not `#[non_exhaustive]`, so
+  exhaustive matches downstream break; the crate is pre-1.0.
+- Checks at three layers, each a vectorized exponent scan:
+  1. each frontal matrix before its pivot search (replaces a `debug_assert`
+     whose invariant, "fronts are finite by construction", was false: finite
+     assembly sums overflow). Early refusal also keeps `inf` out of the pivot
+     search, which looped on `inf` column maxima before (dtoc2, 2026-05-17);
+  2. the stored factor after the driver returns (overflow inside a front's
+     own elimination; one check in `Solver::factor_impl` covers every
+     driver), and LU's L/U;
+  3. right-hand side on entry and solution on exit of every public solve.
+- A refusal, not a silent fallback (e.g. retrying with a rescaling): under
+  `Identity` the caller asked for no scaling, and under the rescaling
+  strategies no case is known to reach the checks. The error message names
+  the fix.
+- Solve outputs: an exact solution beyond the double range has no correct
+  representable answer, so an error is right even then.
 
 ## Recent Tried-and-Rejected
   old `clear()+reserve(len)` reuse, a block's capacity is
@@ -271,7 +273,9 @@ tests/issue246_interrupt_threads.rs
 tests/issue249_memory_model.rs
 tests/issue257_interrupt_during_mc64_retry.rs
 tests/issue257_numeric_interrupt.rs
+tests/issue262_dense_lu_schur_overflow.rs
 tests/issue262_mc64_reuse_overflow.rs
+tests/issue262_nonfinite_factor_solve.rs
 tests/issue262_scaled_matrix_finite.rs
 tests/issue52_stats.rs
 tests/issue64_arrow_ordering.rs

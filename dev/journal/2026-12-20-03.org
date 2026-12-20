@@ -46,3 +46,40 @@
   an upper bound since it includes cloning the vector.
 - Remaining: assembly sums of finite scaled entries can still overflow in
   principle; not checked in release.
+
+* Final layer: overflow inside the arithmetic itself :correctness:overflow:
+- User asked to fix the remaining gap "as robustly and thoroughly as you can".
+- Probe (release): s*[[1,0,1],[0,1,1],[1,1,-1]], s=1e308, Identity:
+  =Success=, D3=-inf, x=[0.5,0.5,0] (exact [0.25]*3). Auto/InfNorm/MC64
+  correct. Two probe bugs of my own on the way, both rhs overflows
+  (2.0*1e308, then s*199/4 evaluated left to right); the new rhs check
+  would have refused both.
+- Hang check: dense random +-1.7e308, n=10..600, Identity: no hang (<20 ms),
+  but n<=200 =Success= with 10-220 non-finite factor entries and inertia
+  (1,n-1,0); n=600 =InvalidInput= from the 2x2 classifier.
+- Other public entries probed: dense =solve= Ok([1,inf]) and Ok(NaN) for NaN
+  rhs; LU ftran/btran Ok with inf/NaN (dense ftran turned exact x1=1 into
+  NaN); LU factor of an overflowing basis Ok, then ftran =SingularBasis=.
+- Fix in three layers (decisions.md 2026-12-20). The front check replaced
+  the =debug_assert= in the in-place kernel: in a debug build the Schur
+  overflow test panicked there before the change.
+- Tests: tests/issue262_nonfinite_factor_solve.rs (8),
+  tests/issue262_dense_lu_schur_overflow.rs (7), unit test for the dense
+  factor check. Baseline with only the error variant: 5 of 7 and 7 of 8
+  fail; the 2+1 passing are correctness controls.
+
+* Overhead of the arithmetic checks :performance:overflow:
+- Interleaved end-to-end A/B, base worktree at cfbf9b3 vs new, markers
+  verified (has_262_marker false/true), 6 rounds: lap3_20 factor
+  40.2+-1.7 vs 44.7+-2.9 ms (+11%), kkt_banded_150 32.1+-1.9 vs 35.6+-2.7
+  (+11%); lap2_300 and an LU m=3000 basis within noise.
+- Attribution via toggles, 10 rounds x 20 reps: too noisy to split
+  (sd 4-9 ms); all-on vs all-off +5.3% and +8.2%.
+- Direct timing with Instant inside each check (instrumentation removed
+  afterwards; grep for ZZ_ empty): front check 2.8-3.8%, factor scan
+  1.4-5.6%, D.A.D 0-0.5%; total 4.3-9.9% of factor time on lap2_300,
+  lap3_20, lap3_30, kkt_banded_150. A real regression, recorded in the
+  session file. Not optimized this session; the fused per-front scan is
+  the next step.
+- An LU m=20000 random basis in the first harness ran >10 min: cubic
+  fill-in, base and new matched at m<=4000, so not a hang.
