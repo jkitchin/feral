@@ -1,6 +1,6 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-20T16:40:43Z
+Generated: 2026-12-20T16:48:44Z
 
 ## Latest Session
 File: dev/sessions/2026-12-20-03.md
@@ -23,6 +23,12 @@ solution.
 - Two unit tests in `value_bound.rs`: the finiteness condition as the lone
   trigger, and a NaN scaled entry.
 - `cargo test --release`: 1099 passed, 0 failed. fmt and clippy clean.
+- Follow-up (user request): `compute_scaling_with_cache` refuses any
+  non-Identity scaling with a zero or non-finite factor, or a non-finite
+  entry of `D·A·D` (`InvalidInput`). Closes the `External` hole found by
+  probing. `tests/issue262_scaled_matrix_finite.rs`: 4 failed before, 5 pass
+  after. Full suite 1104 passed, 0 failed. Cost about 1% of factor time on a
+  n = 250,000 Laplacian (2.55 vs 268.6 ms).
 
 ## Benchmark Results
 The full corpus is not present in this container
@@ -35,30 +41,27 @@ Sparse: inertia vs MUMPS 2/2, residual 2/2, worst 1.26e-16
 ```
 
 ## Decisions Made
-- None architectural.
+- A non-finite scaled matrix is refused with `InvalidInput`, not silently
+  replaced by identity scaling (appended to `dev/decisions.md`).
 
 ## Abandoned Approaches
 - None. (`!(v < INFINITY)` replaced by `!v.is_finite()` for clippy; same
   behaviour.)
 
 ## Next Session Should
-- Fix the same class on `ScalingStrategy::External`: only the length is
-  checked. Probed in release: `External([1, 1e160])` on diag(1, -1000) gives
-  `Success` with x = [0, -0] (correct [0, -1e-3]); `External([1, NaN])` gives
-  `Success` with x = [NaN, NaN].
-- Consider a release-mode finiteness check on the scaled matrix in general.
-  The finite-front invariant in `dense/factor.rs` is a `debug_assert`; Step 0
-  of `Solver::factor` scans the input but not `D·A·D`.
+- Assembly sums of finite scaled entries can still overflow in principle;
+  the dense finiteness invariant is still checked only in debug builds.
+  No case is known; a probe would be the first step.
 - Run the full-corpus benchmark on a machine that has the corpus.
 ```
 
 ## Git Status
 ```
+c9759f6 session: 2026-12-20-03 checkpoint (#262 MC64 reuse overflow)
 76b8304 fix(scaling): reject a reused MC64 scaling that overflows (#262)
 cfbf9b3 Update README.md
 9aa2c19 Merge pull request #261 from jkitchin/claude/release-0.26.1
 f0c10f6 session: 2026-12-20-02 checkpoint (parallel solve hardening) What: the session checkpoint, the journal and the refreshed context.md.
-789bc96 solve: hold the parallel solve's shared vector in atomics, check parent order What: `y` in the contribution-block solve is now `[SharedF64]`, an f64 in a relaxed AtomicU64, so `YPtr` and its `unsafe` are gone. `cb_tree_is_ordered` checks that every parent is numbered after its child when the workspace is built; if not, the serial driver runs. Comments in factorize.rs about leftover `local_contribs` slots corrected.
 ```
 
 ## Test Status
@@ -81,7 +84,7 @@ test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
 test scaling::infnorm::tests::chunked_sweep_matches_serial_bitwise_issue_237 ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 
-test result: ok. 512 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.47s
+test result: ok. 512 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.36s
 
 ```
 
@@ -99,19 +102,6 @@ Sparse: inertia vs MUMPS 2/2, residual 2/2, worst 1.26e-16
 ```
 
 ## Recent Decisions
-of the 2026-11-12 packing decision, not a requirement. The pool's
-`reserve` reuse let a block keep a larger buffer's capacity, which no
-schedule-free bound could cover. The parallel bound is loose (1.7× on AMF,
-3.0× on AMD), so refusing on it would reject jobs that fit. Falling back
-to the bit-exact sequential driver costs only time.
-
-**Evidence.** `dev/research/issue-249-memory-gap.md` and journal
-2026-11-24-03. Primal2, sequential: AMF predicted 4.92 vs measured
-4.86 GB (old 3.53); AMD 8.58 vs 8.56 (old 8.30). AMF parallel, 4
-threads: 7.63 → 5.89 GB, wall 69 → 60 s. `tests/issue249_memory_model.rs`: the prediction bounds the
-measured heap peak on grids and a KKT, within 1.03–1.08× sequential and
-1.20–1.25× parallel. Stored terms equal the factors' real buffer lengths.
-`peak_contrib_bytes` keeps its classic square meaning (tried-and-rejected
 2026-11-12).
 
 ## 2026-12-19-02: a one-worker pool runs the sequential drivers; the solve gate constant stays at 64 (pounce#965)
@@ -129,6 +119,19 @@ measured heap peak on grids and a KKT, within 1.03–1.08× sequential and
   constant is left alone because the only new timings come from a heavily
   loaded machine. They suggest it is too high
   (`dev/research/issue-175-cb-solve-gate-overhead.md`, addendum).
+
+## 2026-12-20: refuse a non-finite scaled matrix (#262)
+
+- `compute_scaling_with_cache` returns `InvalidInput` when a non-Identity
+  scaling has a zero or non-finite factor, or makes an entry of `D·A·D`
+  non-finite. A refusal, not a silent fallback to identity scaling: the
+  caller supplied or triggered the bad scaling and should know, and the
+  dense kernels' finiteness invariant already panics on it in debug builds.
+  No matrix in the test suite trips it (1104 passed). Cost about 1% of
+  factor time on a n = 250,000 2D Laplacian.
+- The MC64 reuse check (`mc64_value_bound_passes`) rejects a non-finite
+  scaled entry first, so a stale cache recomputes MC64 rather than
+  erroring.
 
 ## Recent Tried-and-Rejected
   old `clear()+reserve(len)` reuse, a block's capacity is
@@ -269,6 +272,7 @@ tests/issue249_memory_model.rs
 tests/issue257_interrupt_during_mc64_retry.rs
 tests/issue257_numeric_interrupt.rs
 tests/issue262_mc64_reuse_overflow.rs
+tests/issue262_scaled_matrix_finite.rs
 tests/issue52_stats.rs
 tests/issue64_arrow_ordering.rs
 tests/issue65_mc64_fallback.rs

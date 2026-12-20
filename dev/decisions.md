@@ -8540,3 +8540,16 @@ measured heap peak on grids and a KKT, within 1.03–1.08× sequential and
   constant is left alone because the only new timings come from a heavily
   loaded machine. They suggest it is too high
   (`dev/research/issue-175-cb-solve-gate-overhead.md`, addendum).
+
+## 2026-12-20: refuse a non-finite scaled matrix (#262)
+
+- `compute_scaling_with_cache` returns `InvalidInput` when a non-Identity
+  scaling has a zero or non-finite factor, or makes an entry of `D·A·D`
+  non-finite. A refusal, not a silent fallback to identity scaling: the
+  caller supplied or triggered the bad scaling and should know, and the
+  dense kernels' finiteness invariant already panics on it in debug builds.
+  No matrix in the test suite trips it (1104 passed). Cost about 1% of
+  factor time on a n = 250,000 2D Laplacian.
+- The MC64 reuse check (`mc64_value_bound_passes`) rejects a non-finite
+  scaled entry first, so a stale cache recomputes MC64 rather than
+  erroring.

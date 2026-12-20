@@ -30,3 +30,19 @@
 - Root of the class: the finite-front invariant in =dense/factor.rs= is a
   =debug_assert=. Input is scanned for non-finite values (Step 0 in
   =Solver::factor=), but the scaled matrix is not. Left for a follow-up.
+
+* Follow-up: release-mode finiteness check on D*A*D :scaling:correctness:
+- User asked to fix the External route and add the general check.
+- =compute_scaling_with_cache= now validates every non-Identity result:
+  each factor finite and nonzero, each stored D*A*D entry finite, else
+  =InvalidInput= naming the strategy and the entry. Every factor path goes
+  through it, so the cache, fresh MC64, InfNorm, Auto and External are all
+  covered. A refusal, not a fallback to identity: the dense invariant
+  already panics in debug, and no test-suite matrix trips it.
+- tests/issue262_scaled_matrix_finite.rs: 4 failed before (all returned
+  Success), 5 pass after. Full suite 1104 passed, 0 failed.
+- Cost, n=250,000 2D Laplacian, nnz=749,000, 6 timed runs, load 2.1:
+  scaling+check 2.55 +- 0.13 ms vs factor 268.6 +- 27.7 ms (0.95%),
+  an upper bound since it includes cloning the vector.
+- Remaining: assembly sums of finite scaled entries can still overflow in
+  principle; not checked in release.
