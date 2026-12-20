@@ -174,3 +174,25 @@ ranges, 14 factorizations): setup 4.4M, heap structs 4.0M (heap pop line
 alone 2.9M, ~233 Ir per pop), gather 3.9M, search loop 3.2M, update loop
 2.7M, list helpers 2.4M, U/L output 2.0M, heap build 1.0M, stacks 1.0M.
 Heap + search together ~8M of ~31M in markowitz.rs.
+
+* 19:40 :issue-232:discopt:refactor-policy:
+Filed jkitchin/discopt#2705: discopt refactors on a fixed 48 updates
+(dual loop has no other trigger besides FT failure); HiGHS uses a cost
+clock (min 50, max 5000). discopt#1008's 100/200/500 sweep could not run
+past 64 updates: discopt's LinSolver::params() keeps
+LuParams::default(), whose max_updates is 64 (src/lu/mod.rs). Its
+"arms identical above ~100" and 776 FT-fail refactors fit feral's
+UpdateBudget cause, not update degradation. Not measured here.
+
+* 19:45 :issue-232:highs:architecture:
+Per-factorization Ir, feral vs HiGHS on piperout-d27: total ~43M
+(markowitz_into incl. post) vs 15.9M. The gap is spread, about 2-3x in
+each phase: triangular peel + setup ~20M vs buildSimple 10.0M; kernel
+heap/search ~8M vs buildKernel 2.7M; post ~8M vs buildFinish 3.3M. No
+single hot spot; the overhead is representational (back-pointer lists
+mutated per removal, lazy count heap required by the 0.22 pivot-order
+contract, Vec-per-row U). Parity likely needs a HiGHS-style layout
+(count-only triangular pass on static arrays, kernel-only active matrix
+with count linked lists, flat U). The linked-list search cannot
+reproduce the 0.22 heap multiset, so it needs a separate pivot rule or a
+change to decisions.md 2026-11-13 (pounce contract).
