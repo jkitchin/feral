@@ -51,6 +51,18 @@ All notable changes to FERAL will be documented in this file.
   `HFactor::build` on the same machine and basis: 2.10 ms median,
   2.06 ms min, so about 1.8-2.0x remains.
 
+## [0.26.1] - 2026-12-20
+
+A patch release: faster parallel factorization and solves, and a per-`Solver`
+thread count. The API only gains methods, and results are bit-identical to
+0.26.0. The six ordering crates did not change and stay at their current
+versions.
+
+On three real multiconductor OPF networks (pounce#965, reporter's runs, Apple
+M4 Max, one run per setting), total POUNCE solve time at 16 threads fell
+81.0 → 41.4 s, 102.2 → 50.0 s and 274.2 → 138.7 s. With 0.26.0, 16 threads was
+slower than 2; now 8 and 16 are the fastest settings.
+
 ### Changed - no global lock per supernode in the parallel factorization or solve (pounce#965)
 
 - **The problem.** Contribution blocks and node factors sat in two vectors
@@ -75,6 +87,18 @@ All notable changes to FERAL will be documented in this file.
   parallel path (`MIN_COST_PER_FRONT`) is unchanged, so factors averaging
   under 64 work units per front still solve serially.
 - In the parallel telemetry, `node_factors_wait_ns` is now always 0.
+
+### Fixed - undefined behaviour reachable in the parallel solve
+
+- Parallel tasks each held a `&mut` slice over the whole solution vector.
+  The entries they touched did not race, but overlapping `&mut` slices break
+  Rust's aliasing rules. 0.26.0 does this too. The vector is now held in
+  relaxed atomics, with no measurable change in solve time.
+- `SparseFactors` has public fields, so safe code could give a front a parent
+  numbered before it, or make two fronts eliminate one row, and the parallel
+  solve could then race or read out of bounds. The parent order is now
+  checked, with the serial solve as the fallback, and a shared row gives a
+  wrong answer instead of a race. Factors built by FERAL were not affected.
 
 ### Added - per-`Solver` thread count (pounce#965)
 

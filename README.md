@@ -9,6 +9,7 @@
 [![codecov](https://codecov.io/gh/jkitchin/feral/branch/main/graph/badge.svg)](https://codecov.io/gh/jkitchin/feral)
 [![crates.io](https://img.shields.io/crates/v/feral.svg)](https://crates.io/crates/feral)
 [![PyPI](https://img.shields.io/pypi/v/feral-solver.svg)](https://pypi.org/project/feral-solver/)
+[![PyPI Downloads](https://static.pepy.tech/personalized-badge/feral-solver?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/feral-solver)
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.20162687-blue.svg)](https://doi.org/10.5281/zenodo.20162687)
 
 Feral is a pure-Rust sparse symmetric indefinite linear solver with certified inertia counts for use in interior-point optimization algorithms.
@@ -25,7 +26,7 @@ optimization. It is published on
 **full ~183k-matrix KKT corpus** with no n-size filter (matrices up to
 n ≈ 5×10⁵, ~14k above n = 500 and ~10k above n = 1000; residuals at
 machine precision on the well-conditioned majority), and passes
-**1389 tests, 0 failed** (`cargo test --workspace --release`, 27 ignored).
+**1396 tests, 0 failed** (`cargo test --workspace --release`, 27 ignored).
 
 Inertia correctness is validated against a multi-source consensus oracle —
 feral + canonical Fortran **MUMPS 5.8.2** + **SPRAL/SSIDS** — via
