@@ -4,6 +4,18 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+## [0.26.1] - 2026-12-20
+
+A patch release: faster parallel factorization and solves, and a per-`Solver`
+thread count. The API only gains methods, and results are bit-identical to
+0.26.0. The six ordering crates did not change and stay at their current
+versions.
+
+On three real multiconductor OPF networks (pounce#965, reporter's runs, Apple
+M4 Max, one run per setting), total POUNCE solve time at 16 threads fell
+81.0 → 41.4 s, 102.2 → 50.0 s and 274.2 → 138.7 s. With 0.26.0, 16 threads was
+slower than 2; now 8 and 16 are the fastest settings.
+
 ### Changed - no global lock per supernode in the parallel factorization or solve (pounce#965)
 
 - **The problem.** Contribution blocks and node factors sat in two vectors
