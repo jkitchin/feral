@@ -114,7 +114,10 @@ impl<T: Copy + Default> Lists<T> {
     }
 
     /// Make these the lists [`Self::with_capacities`] would build, reusing
-    /// the buffers (issue #232: in-place refactorization).
+    /// the buffers (issue #232: in-place refactorization). The elimination
+    /// builds its lists with [`Self::reset_full`]; this is the oracle the
+    /// tests compare that against.
+    #[cfg(test)]
     fn reset(&mut self, caps: &[usize]) {
         self.start.clear();
         let mut total = 0usize;
@@ -130,12 +133,14 @@ impl<T: Copy + Default> Lists<T> {
         self.data.resize(total, T::default());
     }
 
-    /// Full lists `0..caps.len()`, list `j` holding `caps[j]` entries taken
-    /// in order from `items`, which yields them list after list. The
-    /// buffer is written once instead of zero-filled and then pushed into
-    /// (issue #232). Same result as [`Self::reset`] followed by a `push` of
-    /// each item into its list.
-    fn reset_filled(&mut self, caps: &[usize], items: impl Iterator<Item = T>) {
+    /// Lists `0..caps.len()` laid out back to back, list `j` already
+    /// holding `caps[j]` entries, with `data` left empty: the caller writes
+    /// the entries itself, list after list (`data.extend`), or sizes `data`
+    /// and writes them in place. Either way each entry is written once,
+    /// instead of zero-filled by [`Self::reset`] and written again by a
+    /// `push` (issue #232). The result equals [`Self::reset`] followed by a
+    /// `push` of each entry into its list.
+    fn reset_full(&mut self, caps: &[usize]) -> usize {
         self.start.clear();
         let mut total = 0usize;
         for &c in caps {
@@ -147,8 +152,7 @@ impl<T: Copy + Default> Lists<T> {
         self.cap.clear();
         self.cap.extend_from_slice(caps);
         self.data.clear();
-        self.data.extend(items);
-        debug_assert_eq!(self.data.len(), total);
+        total
     }
 
     #[inline]
@@ -552,37 +556,34 @@ pub(super) fn markowitz_factor(
             }
         }
     }
-    // Column lists are laid out in input order, so they are a straight copy.
-    // Row lists are filled in the same order, so an entry's slot in its row's
-    // list is that row's running count (`rfill`).
+    // One pass builds both sides. Column lists are laid out in input order,
+    // so they are a straight copy. Row lists are filled in the same order, so
+    // an entry's slot in its row's list is that row's running count
+    // (`rfill`), and the row record lands at `start + slot`: one scatter
+    // pass, the same lists `reset` + `push` would build (issue #232).
     refill(&mut rfill, m, 0);
-    let nz = a.col_ptr[0]..a.col_ptr[m];
-    cols.reset_filled(
-        &ccnt,
-        a.row_idx[nz.clone()]
-            .iter()
-            .zip(a.values[nz].iter())
-            .filter(|&(_, &v)| v != 0.0)
-            .map(|(&i, &v)| {
-                let rslot = rfill[i];
-                rfill[i] += 1;
-                CEnt {
-                    row: i as u32,
-                    rslot,
-                    val: v,
-                }
-            }),
-    );
-    row_cols.reset(&rcnt);
+    let cols_total = cols.reset_full(&ccnt);
+    cols.data.reserve(cols_total);
+    let rows_total = row_cols.reset_full(&rcnt);
+    row_cols.data.resize(rows_total, (0, 0));
     for j in 0..m {
         let mut pos = 0u32;
         for idx in a.col_ptr[j]..a.col_ptr[j + 1] {
-            if a.values[idx] != 0.0 {
-                row_cols.push(a.row_idx[idx], (j as u32, pos));
+            let (i, v) = (a.row_idx[idx], a.values[idx]);
+            if v != 0.0 {
+                let rslot = rfill[i];
+                rfill[i] += 1;
+                row_cols.data[row_cols.start[i] + rslot as usize] = (j as u32, pos);
+                cols.data.push(CEnt {
+                    row: i as u32,
+                    rslot,
+                    val: v,
+                });
                 pos += 1;
             }
         }
     }
+    debug_assert_eq!(cols.data.len(), cols_total);
     refill(&mut alive_r, m, true);
     refill(&mut alive_c, m, true);
 
@@ -1137,11 +1138,12 @@ mod tests {
     /// `Lists` must behave exactly like `Vec<Vec<T>>` under the operations the
     /// elimination uses — element order included, since the pivot search's
     /// tie-breaks read it. The oracle is `std`'s `Vec`.
-    /// `reset_filled` must leave exactly the state `reset` plus one `push`
+    /// `reset_full` plus the entries written in order must leave exactly the
+    /// state `reset` plus one `push`
     /// per item leaves (every field, so every later operation agrees too),
     /// including over a buffer that held something else before.
     #[test]
-    fn lists_reset_filled_equals_reset_then_push() {
+    fn lists_reset_full_equals_reset_then_push() {
         let caps = [0usize, 3, 1, 0, 2, 5, 0];
         let items: Vec<(usize, f64)> = (0..caps.iter().sum::<usize>())
             .map(|k| (k * 7 % 5, k as f64 - 2.5))
@@ -1159,7 +1161,8 @@ mod tests {
         }
         let mut filled: Lists<(usize, f64)> = Lists::with_capacities(&[1, 6, 2]);
         filled.push(0, (3, 3.0));
-        filled.reset_filled(&caps, items.iter().copied());
+        filled.reset_full(&caps);
+        filled.data.extend(items.iter().copied());
         assert_eq!(filled.start, pushed.start);
         assert_eq!(filled.len, pushed.len);
         assert_eq!(filled.cap, pushed.cap);

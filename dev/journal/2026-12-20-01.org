@@ -98,3 +98,15 @@ in place median 4.38 -> 3.92 / 4.93 -> 4.26 ms, min 4.17 -> 3.65 /
 cache misses reading whole columns, not instructions. This also explains
 the rejected deferred-removal attempt: it removed the same search but
 added flush passes over the same columns.
+
+* 16:20 :issue-232:setup:cache:
+callgrind --cache-sim per line (addr2line attribution): setup's two row
+scatters (rfill increments in the column copy, then row_cols.push through
+three header arrays) were ~40% of the elimination's simulated D1 misses;
+the gather ~20%. Merged into one pass: row records written at
+start[i] + rfill[i] directly (Lists::reset_full replaces reset_filled;
+reset now test-only as the oracle). Digests identical (piperout-d27, 3
+seeds, 40-seed sweep). Ir 729.3M -> 707.1M. Wall clock flat: in place
+median 3.94 -> 3.90 and 4.22 -> 3.98 ms, min 3.62 -> 3.57 / 3.68 ->
+3.69. Simulated L1 misses that hit L2 are cheap on this VM; the
+simulator overstates them.
