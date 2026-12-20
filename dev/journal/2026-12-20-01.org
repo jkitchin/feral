@@ -58,3 +58,10 @@ identical. callgrind 852.6M -> 832.9M Ir. Wall clock is at the noise
 floor here: two interleaved runs gave in-place min 4.99 -> 5.42 ms and
 then 4.97 -> 4.69 ms (10 x 150), so this VM's run-to-run noise on the
 min is about +-0.3 ms; Ir is the evidence for changes this size.
+
+* 14:45 :issue-232:benchmark:checkpoint:
+Final interleaved (10 x 150), piperout-d27, in place: base 8e12343
+median 6.25 / min 5.35 ms, branch 5.31 / 4.67; HiGHS HFactor::build
+2.35 / 2.08 in the same window. Fresh median flat (7.84 vs 7.96), min
+6.18 -> 5.65. cargo test --release --workspace: 1393 passed, 0 failed,
+27 ignored. ~2.2x to HiGHS remains; next levers in the session file.
