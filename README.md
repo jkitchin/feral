@@ -9,6 +9,7 @@
 [![codecov](https://codecov.io/gh/jkitchin/feral/branch/main/graph/badge.svg)](https://codecov.io/gh/jkitchin/feral)
 [![crates.io](https://img.shields.io/crates/v/feral.svg)](https://crates.io/crates/feral)
 [![PyPI](https://img.shields.io/pypi/v/feral-solver.svg)](https://pypi.org/project/feral-solver/)
+[![PyPI Downloads](https://static.pepy.tech/personalized-badge/feral-solver?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/feral-solver)
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.20162687-blue.svg)](https://doi.org/10.5281/zenodo.20162687)
 
 Feral is a pure-Rust sparse symmetric indefinite linear solver with certified inertia counts for use in interior-point optimization algorithms.
