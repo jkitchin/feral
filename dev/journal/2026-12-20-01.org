@@ -1,0 +1,32 @@
+#+TITLE: Session 2026-12-20-01 journal
+
+* 13:35 :issue-232:lu:markowitz:benchmark:
+Real piperout-d27 basis100 fetched from discopt commit b155b355
+(docs/dev/data/highs-parity/rootgap/factor_bench/). HiGHS 1.15.1 built
+here (Release, static), issue's hfactor_bench.cpp: HFactor::build median
+2.46 / 2.59 / 2.46 ms (min 2.25-2.33) over three runs. feral HEAD
+(8e12343), examples/lu_markowitz_triangular, 300 reps: fresh median
+6.7 ms, in place 5.3 ms, digest 31399b05c1410d43. Gap on one machine:
+2.2x in place, 2.7x fresh. discopt already calls refactor_markowitz
+(linsolve.rs on its branch), so in-place is the number that matters.
+The VM is noisy (medians move by 20-30% between runs); comparisons below
+use min over interleaved runs.
+
+* 13:45 :issue-232:profile:
+Temporary phase timers (removed before commit), in place, min of 300:
+setup 0.64 ms, singleton peel 1.43, kernel (1542 steps) 1.69,
+post-processing (remap, sort U, assemble) 0.89. Kernel search is 1.5 of
+the kernel's 2.1 ms (timer-inflated): 31 844 heap pops, 22 622 of them
+stale, 9 222 examined. callgrind's memset share (7.6% Ir) is rep stosb
+counted per byte: ~2 MB zeroed per call, not a real hotspot.
+
+* 13:55 :issue-232:heap:
+4-ary min-heap (MinHeap4) replaces BinaryHeap<Reverse<u64>>. Pop sequence
+is determined by the multiset for totally ordered keys, so the search is
+unchanged; digest 31399b05c1410d43 and all three synthetic seeds identical.
+Min of 6 interleaved runs x 200 reps: fresh 6.09 -> 5.83 ms, in place
+5.10 -> 4.77 ms. Instruction count goes UP (callgrind, 5 reps: 749M ->
+863M Ir); the gain is fewer levels / cache misses. Unit test against
+std BinaryHeap as oracle.
+Reverse-order U-row pool push (so pivot k reuses row k's buffer): no
+measurable change (in place 4.77 vs 4.76), reverted.

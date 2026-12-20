@@ -54,8 +54,6 @@
 use super::sparse_matrix::SparseColMatrix;
 use crate::error::FeralError;
 use crate::lu::LuSingularAction;
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 
 /// Raw output of the elimination, in **original** row/column indices. The caller
 /// remaps to pivot positions and assembles the [`SparseLu`](super::SparseLu).
@@ -201,6 +199,102 @@ fn ckey_col(key: u64) -> usize {
     (key & 0xFFFF_FFFF) as usize
 }
 
+/// Min-heap of `u64` keys with four children per node (issue #232).
+///
+/// Replaces `BinaryHeap<Reverse<u64>>` for the column counts. A priority
+/// queue over totally ordered keys pops the same sequence whatever its shape:
+/// equal keys are equal values, so no tie can be broken differently. The
+/// search therefore sees exactly what the binary heap gave it; what changes
+/// is the cost. Four children per node halve the depth, and on the
+/// piperout-d27 basis the search pops ~32k entries (~23k of them stale) per
+/// factorization, which made the binary heap's sift-downs most of the
+/// kernel's search time.
+#[derive(Debug, Clone, Default)]
+struct MinHeap4 {
+    data: Vec<u64>,
+}
+
+impl MinHeap4 {
+    /// Heapify `data` in place, reusing its buffer.
+    fn from_vec(data: Vec<u64>) -> Self {
+        let mut h = Self { data };
+        let n = h.data.len();
+        if n > 1 {
+            let mut i = (n - 2) / 4 + 1;
+            while i > 0 {
+                i -= 1;
+                h.sift_down(i);
+            }
+        }
+        h
+    }
+
+    fn into_vec(self) -> Vec<u64> {
+        self.data
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u64> {
+        self.data.first().copied()
+    }
+
+    #[inline]
+    fn push(&mut self, key: u64) {
+        let mut i = self.data.len();
+        self.data.push(key);
+        while i > 0 {
+            let p = (i - 1) / 4;
+            let pk = self.data[p];
+            if pk <= key {
+                break;
+            }
+            self.data[i] = pk;
+            i = p;
+        }
+        self.data[i] = key;
+    }
+
+    /// Remove the smallest key (no-op on an empty heap).
+    #[inline]
+    fn pop(&mut self) {
+        let Some(last) = self.data.pop() else {
+            return;
+        };
+        if !self.data.is_empty() {
+            self.data[0] = last;
+            self.sift_down(0);
+        }
+    }
+
+    #[inline]
+    fn sift_down(&mut self, mut i: usize) {
+        let n = self.data.len();
+        let key = self.data[i];
+        loop {
+            let c0 = 4 * i + 1;
+            if c0 >= n {
+                break;
+            }
+            let end = (c0 + 4).min(n);
+            let mut best = c0;
+            let mut bk = self.data[c0];
+            for c in c0 + 1..end {
+                let ck = self.data[c];
+                if ck < bk {
+                    best = c;
+                    bk = ck;
+                }
+            }
+            if bk >= key {
+                break;
+            }
+            self.data[i] = bk;
+            i = best;
+        }
+        self.data[i] = key;
+    }
+}
+
 /// How many live rows have each count: the smallest live row count in O(1)
 /// amortised, without a heap (issue #232).
 ///
@@ -278,7 +372,7 @@ pub(super) struct MarkowitzWork {
     col_singletons: Vec<usize>,
     row_singletons: Vec<usize>,
     cheap_log: Vec<u64>,
-    cheap: Vec<Reverse<u64>>,
+    cheap: Vec<u64>,
     row_counts: RowCounts,
     lscat: Vec<f64>,
     lmark: Vec<bool>,
@@ -436,7 +530,7 @@ pub(super) fn markowitz_factor(
     cheap_log.clear();
     cheap_log.extend((0..m).map(|j| ckey(ccnt[j], j)));
     row_counts.reset(&rcnt);
-    let mut cheap: BinaryHeap<Reverse<u64>> = BinaryHeap::from({
+    let mut cheap = MinHeap4::from_vec({
         let mut v = cheap_storage;
         v.clear();
         v
@@ -516,13 +610,8 @@ pub(super) fn markowitz_factor(
         if fast.is_none() && !heaps_built {
             let mut v = std::mem::take(&mut cheap).into_vec();
             v.clear();
-            v.extend(
-                cheap_log
-                    .drain(..)
-                    .filter(|&k| alive_c[ckey_col(k)])
-                    .map(Reverse),
-            );
-            cheap = BinaryHeap::from(v);
+            v.extend(cheap_log.drain(..).filter(|&k| alive_c[ckey_col(k)]));
+            cheap = MinHeap4::from_vec(v);
             heaps_built = true;
         }
 
@@ -539,7 +628,7 @@ pub(super) fn markowitz_factor(
         scanned.clear();
         let mut examined = 0usize;
         while fast.is_none() {
-            let Some(&Reverse(key)) = cheap.peek() else {
+            let Some(key) = cheap.peek() else {
                 break;
             };
             let (c, j) = (ckey_count(key), ckey_col(key));
@@ -592,7 +681,7 @@ pub(super) fn markowitz_factor(
         }
         for &j in scanned.iter() {
             if alive_c[j] {
-                cheap.push(Reverse(ckey(ccnt[j], j)));
+                cheap.push(ckey(ccnt[j], j));
             }
         }
 
@@ -625,7 +714,7 @@ pub(super) fn markowitz_factor(
                                 ccnt[col] += 1;
                                 // Reached only with no fast pivot, so the
                                 // heaps are built.
-                                cheap.push(Reverse(ckey(ccnt[col], col)));
+                                cheap.push(ckey(ccnt[col], col));
                                 row_counts.set(row, rcnt[row]);
                             }
                         }
@@ -773,7 +862,7 @@ pub(super) fn markowitz_factor(
             // in `cheap` too it would be invisible to the general search and
             // reported singular.
             if heaps_built {
-                cheap.push(Reverse(ckey(ccnt[j], j)));
+                cheap.push(ckey(ccnt[j], j));
             } else {
                 cheap_log.push(ckey(ccnt[j], j));
             }
@@ -834,7 +923,46 @@ pub(super) fn markowitz_factor(
 
 #[cfg(test)]
 mod tests {
-    use super::{Lists, RowCounts};
+    use super::{Lists, MinHeap4, RowCounts};
+
+    /// `MinHeap4` must pop exactly the sequence `std`'s `BinaryHeap` pops
+    /// (the oracle), duplicates included, under random pushes, pops and
+    /// rebuilds from a vector: the pivot search's budget depends on it.
+    #[test]
+    fn min_heap4_matches_binary_heap() {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let mut seed: u64 = 0x1234_5678_9ABC_DEF1;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..20 {
+            let init: Vec<u64> = (0..next(200)).map(|_| next(64)).collect();
+            let mut h = MinHeap4::from_vec(init.clone());
+            let mut o: BinaryHeap<Reverse<u64>> = init.into_iter().map(Reverse).collect();
+            for step in 0..3_000 {
+                if next(3) == 0 {
+                    assert_eq!(h.peek(), o.peek().map(|r| r.0), "round {round} step {step}");
+                    h.pop();
+                    o.pop();
+                } else {
+                    let k = next(64);
+                    h.push(k);
+                    o.push(Reverse(k));
+                }
+            }
+            let mut rest = Vec::new();
+            while let Some(k) = h.peek() {
+                rest.push(k);
+                h.pop();
+            }
+            let want: Vec<u64> = std::iter::from_fn(|| o.pop().map(|r| r.0)).collect();
+            assert_eq!(rest, want, "round {round}");
+        }
+    }
 
     /// `RowCounts::min` against a brute-force minimum over the live rows,
     /// under random re-registrations and removals.
