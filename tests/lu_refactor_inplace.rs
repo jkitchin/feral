@@ -10,7 +10,18 @@
 //! workspaces and lazily built `L` row index all hold state that a correct
 //! refill has to discard.
 
-use feral::{FeralError, LuParams, SparseColMatrix, SparseLu};
+use feral::{FeralError, LuParams, LuPivoting, SparseColMatrix, SparseLu};
+
+/// Both Markowitz rules share the in-place path, so every test runs under
+/// each.
+const RULES: [LuPivoting; 2] = [LuPivoting::Markowitz, LuPivoting::MarkowitzSuhl];
+
+fn params_for(rule: LuPivoting) -> LuParams {
+    LuParams {
+        pivoting: rule,
+        ..LuParams::default()
+    }
+}
 
 struct Rng(u64);
 impl Rng {
@@ -166,26 +177,36 @@ fn assert_matches_fresh(reused: &mut SparseLu, a: &SparseColMatrix, params: &LuP
 
 #[test]
 fn refactor_after_updates_matches_fresh_factor() {
-    let params = LuParams::default();
-    for seed in 0..4u64 {
+    for (seed, params) in (0..4u64).flat_map(|s| RULES.map(|r| (s, params_for(r)))) {
         let m = 70 + 9 * seed as usize;
         let mut lu = SparseLu::factor_markowitz(&basis(m, seed), params.clone()).expect("factor");
         churn(&mut lu, 15, seed + 100);
         let b = basis(m, seed + 1000);
         lu.refactor_markowitz(&b, params.clone()).expect("refactor");
-        assert_matches_fresh(&mut lu, &b, &params, &format!("seed {seed}"));
+        assert_matches_fresh(
+            &mut lu,
+            &b,
+            &params,
+            &format!("{:?} seed {seed}", params.pivoting),
+        );
     }
 }
 
 #[test]
 fn refactor_across_dimension_changes_matches_fresh_factor() {
-    let params = LuParams::default();
-    let mut lu = SparseLu::factor_markowitz(&basis(80, 1), params.clone()).expect("factor");
-    for (step_no, &m) in [50usize, 120, 120, 31, 90].iter().enumerate() {
-        churn(&mut lu, 8, step_no as u64);
-        let b = basis(m, 500 + step_no as u64);
-        lu.refactor_markowitz(&b, params.clone()).expect("refactor");
-        assert_matches_fresh(&mut lu, &b, &params, &format!("m -> {m}"));
+    for params in RULES.map(params_for) {
+        let mut lu = SparseLu::factor_markowitz(&basis(80, 1), params.clone()).expect("factor");
+        for (step_no, &m) in [50usize, 120, 120, 31, 90].iter().enumerate() {
+            churn(&mut lu, 8, step_no as u64);
+            let b = basis(m, 500 + step_no as u64);
+            lu.refactor_markowitz(&b, params.clone()).expect("refactor");
+            assert_matches_fresh(
+                &mut lu,
+                &b,
+                &params,
+                &format!("{:?} m -> {m}", params.pivoting),
+            );
+        }
     }
 }
 
@@ -195,56 +216,59 @@ fn refactor_across_dimension_changes_matches_fresh_factor() {
 /// path to mistake for this one's.
 #[test]
 fn refactor_switching_the_reach_route_matches_fresh_factor() {
-    let on = LuParams::default();
-    let off = LuParams {
-        hyper_sparse_max_density: 0.0,
-        ..LuParams::default()
-    };
-    let mut lu = SparseLu::factor_markowitz(&basis(64, 3), on.clone()).expect("factor");
-    churn(&mut lu, 6, 1);
-    let b = basis(64, 4);
-    lu.refactor_markowitz(&b, off.clone()).expect("refactor");
-    assert_matches_fresh(&mut lu, &b, &off, "on -> off");
-    churn(&mut lu, 6, 2);
-    let c = basis(64, 5);
-    lu.refactor_markowitz(&c, on.clone()).expect("refactor");
-    assert_matches_fresh(&mut lu, &c, &on, "off -> on");
+    for rule in RULES {
+        let on = params_for(rule);
+        let off = LuParams {
+            hyper_sparse_max_density: 0.0,
+            ..params_for(rule)
+        };
+        let mut lu = SparseLu::factor_markowitz(&basis(64, 3), on.clone()).expect("factor");
+        churn(&mut lu, 6, 1);
+        let b = basis(64, 4);
+        lu.refactor_markowitz(&b, off.clone()).expect("refactor");
+        assert_matches_fresh(&mut lu, &b, &off, "on -> off");
+        churn(&mut lu, 6, 2);
+        let c = basis(64, 5);
+        lu.refactor_markowitz(&c, on.clone()).expect("refactor");
+        assert_matches_fresh(&mut lu, &c, &on, "off -> on");
+    }
 }
 
 /// A failed refactor leaves the previous factorization usable and unchanged.
 #[test]
 fn failed_refactor_leaves_the_previous_factor_intact() {
-    let params = LuParams::default();
-    let mut lu = SparseLu::factor_markowitz(&basis(60, 9), params.clone()).expect("factor");
-    churn(&mut lu, 7, 3);
-    let mut before = lu.clone();
+    for params in RULES.map(params_for) {
+        let mut lu = SparseLu::factor_markowitz(&basis(60, 9), params.clone()).expect("factor");
+        churn(&mut lu, 7, 3);
+        let mut before = lu.clone();
 
-    // Structurally singular: column 5 empty.
-    let a = basis(60, 10);
-    let mut cols: Vec<Vec<(usize, f64)>> = (0..60)
-        .map(|j| {
-            (a.col_ptr[j]..a.col_ptr[j + 1])
-                .map(|k| (a.row_idx[k], a.values[k]))
-                .collect()
-        })
-        .collect();
-    cols[5].clear();
-    let singular = SparseColMatrix::from_sparse_columns(60, &cols).expect("matrix");
-    assert!(matches!(
-        lu.refactor_markowitz(&singular, params.clone()),
-        Err(FeralError::SingularBasis { .. })
-    ));
+        // Structurally singular: column 5 empty.
+        let a = basis(60, 10);
+        let mut cols: Vec<Vec<(usize, f64)>> = (0..60)
+            .map(|j| {
+                (a.col_ptr[j]..a.col_ptr[j + 1])
+                    .map(|k| (a.row_idx[k], a.values[k]))
+                    .collect()
+            })
+            .collect();
+        cols[5].clear();
+        let singular = SparseColMatrix::from_sparse_columns(60, &cols).expect("matrix");
+        assert!(matches!(
+            lu.refactor_markowitz(&singular, params.clone()),
+            Err(FeralError::SingularBasis { .. })
+        ));
 
-    assert!(
-        fingerprint(&lu) == fingerprint(&before),
-        "state changed on Err"
-    );
-    let (mut r1, mut r2) = (Rng(5), Rng(5));
-    for k in 0..6 {
         assert!(
-            step(&mut lu, &mut r1) == step(&mut before, &mut r2),
-            "step {k} after a failed refactor differs"
+            fingerprint(&lu) == fingerprint(&before),
+            "state changed on Err"
         );
+        let (mut r1, mut r2) = (Rng(5), Rng(5));
+        for k in 0..6 {
+            assert!(
+                step(&mut lu, &mut r1) == step(&mut before, &mut r2),
+                "step {k} after a failed refactor differs"
+            );
+        }
     }
 }
 
@@ -254,25 +278,26 @@ fn failed_refactor_leaves_the_previous_factor_intact() {
 #[test]
 fn symbolic_refactor_entry_point_matches_fresh_factor() {
     use feral::SparseLuSymbolic;
-    let params = LuParams::default();
-    let a = basis(72, 21);
-    let sym = SparseLuSymbolic::analyze(&a).expect("analyze");
-    let mut lu = SparseLu::factor(&a, &sym, params.clone()).expect("factor");
-    churn(&mut lu, 10, 4);
-    let b = basis(72, 22);
-    let sym_b = SparseLuSymbolic::analyze(&b).expect("analyze");
-    lu.refactor(&b, &sym_b).expect("refactor");
-    assert!(lu.used_markowitz());
-    assert_matches_fresh(&mut lu, &b, &params, "refactor(a, symbolic)");
+    for params in RULES.map(params_for) {
+        let a = basis(72, 21);
+        let sym = SparseLuSymbolic::analyze(&a).expect("analyze");
+        let mut lu = SparseLu::factor(&a, &sym, params.clone()).expect("factor");
+        churn(&mut lu, 10, 4);
+        let b = basis(72, 22);
+        let sym_b = SparseLuSymbolic::analyze(&b).expect("analyze");
+        lu.refactor(&b, &sym_b).expect("refactor");
+        assert!(lu.used_markowitz());
+        assert_matches_fresh(&mut lu, &b, &params, "refactor(a, symbolic)");
 
-    // A symbolic of the wrong dimension is still rejected, and leaves `lu` as
-    // it was.
-    let before = fingerprint(&lu);
-    let small = basis(40, 23);
-    let sym_small = SparseLuSymbolic::analyze(&small).expect("analyze");
-    assert!(matches!(
-        lu.refactor(&b, &sym_small),
-        Err(FeralError::DimensionMismatch { .. })
-    ));
-    assert!(fingerprint(&lu) == before);
+        // A symbolic of the wrong dimension is still rejected, and leaves `lu` as
+        // it was.
+        let before = fingerprint(&lu);
+        let small = basis(40, 23);
+        let sym_small = SparseLuSymbolic::analyze(&small).expect("analyze");
+        assert!(matches!(
+            lu.refactor(&b, &sym_small),
+            Err(FeralError::DimensionMismatch { .. })
+        ));
+        assert!(fingerprint(&lu) == before);
+    }
 }

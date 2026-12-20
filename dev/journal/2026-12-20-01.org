@@ -196,3 +196,27 @@ contract, Vec-per-row U). Parity likely needs a HiGHS-style layout
 with count linked lists, flat U). The linked-list search cannot
 reproduce the 0.22 heap multiset, so it needs a separate pivot rule or a
 change to decisions.md 2026-11-13 (pounce contract).
+
+* 20:30 :issue-232:markowitz-suhl:decision:
+User chose a separate pivot rule for discopt, leaving `Markowitz` (and
+pounce) on the 0.22 order. Research note
+dev/research/lu-markowitz-suhl-2026-12-20.md, plan
+dev/plans/lu-markowitz-suhl.md. Implemented LuPivoting::MarkowitzSuhl in
+src/lu/markowitz_suhl.rs: count-only triangular peel on the input (column
+singletons, then row singletons with the threshold test), then a kernel
+renumbered 0..nk with count linked lists for rows and columns. Shares
+assemble_into, so in-place == fresh holds by construction (checked:
+tests/lu_refactor_inplace.rs now runs under both rules).
+Tests (tests/lu_markowitz_suhl.rs, 15): reconstruction, |L| <= 1/u,
+solves vs known x and vs the Markowitz factor, singular column 7 as the
+reference reports, PerturbToEps, cancellation dropped, explicit zeros,
+m = 0/1, routing, scaling, FT updates, real bases (fill <= 1.5x ref).
+One test bug found: a random entering column made the basis singular
+(fresh factor fails too; both rules refuse the update identically).
+cargo test --release --workspace: 1409 passed, 0 failed, 27 ignored.
+piperout-d27, 8 x 200 interleaved: Markowitz in place median 4.22 / min
+3.61 ms, MarkowitzSuhl 2.70 / 2.43, fresh 5.97 -> 3.53. HiGHS same
+window: median 2.14-2.43, min 2.06-2.32. Fill 51,945 -> 51,783.
+callgrind per factorization: markowitz_into 43M -> 28.4M Ir; the new
+elimination 20.5M (stage 1 ~7.5M vs HiGHS buildSimple 10.0M, kernel
+~5.5M vs buildKernel 2.7M), shared post ~8M vs buildFinish 3.3M.

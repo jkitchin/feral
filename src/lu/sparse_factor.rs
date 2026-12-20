@@ -329,7 +329,7 @@ impl SparseLu {
         // the dimension check. The default is `Markowitz` (#171); callers
         // comparing orderings must pin `GilbertPeierls`. `used_markowitz()`
         // reports which rule ran.
-        if params.pivoting == LuPivoting::Markowitz {
+        if params.pivoting.is_markowitz() {
             return Self::factor_markowitz(a, params);
         }
         // Scaling: factor Ã = D_row Π A D_col (pattern is invariant under row
@@ -782,16 +782,32 @@ impl SparseLu {
         };
         let a: &SparseColMatrix = scaled.as_ref().unwrap_or(a);
 
-        let mk = super::markowitz::markowitz_factor(
-            a,
-            params.markowitz_threshold,
-            params.markowitz_max_search,
-            params.zero_pivot_tol,
-            params.on_singular,
-            &mut self.row_pool,
-            self.l_val.len(),
-            &mut self.markowitz_work,
-        )?;
+        // `MarkowitzSuhl` has its own elimination; every other value of
+        // `pivoting` means the 0.22 rule here, as it always has on this entry
+        // point.
+        let mk = if params.pivoting == LuPivoting::MarkowitzSuhl {
+            super::markowitz_suhl::suhl_factor(
+                a,
+                params.markowitz_threshold,
+                params.markowitz_max_search,
+                params.zero_pivot_tol,
+                params.on_singular,
+                &mut self.row_pool,
+                self.l_val.len(),
+                self.markowitz_work.suhl_mut(),
+            )?
+        } else {
+            super::markowitz::markowitz_factor(
+                a,
+                params.markowitz_threshold,
+                params.markowitz_max_search,
+                params.zero_pivot_tol,
+                params.on_singular,
+                &mut self.row_pool,
+                self.l_val.len(),
+                &mut self.markowitz_work,
+            )?
+        };
         if !keep_work {
             self.markowitz_work = super::markowitz::MarkowitzWork::default();
         }

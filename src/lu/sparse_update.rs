@@ -328,7 +328,7 @@ impl SparseLu {
         a: &SparseColMatrix,
         symbolic: &SparseLuSymbolic,
     ) -> Result<(), FeralError> {
-        if self.params.pivoting == super::LuPivoting::Markowitz {
+        if self.params.pivoting.is_markowitz() {
             // The checks `factor` makes before its Markowitz dispatch, in the
             // same order, so both routes report the same error.
             self.params.validate()?;

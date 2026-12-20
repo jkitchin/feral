@@ -519,6 +519,15 @@ pub(super) struct MarkowitzWork {
     scanned: Vec<usize>,
     heap_cnt: Vec<u32>,
     rfill: Vec<u32>,
+    /// Storage for [`super::markowitz_suhl`], kept with the rest so an
+    /// in-place refactor reuses it whichever rule runs.
+    suhl: super::markowitz_suhl::SuhlWork,
+}
+
+impl MarkowitzWork {
+    pub(super) fn suhl_mut(&mut self) -> &mut super::markowitz_suhl::SuhlWork {
+        &mut self.suhl
+    }
 }
 
 /// One entry of the active submatrix's column lists: its row, the slot of
@@ -619,6 +628,7 @@ pub(super) fn markowitz_factor(
         mut scanned,
         mut heap_cnt,
         mut rfill,
+        suhl,
     } = std::mem::take(work);
     let m = a.m;
     // Heap keys and the list records store row and column indices (and
@@ -1135,6 +1145,7 @@ pub(super) fn markowitz_factor(
         scanned,
         heap_cnt,
         rfill,
+        suhl,
     };
 
     Ok(MarkowitzFactor {
