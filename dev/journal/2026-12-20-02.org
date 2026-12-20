@@ -1,0 +1,12 @@
+#+TITLE: Session 2026-12-20-02
+#+DATE: 2026-12-20
+
+* Hardening the parallel solve before 0.26.1 (pounce#965)
+- First version: cells behind a raw pointer, plus a check of every row index
+  on the first parallel solve. It was sound, but the check cost about 11 ms per
+  refined solve at n = 750,000, most of what 14 threads gain. Dropped.
+- Second version: relaxed atomics for the solution vector. No measurable cost,
+  no row check, and no =unsafe= for that vector. Only the parent order
+  still has to be checked.
+- Miri still reports a deallocation inside rayon's scope on some schedules.
+  Plain safe rayon gives the same report.

@@ -1,78 +1,71 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-20T13:31:13Z
+Generated: 2026-12-20T14:30:21Z
 
 ## Latest Session
-File: dev/sessions/2026-12-20-01.md
+File: dev/sessions/2026-12-20-02.md
 ```
-# Session 2026-12-20-01
+# Session 2026-12-20-02
 
 ## Goal
-Prepare feral 0.26.1 so pounce can pick up PR #260 (pounce#965).
+Fix the two review points left open in session 2026-12-20-01 before 0.26.1
+ships.
 
 ## Accomplished
-- Version: feral, feral-python and feral-solver go 0.26.0 -> 0.26.1, with
-  both lockfiles, `CITATION.cff`, the README test count and a dated
-  CHANGELOG section. Ordering crates are unchanged.
-- Independent review of the new `unsafe` solve code, by reading only. No
-  release blocker. Two low-severity points remain open:
-  - `cb_fwd_task` and `cb_bwd_task` each build a `&mut [f64]` over all of
-    `y`. Live tasks overlap, which breaks Rust's aliasing rules, though the
-    elements touched do not race. Already in 0.26.0.
-  - `SparseFactors` has public fields, so safe code that edits a factor
-    (`nelim > nrow`, or a parent numbered before its child) can make the
-    parallel solve read or write out of bounds, or race. The contribution
-    buffer part is new in #260. The crate's own factors should not do this.
-- Tests: `cargo test --workspace --release` gives 1393 passed, 0 failed,
-  27 ignored. The Python crate builds; `cargo publish --dry-run` passes.
+- The solution vector of the parallel solve is held in relaxed atomics
+  (`SharedF64`), so tasks no longer hold overlapping `&mut` slices.
+- The parent order is checked when the solve workspace is built; a bad tree
+  falls back to the serial driver.
+- Three new tests. Three comments in `factorize.rs` corrected: an empty
+  supernode leaves its children's blocks in the worker's store, harmlessly.
+- `cargo test --workspace --release` with the corpus: 1396 passed, 0 failed,
+  27 ignored. Solve bits and times are unchanged. Race checks and timings are
+  in `dev/research/cb-solve-flat-contribs.md`.
 
 ## Benchmark Results
-Full local corpus, 0.26.0 and 0.26.1 alternating, two runs each, load 4-11.
+One full-corpus run, accuracy identical to 0.26.0:
 ```
-Accuracy identical in all four runs:
-  dense  inertia 154429/154482, residual 154207/154482, worst 2.46e-1 (POLAK6_0021)
-  sparse inertia 154531/154590, residual 154258/154590, worst 2.94e-4 (ERRINBAR_0824)
-p90 vs MUMPS, runs 1/2      0.26.0       0.26.1     target
-  dense small               1.50/1.50    1.49/1.57  2.0
-  dense medium              2.00/2.00    2.09/2.17  3.0
-  sparse small              1.92/1.88    1.80/1.86  2.0
-  sparse medium             1.92/1.88    1.80/1.86  3.0
+dense  inertia 154429/154482, residual 154207/154482, worst 2.46e-1 (POLAK6_0021)
+sparse inertia 154531/154590, residual 154258/154590, worst 2.94e-4 (ERRINBAR_0824)
+dense  small-frontal (<200)     147982     1.41     <= 2.0     PASS
+dense  medium (<500)            152145     1.91     <= 3.0     PASS
+sparse  small-frontal (<200)     153455     1.67     <= 2.0     PASS
+sparse  medium (<500)            153560     1.67     <= 3.0     PASS
 ```
 
 ## Decisions Made
-- 0.26.1 rather than 0.27.0: the public API only gains methods.
+- Atomics rather than checking every row index, which cost about 11 ms per
+  refined solve at n = 750,000.
 
 ## Abandoned Approaches
-- None.
+- `cb_schedule_is_sound`, the full row check, for that cost.
 
 ## Next Session Should
-1. Harden the parallel solve: access `y` through the raw pointer, and check
-   front sizes and parent order when the workspace is built.
-2. Recalibrate `MIN_COST_PER_FRONT`.
+1. Recalibrate `MIN_COST_PER_FRONT`.
 ```
 
 ## Git Status
 ```
+3d2aca9 session: 2026-12-20-01 checkpoint (release 0.26.1 prep)
 5f454ca release: bump feral to 0.26.1
 8e12343 Merge pull request #260 from jkitchin/parallel-slot-stores-num-threads
 a187619 Merge branch 'parallel-solve-local-contribs' into parallel-slot-stores-num-threads
 4d477bc session: 2026-12-19-02 checkpoint (pounce#965, parallel back-solve)
-22eadd3 session: 2026-12-19-02 checkpoint (PR #260 review fixes)
 ```
 
 ## Test Status
 ```
-test symbolic::tests::symbolic_factorize_scotch_produces_valid_perm ... ok
+test symbolic::tests::test_contrib_sizes_nonnegative ... ok
 test symbolic::tests::test_perm_inverse_consistency ... ok
-test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
+test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
 test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
 test symbolic::tests::autorace_shared_mc64_selection_matches_independent_arms ... ok
 test numeric::solve::tests::cb_run_parallel_matches_serial_across_plans_and_workers ... ok
 test scaling::infnorm::tests::compute_infnorm_on_worker_matches_serial_issue_237 ... ok
-test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test dense::factor::contrib_layout_tests::packed_contribution_is_the_square_lower_triangle ... ok
+test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test numeric::solver::tests::max_factor_bytes_between_the_predictions_runs_sequential_issue_249 ... ok
 test scaling::infnorm::tests::chunked_sweep_matches_serial_bitwise_issue_237 ... ok
 test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
@@ -80,23 +73,21 @@ test numeric::solve::tests::cb_core_profitable_matches_the_plan_gate ... ok
 test numeric::solver::tests::solver_num_threads_sizes_its_own_pool ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 509 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 2.74s
+test result: ok. 512 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 2.43s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-20-01.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-20-02.md)
 
-Full local corpus, 0.26.0 and 0.26.1 alternating, two runs each, load 4-11.
-Accuracy identical in all four runs:
-  dense  inertia 154429/154482, residual 154207/154482, worst 2.46e-1 (POLAK6_0021)
-  sparse inertia 154531/154590, residual 154258/154590, worst 2.94e-4 (ERRINBAR_0824)
-p90 vs MUMPS, runs 1/2      0.26.0       0.26.1     target
-  dense small               1.50/1.50    1.49/1.57  2.0
-  dense medium              2.00/2.00    2.09/2.17  3.0
-  sparse small              1.92/1.88    1.80/1.86  2.0
-  sparse medium             1.92/1.88    1.80/1.86  3.0
+One full-corpus run, accuracy identical to 0.26.0:
+dense  inertia 154429/154482, residual 154207/154482, worst 2.46e-1 (POLAK6_0021)
+sparse inertia 154531/154590, residual 154258/154590, worst 2.94e-4 (ERRINBAR_0824)
+dense  small-frontal (<200)     147982     1.41     <= 2.0     PASS
+dense  medium (<500)            152145     1.91     <= 3.0     PASS
+sparse  small-frontal (<200)     153455     1.67     <= 2.0     PASS
+sparse  medium (<500)            153560     1.67     <= 3.0     PASS
 
 ```
 
