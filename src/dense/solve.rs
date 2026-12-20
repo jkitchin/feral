@@ -151,8 +151,11 @@ fn solve_refined_unchecked(
             break;
         }
 
-        // Solve correction: δx = A⁻¹ r
-        let dx = solve(factors, &r)?;
+        // Solve correction: δx = A⁻¹ r. Unchecked: `A·x` can overflow in
+        // its partial sums although `A`, `b` and `x` are finite, so a
+        // non-finite `r` is not a bad right-hand side. Such a step never
+        // beats `best_r_norm`, so `best_x` (finite) is what is returned.
+        let dx = solve_unchecked(factors, &r)?;
 
         // Candidate x_new = x + δx
         let mut x_new = x.clone();

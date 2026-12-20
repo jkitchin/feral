@@ -2772,7 +2772,11 @@ fn solve_sparse_refined_core_unchecked(
 
         match (cb_ws.as_mut(), ws.as_mut()) {
             (Some(cb), _) => cb.solve_into(factors, &r, &mut dx, cb_parallel),
-            (None, Some(w)) => solve_sparse_into_ws(factors, &r, &mut dx, w)?,
+            // Unchecked, like the CB core: `A·x` can overflow in its
+            // partial sums although `A`, `b` and `x` are finite, so a
+            // non-finite `r` is not a bad right-hand side. Such a step
+            // never improves on `best_r_norm`; `x_out` keeps the best.
+            (None, Some(w)) => solve_sparse_into_ws_unchecked(factors, &r, &mut dx, w)?,
             (None, None) => unreachable!("exactly one solve workspace is built"),
         }
         for i in 0..n {
@@ -2998,7 +3002,11 @@ fn solve_sparse_many_refined_into_unchecked(
                 r_act[k * n + i] = rhs[c * n + i] - r_act[k * n + i];
             }
         }
-        let dx = solve_sparse_many(factors, &r_act[..n * na], na)?;
+        // Unchecked: a residual that overflowed must cost its own column a
+        // refinement step, not every column its answer.
+        let mut dx = vec![0.0; n * na];
+        let mut ws = SolveManyWorkspace::for_factors(factors, na);
+        solve_sparse_many_into_unchecked(factors, &r_act[..n * na], na, &mut dx, &mut ws)?;
 
         let mut still: Vec<usize> = Vec::with_capacity(na);
         for (k, &c) in active.iter().enumerate() {

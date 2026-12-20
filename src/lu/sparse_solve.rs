@@ -658,15 +658,26 @@ impl SparseLu {
             if inf_norm(&r) / anorm < tol {
                 break;
             }
+            // `B·x` can overflow in its partial sums although `B`, `a` and `x`
+            // are finite. No correction can be computed from that residual;
+            // `x` is still the best answer available (issue #262).
+            if crate::numeric::solver::first_non_finite(&r).is_some() {
+                break;
+            }
             // Restore the pooled residual buffer on every path before returning.
             let step = if transpose {
                 self.btran(&mut r)
             } else {
                 self.ftran(&mut r)
             };
-            if let Err(e) = step {
-                result = Err(e);
-                break;
+            match step {
+                Ok(()) => {}
+                // The correction overflowed: keep `x` as it stands.
+                Err(FeralError::NumericalOverflow(_)) => break,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
             }
             for (xi, &dxi) in x.iter_mut().zip(r.iter()) {
                 *xi += dxi;
