@@ -201,7 +201,7 @@ fn profile_matrix(label: &str, mtx_path: &str, prof: &mut Profile) {
                     let cdim = ff.contrib_dim;
                     let mut contrib_row_indices = Vec::with_capacity(cdim);
                     for cj in 0..cdim {
-                        contrib_row_indices.push(row_indices[ff.perm[ff.nelim + cj]]);
+                        contrib_row_indices.push(row_indices[ff.perm[ff.nelim + cj] as usize]);
                     }
                     let _contrib_copy = ff.contrib.clone();
                     let _ = contrib_row_indices;

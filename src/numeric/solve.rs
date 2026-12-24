@@ -339,7 +339,7 @@ fn solve_sparse_core_into(
         // shared buffer.
         let w = &mut w_buf[..nrow];
         for i in 0..nrow {
-            w[i] = y[node.row_indices[ff.perm[i]]];
+            w[i] = y[node.pivot_row(i)];
         }
 
         // L-solve: for each eliminated column j, update rows below
@@ -390,7 +390,7 @@ fn solve_sparse_core_into(
 
         // Undo BK permutation and scatter back
         for i in 0..nrow {
-            y[node.row_indices[ff.perm[i]]] = w[i];
+            y[node.pivot_row(i)] = w[i];
         }
     }
 
@@ -409,7 +409,7 @@ fn solve_sparse_core_into(
         // Gather and apply BK permutation
         let w = &mut w_buf[..nrow];
         for i in 0..nrow {
-            w[i] = y[node.row_indices[ff.perm[i]]];
+            w[i] = y[node.pivot_row(i)];
         }
 
         // L^T-solve: for each eliminated column j (reverse order)
@@ -423,7 +423,7 @@ fn solve_sparse_core_into(
 
         // Undo BK permutation and scatter back
         for i in 0..nrow {
-            y[node.row_indices[ff.perm[i]]] = w[i];
+            y[node.pivot_row(i)] = w[i];
         }
     }
 
@@ -560,7 +560,7 @@ fn cb_forward_front<'c>(
 
     // global -> local frontal index for this front.
     for i in 0..nrow {
-        row_map[node.row_indices[ff.perm[i]]] = i;
+        row_map[node.pivot_row(i)] = i;
     }
 
     let w = &mut w[..nrow];
@@ -570,7 +570,7 @@ fn cb_forward_front<'c>(
         w[i] = 0.0;
     }
     for i in 0..nelim {
-        w[i] = y[node.row_indices[ff.perm[i]]].get();
+        w[i] = y[node.pivot_row(i)].get();
     }
 
     // Extend-add each child's contribution block in ascending order.
@@ -580,7 +580,7 @@ fn cb_forward_front<'c>(
         let cnelim = cff.nelim;
         let cnrow = cff.nrow;
         for i in cnelim..cnrow {
-            let g = child_nodes[child].row_indices[cff.perm[i]];
+            let g = child_nodes[child].pivot_row(i);
             let local = row_map[g];
             debug_assert!(
                 local != usize::MAX && local < nrow,
@@ -602,7 +602,7 @@ fn cb_forward_front<'c>(
 
     // Eliminated finals -> y (disjoint rows across fronts).
     for i in 0..nelim {
-        y[node.row_indices[ff.perm[i]]].set(w[i]);
+        y[node.pivot_row(i)].set(w[i]);
     }
 
     // Contribution block = separator rows after the L-update.
@@ -610,7 +610,7 @@ fn cb_forward_front<'c>(
 
     // Restore row_map.
     for i in 0..nrow {
-        row_map[node.row_indices[ff.perm[i]]] = usize::MAX;
+        row_map[node.pivot_row(i)] = usize::MAX;
     }
 }
 
@@ -629,7 +629,7 @@ fn cb_backward_front(node: &NodeFactors, y: &[SharedF64], w: &mut [f64]) {
     }
     let w = &mut w[..nrow];
     for i in 0..nrow {
-        w[i] = y[node.row_indices[ff.perm[i]]].get();
+        w[i] = y[node.pivot_row(i)].get();
     }
     for j in (0..nelim).rev() {
         let mut sum = 0.0;
@@ -641,7 +641,7 @@ fn cb_backward_front(node: &NodeFactors, y: &[SharedF64], w: &mut [f64]) {
     // Only the eliminated rows changed; scatter just those (separators are
     // read-only, so this keeps concurrent fronts' writes disjoint).
     for i in 0..nelim {
-        y[node.row_indices[ff.perm[i]]].set(w[i]);
+        y[node.pivot_row(i)].set(w[i]);
     }
 }
 
@@ -1736,7 +1736,7 @@ fn solve_sparse_core_many_into(
         // w[i, :] = y[row_indices[perm[i]], :], a contiguous memcpy.
         let w = &mut w_buf[..nrow * nrhs];
         for i in 0..nrow {
-            let src = node.row_indices[ff.perm[i]] * nrhs;
+            let src = node.pivot_row(i) * nrhs;
             w[i * nrhs..(i + 1) * nrhs].copy_from_slice(&y[src..src + nrhs]);
         }
 
@@ -1760,7 +1760,7 @@ fn solve_sparse_core_many_into(
         // Scatter back into `y` (both row-major), undoing the BK
         // permutation: y[row_indices[perm[i]], :] = w[i, :].
         for i in 0..nrow {
-            let dst = node.row_indices[ff.perm[i]] * nrhs;
+            let dst = node.pivot_row(i) * nrhs;
             y[dst..dst + nrhs].copy_from_slice(&w[i * nrhs..(i + 1) * nrhs]);
         }
     }
@@ -1779,7 +1779,7 @@ fn solve_sparse_core_many_into(
         for i in 0..nrow {
             // y is row-major (`y[node*nrhs + c]`), so each supernode row
             // gathers a contiguous run — a memcpy, not a stride-`n` walk.
-            let src = node.row_indices[ff.perm[i]] * nrhs;
+            let src = node.pivot_row(i) * nrhs;
             w[i * nrhs..(i + 1) * nrhs].copy_from_slice(&y[src..src + nrhs]);
         }
 
@@ -1791,7 +1791,7 @@ fn solve_sparse_core_many_into(
         }
 
         for i in 0..nrow {
-            let dst = node.row_indices[ff.perm[i]] * nrhs;
+            let dst = node.pivot_row(i) * nrhs;
             y[dst..dst + nrhs].copy_from_slice(&w[i * nrhs..(i + 1) * nrhs]);
         }
     }
@@ -4106,11 +4106,11 @@ mod tests {
         assert!(leaves.len() > 2);
         let row = {
             let nd = &factors.node_factors[leaves[0]];
-            nd.row_indices[nd.frontal_factors.perm[0]]
+            nd.pivot_row(0) as u32
         };
         for &k in &leaves[1..] {
             let nd = &mut factors.node_factors[k];
-            nd.row_indices[nd.frontal_factors.perm[0]] = row;
+            nd.row_indices[nd.frontal_factors.perm[0] as usize] = row;
         }
         let b: Vec<f64> = (0..m.n).map(|i| 1.0 + (i % 7) as f64).collect();
         let pool = rayon::ThreadPoolBuilder::new()

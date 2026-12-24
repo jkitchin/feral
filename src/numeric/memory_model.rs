@@ -33,6 +33,8 @@ use crate::symbolic::SymbolicFactorization;
 
 const VB: usize = size_of::<f64>();
 const IB: usize = size_of::<usize>();
+/// Size of one index stored in a front.
+const FIB: usize = size_of::<u32>();
 
 fn vec_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity() * size_of::<T>()
@@ -49,7 +51,7 @@ pub(crate) fn node_value_bytes(sn: &Supernode) -> usize {
 /// (each of length `nrow`), `d_diag` / `d_subdiag` (length `ncol`), and
 /// the `NodeFactors` record in the factor's node vector.
 pub(crate) fn node_index_bytes(sn: &Supernode) -> usize {
-    3 * sn.nrow * IB + 2 * sn.ncol * VB + size_of::<NodeFactors>()
+    3 * sn.nrow * FIB + 2 * sn.ncol * VB + size_of::<NodeFactors>()
 }
 
 /// Heap bytes held by an analysis, by capacity. A `Solver` keeps its
@@ -138,7 +140,7 @@ fn packed_len(sn: &Supernode) -> usize {
 fn block_bytes_bound(sn: &Supernode) -> usize {
     match packed_len(sn) {
         0 => 0,
-        len => recycle_cap_limit(len) * VB + sn.contrib_nrow() * IB,
+        len => recycle_cap_limit(len) * VB + sn.contrib_nrow() * FIB,
     }
 }
 
@@ -168,7 +170,7 @@ pub(crate) fn sequential_numeric_peak(sym: &SymbolicFactorization) -> usize {
         for &c in &sn.children {
             if let Some(child) = sns.get(c) {
                 if packed_len(child) > 0 {
-                    live -= cap_of[c] * VB + child.contrib_nrow() * IB;
+                    live -= cap_of[c] * VB + child.contrib_nrow() * FIB;
                     pool = Some(cap_of[c]);
                 }
             }
@@ -177,7 +179,7 @@ pub(crate) fn sequential_numeric_peak(sym: &SymbolicFactorization) -> usize {
         let len = packed_len(sn);
         if len > 0 {
             cap_of[k] = recycled_block_cap(pool.take(), len);
-            live += cap_of[k] * VB + sn.contrib_nrow() * IB;
+            live += cap_of[k] * VB + sn.contrib_nrow() * FIB;
         }
         peak = peak.max(stored + live + front_cap * VB + held(pool));
     }

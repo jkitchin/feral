@@ -358,9 +358,9 @@ pub struct FactorOutputBufs {
     /// Becomes `FrontalFactors::d_subdiag`.
     pub d_subdiag: Vec<f64>,
     /// Becomes `FrontalFactors::perm`.
-    pub perm: Vec<usize>,
+    pub perm: Vec<u32>,
     /// Becomes `FrontalFactors::perm_inv`.
-    pub perm_inv: Vec<usize>,
+    pub perm_inv: Vec<u32>,
 }
 
 /// Take `buf` and return it as `vec![0.0; len]` (capacity reused).
@@ -374,19 +374,24 @@ fn take_zeroed_f64(buf: &mut Vec<f64>, len: usize) -> Vec<f64> {
 
 /// Take `buf` and return it as `vec![0usize; len]` (capacity reused).
 #[inline]
-fn take_zeroed_usize(buf: &mut Vec<usize>, len: usize) -> Vec<usize> {
+fn take_zeroed_u32(buf: &mut Vec<u32>, len: usize) -> Vec<u32> {
     let mut v = std::mem::take(buf);
     v.clear();
     v.resize(len, 0);
     v
 }
 
+/// A front's `u32` permutation as the `usize` one of [`Factors`].
+fn widen(perm: Vec<u32>) -> Vec<usize> {
+    perm.into_iter().map(|p| p as usize).collect()
+}
+
 /// Take `buf` and return it as `(0..len).collect()` (capacity reused).
 #[inline]
-fn take_iota(buf: &mut Vec<usize>, len: usize) -> Vec<usize> {
+fn take_iota(buf: &mut Vec<u32>, len: usize) -> Vec<u32> {
     let mut v = std::mem::take(buf);
     v.clear();
-    v.extend(0..len);
+    v.extend(0..len as u32);
     v
 }
 
@@ -1608,8 +1613,8 @@ pub fn factor_single_front(
         l: front.l,
         d_diag: front.d_diag,
         d_subdiag: front.d_subdiag,
-        perm: front.perm,
-        perm_inv: front.perm_inv,
+        perm: widen(front.perm),
+        perm_inv: widen(front.perm_inv),
         d_eq,
         needs_refinement: front.needs_refinement,
         zero_tol: front.zero_tol,
@@ -1640,12 +1645,13 @@ pub struct FrontalFactors {
     pub d_diag: Vec<f64>,
     /// D block subdiagonal for 2×2 pivots (length nelim).
     pub d_subdiag: Vec<f64>,
-    /// BK pivot permutation within the first nelim rows.
-    /// perm[i] = j means original row j was moved to pivot position i.
-    /// Only indices 0..nelim are permuted; nelim..nrow are identity.
-    pub perm: Vec<usize>,
+    /// BK pivot permutation of the front's rows (length nrow, `u32` since
+    /// issue #268): perm[i] = j means original row j was moved to position
+    /// i. The first ncol positions may be permuted (delayed columns are
+    /// swapped behind the nelim pivots); ncol..nrow are identity.
+    pub perm: Vec<u32>,
     /// Inverse permutation.
-    pub perm_inv: Vec<usize>,
+    pub perm_inv: Vec<u32>,
     /// Schur complement / delayed-pivot block of dimension
     /// cdim = nrow - nelim, lower triangle only: cdim × cdim
     /// column-major with a zero strict upper triangle from every public
@@ -1993,8 +1999,8 @@ pub fn factor_frontal_with_profile(
             l: Vec::new(),
             d_diag: Vec::new(),
             d_subdiag: Vec::new(),
-            perm: (0..nrow).collect(),
-            perm_inv: (0..nrow).collect(),
+            perm: (0..nrow as u32).collect(),
+            perm_inv: (0..nrow as u32).collect(),
             contrib: extract_contrib(&matrix.data, nrow, 0, ContribLayout::Square, &mut None),
             contrib_dim: nrow,
             n_delayed: 0,
@@ -2102,8 +2108,8 @@ fn factor_frontal_in_place_with_scratch_impl(
             l: Vec::new(),
             d_diag: Vec::new(),
             d_subdiag: Vec::new(),
-            perm: (0..nrow).collect(),
-            perm_inv: (0..nrow).collect(),
+            perm: (0..nrow as u32).collect(),
+            perm_inv: (0..nrow as u32).collect(),
             contrib: extract_contrib(
                 &matrix.data,
                 nrow,
@@ -2133,7 +2139,7 @@ fn factor_frontal_in_place_with_scratch_impl(
 
     // Phase: setup (perm, pooled subdiag, counters)
     let t0 = profile.as_ref().map(|_| std::time::Instant::now());
-    let mut perm: Vec<usize> = take_iota(&mut scratch.out.perm, nrow);
+    let mut perm: Vec<u32> = take_iota(&mut scratch.out.perm, nrow);
     scratch.subdiag.clear();
     scratch.subdiag.resize(nrow, 0.0);
     let subdiag: &mut [f64] = scratch.subdiag.as_mut_slice();
@@ -2279,9 +2285,9 @@ fn factor_frontal_in_place_with_scratch_impl(
     let contrib = extract_contrib(a, nrow, nelim, contrib_layout, &mut scratch.contrib_pool);
     phase_timing::stop(&phase_timing::CONTRIBEXTRACT_NS, _pt_cx);
 
-    let mut perm_inv = take_zeroed_usize(&mut scratch.out.perm_inv, nrow);
+    let mut perm_inv = take_zeroed_u32(&mut scratch.out.perm_inv, nrow);
     for (i, &p) in perm.iter().enumerate() {
-        perm_inv[p] = i;
+        perm_inv[p as usize] = i as u32;
     }
 
     check_factor_exit(&l, &d_diag, &subdiag[..nelim], &mut needs_refinement)?;
@@ -2469,8 +2475,8 @@ pub(crate) fn factor_frontal_blocked_with_layout(
             l: Vec::new(),
             d_diag: Vec::new(),
             d_subdiag: Vec::new(),
-            perm: (0..nrow).collect(),
-            perm_inv: (0..nrow).collect(),
+            perm: (0..nrow as u32).collect(),
+            perm_inv: (0..nrow as u32).collect(),
             contrib: extract_contrib(
                 &matrix.data,
                 nrow,
@@ -2575,7 +2581,7 @@ pub(crate) fn factor_frontal_blocked_with_layout(
     // L/D/contrib extract phases we discard `matrix.data` content.
     let a: &mut [f64] = matrix.data.as_mut_slice();
 
-    let mut perm: Vec<usize> = take_iota(&mut scratch.out.perm, nrow);
+    let mut perm: Vec<u32> = take_iota(&mut scratch.out.perm, nrow);
     // Issue #13 Phase A: pooled `subdiag` and `d_panel` from caller-supplied
     // scratch. `clear()` + `resize()` preserves capacity across calls so a
     // warm scratch (even with a larger prior `nrow`/`bs`) reuses the heap
@@ -2856,9 +2862,9 @@ pub(crate) fn factor_frontal_blocked_with_layout(
     let contrib = extract_contrib(a, nrow, nelim, contrib_layout, &mut scratch.contrib_pool);
     phase_timing::stop(&phase_timing::CONTRIBEXTRACT_NS, _pt_cx);
 
-    let mut perm_inv = take_zeroed_usize(&mut scratch.out.perm_inv, nrow);
+    let mut perm_inv = take_zeroed_u32(&mut scratch.out.perm_inv, nrow);
     for (i, &p) in perm.iter().enumerate() {
-        perm_inv[p] = i;
+        perm_inv[p as usize] = i as u32;
     }
 
     // Return the pack pool to the scratch for the next front.
@@ -2956,8 +2962,8 @@ pub fn factor_diagonal(
             l: frontal.l,
             d_diag: frontal.d_diag,
             d_subdiag: frontal.d_subdiag,
-            perm: frontal.perm,
-            perm_inv: frontal.perm_inv,
+            perm: widen(frontal.perm),
+            perm_inv: widen(frontal.perm_inv),
             d_eq,
             needs_refinement: frontal.needs_refinement,
             zero_tol: params.zero_tol,
@@ -3013,8 +3019,8 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
             l: Vec::new(),
             d_diag: Vec::new(),
             d_subdiag: Vec::new(),
-            perm: (0..nrow).collect(),
-            perm_inv: (0..nrow).collect(),
+            perm: (0..nrow as u32).collect(),
+            perm_inv: (0..nrow as u32).collect(),
             contrib: extract_contrib(&matrix.data, nrow, 0, contrib_layout, &mut None),
             contrib_dim: nrow,
             n_delayed: 0,
@@ -3102,7 +3108,7 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
     let cdim = nrow - nelim;
     let contrib = extract_contrib(a, nrow, nelim, contrib_layout, &mut None);
 
-    let perm: Vec<usize> = (0..nrow).collect();
+    let perm: Vec<u32> = (0..nrow as u32).collect();
     let perm_inv = perm.clone();
 
     let mut needs_refinement = false;
@@ -3165,7 +3171,7 @@ fn lblt_panel_frontal(
     // owns the swap-required 2×2 path; it commits row/col swaps via
     // `swap_rows_cols(a, nrow, col+1, r, perm)` and the change must
     // be visible to the caller's L extract step.
-    perm: &mut [usize],
+    perm: &mut [u32],
     // Issue #221: forced-inline mode for the stuck columns of a front
     // that cannot delay (cascade-break, root). A threshold-failing 1×1,
     // or a 2×2 candidate whose scalar outcome is provably the 1×1 at
@@ -4730,7 +4736,7 @@ fn scalar_pivot_step(
     // blocked kernels stay bit-identical.
     allow_rook: bool,
     params: &BunchKaufmanParams,
-    perm: &mut [usize],
+    perm: &mut [u32],
     subdiag: &mut [f64],
     pos: &mut usize,
     neg: &mut usize,
@@ -5470,7 +5476,7 @@ fn try_reject_1x1_with_rook_rescue(
     // `try_reject_1x1_frontal`.
     allow_rook: bool,
     params: &BunchKaufmanParams,
-    perm: &mut [usize],
+    perm: &mut [u32],
     pos: &mut usize,
     neg: &mut usize,
     zero: &mut usize,
@@ -5845,7 +5851,7 @@ fn delay_swap_to_boundary(
     nrow: usize,
     k: usize,
     ncol_eff: &mut usize,
-    perm: &mut [usize],
+    perm: &mut [u32],
 ) {
     debug_assert!(
         k < *ncol_eff,
@@ -5856,7 +5862,7 @@ fn delay_swap_to_boundary(
     swap_rows_cols(a, nrow, k, *ncol_eff, perm);
 }
 
-fn swap_rows_cols(a: &mut [f64], n: usize, p: usize, q: usize, perm: &mut [usize]) {
+fn swap_rows_cols<T>(a: &mut [f64], n: usize, p: usize, q: usize, perm: &mut [T]) {
     if p == q {
         return;
     }

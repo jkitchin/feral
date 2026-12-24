@@ -159,7 +159,7 @@ fn solver_column_structure_follows_symbolic() {
 /// drivers. A pivot threshold of 0.5 makes delays common.
 #[test]
 fn delayed_fronts_match_the_pattern_built_layout() {
-    let mut delaying = 0;
+    let (mut delaying, mut moved) = (0, 0);
     for (name, a) in matrices() {
         let sym = symbolic_factorize(&a, &SupernodeParams::default()).expect("symbolic");
         for parallel in [false, true] {
@@ -181,11 +181,23 @@ fn delayed_fronts_match_the_pattern_built_layout() {
                     for (x, y) in f.node_factors.iter().zip(&g.node_factors) {
                         assert_eq!(x.row_indices, y.row_indices, "{name}");
                         delaying += usize::from(x.nelim < x.ncol);
+                        let ff = &x.frontal_factors;
+                        for i in 0..x.nrow {
+                            let local = ff.perm[i] as usize;
+                            assert_eq!(ff.perm_inv[local] as usize, i, "{name}");
+                            assert_eq!(x.pivot_row(i), x.row_indices[local] as usize, "{name}");
+                        }
+                        moved += (x.nelim..x.nrow)
+                            .filter(|&i| ff.perm[i] as usize != i)
+                            .count();
                     }
                 }
                 (x, y) => assert_eq!(x.is_err(), y.is_err(), "{name}"),
             }
         }
     }
+    // Delayed columns are swapped behind the pivots, so `perm` is not the
+    // identity there.
+    assert!(moved > 0);
     assert!(delaying > 1000, "only {delaying} delaying fronts");
 }

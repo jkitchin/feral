@@ -435,7 +435,7 @@ fn main() {
                     let mut row_below = 0usize;
                     let mut row_above_or_eq = 0usize;
                     for &r in &nf.row_indices {
-                        if r < s.first_col {
+                        if (r as usize) < s.first_col {
                             row_below += 1;
                         } else {
                             row_above_or_eq += 1;

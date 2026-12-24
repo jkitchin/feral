@@ -170,7 +170,9 @@ fn predicted_peak_bounds_the_measured_heap_and_stored_terms_are_exact() {
                 .iter()
                 .map(|nf| {
                     let ff = &nf.frontal_factors;
-                    (nf.row_indices.len() + ff.perm.len() + ff.perm_inv.len()) * 8
+                    std::mem::size_of_val(nf.row_indices.as_slice())
+                        + std::mem::size_of_val(ff.perm.as_slice())
+                        + std::mem::size_of_val(ff.perm_inv.as_slice())
                         + (ff.d_diag.len() + ff.d_subdiag.len()) * 8
                         + std::mem::size_of::<feral::numeric::factorize::NodeFactors>()
                 })

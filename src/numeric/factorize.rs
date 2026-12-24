@@ -1150,7 +1150,7 @@ impl SparseFactors {
         for node in &self.node_factors {
             let ff = &node.frontal_factors;
             for j in 0..ff.nelim {
-                let g = node.row_indices[ff.perm[j]];
+                let g = node.pivot_row(j);
                 e_of_g[g] = e;
                 // `self.perm` is fill-reducing new→old; `g` is the
                 // permuted index, so `self.perm[g]` is the original.
@@ -1178,12 +1178,12 @@ impl SparseFactors {
             for j in 0..ff.nelim {
                 col.clear();
                 // Unit diagonal, stored explicitly.
-                let diag_e = e_of_g[node.row_indices[ff.perm[j]]];
+                let diag_e = e_of_g[node.pivot_row(j)];
                 col.push((diag_e, 1.0));
                 for i in (j + 1)..nrow {
                     let v = ff.l[j * nrow + i];
                     if v != 0.0 {
-                        let row_e = e_of_g[node.row_indices[ff.perm[i]]];
+                        let row_e = e_of_g[node.pivot_row(i)];
                         col.push((row_e, v));
                     }
                 }
@@ -1601,6 +1601,15 @@ impl SparseFactors {
     }
 }
 
+impl NodeFactors {
+    /// Global index (in the factor's permuted numbering) of the row at
+    /// pivot position `i` of this front, `i < nrow`.
+    #[inline]
+    pub fn pivot_row(&self, i: usize) -> usize {
+        self.row_indices[self.frontal_factors.perm[i] as usize] as usize
+    }
+}
+
 /// Factor data for a single supernode.
 #[derive(Debug)]
 pub struct NodeFactors {
@@ -1626,7 +1635,7 @@ pub struct NodeFactors {
     /// Total number of rows in the frontal.
     pub nrow: usize,
     /// Row indices of the frontal (length nrow).
-    pub row_indices: Vec<usize>,
+    pub row_indices: Vec<u32>,
     /// The frontal factors from partial BK factorization.
     pub frontal_factors: FrontalFactors,
     /// Inertia of this node's eliminated pivots.
@@ -1755,7 +1764,7 @@ pub struct FactorWorkspace {
 #[derive(Debug, Default)]
 pub(crate) struct RecycledNode {
     out: FactorOutputBufs,
-    row_indices: Vec<usize>,
+    row_indices: Vec<u32>,
 }
 
 /// `col_ptr` and `row_idx` of an input matrix. Shared between
@@ -1914,7 +1923,7 @@ impl FactorWorkspace {
 
 /// Install `recycled`'s kernel outputs into `scratch` and return its
 /// row-index buffer (empty when there was nothing to recycle).
-fn install_recycled(scratch: &mut FactorScratch, recycled: Option<RecycledNode>) -> Vec<usize> {
+fn install_recycled(scratch: &mut FactorScratch, recycled: Option<RecycledNode>) -> Vec<u32> {
     match recycled {
         Some(r) => {
             scratch.out = r.out;
@@ -1924,10 +1933,30 @@ fn install_recycled(scratch: &mut FactorScratch, recycled: Option<RecycledNode>)
     }
 }
 
-/// `src.to_vec()` into `buf`'s allocation.
-fn refill_rows(mut buf: Vec<usize>, src: &[usize]) -> Vec<usize> {
+/// Global row or column index as stored in a front. Lossless: every driver
+/// calls [`check_index_width`] first.
+#[inline]
+fn index32(i: usize) -> u32 {
+    debug_assert!(u32::try_from(i).is_ok());
+    i as u32
+}
+
+/// Fronts store their indices as `u32` (issue #268): reject an order whose
+/// indices do not fit.
+fn check_index_width(n: usize) -> Result<(), FeralError> {
+    if u32::try_from(n).is_err() {
+        return Err(FeralError::InvalidInput(format!(
+            "matrix order {n} exceeds the largest supported, {}",
+            u32::MAX
+        )));
+    }
+    Ok(())
+}
+
+/// `src` narrowed into `buf`'s allocation.
+fn refill_rows(mut buf: Vec<u32>, src: &[usize]) -> Vec<u32> {
     buf.clear();
-    buf.extend_from_slice(src);
+    buf.extend(src.iter().map(|&r| index32(r)));
     buf
 }
 
@@ -2108,7 +2137,7 @@ pub fn dense_fast_factor_with_workspace(
     let perm_inv: Vec<usize> = (0..n).collect();
     let mut row_indices = recycled_rows;
     row_indices.clear();
-    row_indices.extend(0..n);
+    row_indices.extend(0..index32(n));
 
     let node = NodeFactors {
         first_col: 0,
@@ -2311,6 +2340,7 @@ fn factorize_multifrontal_with_schur_inner(
     ws: &mut FactorWorkspace,
     nvschur_per_snode: &[usize],
 ) -> Result<(SparseFactors, Inertia, SchurBlock), FeralError> {
+    check_index_width(matrix.n)?;
     let n = symbolic.n;
     let n_snodes = symbolic.supernodes.len();
 
@@ -2488,6 +2518,7 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
     params: &NumericParams,
     ws: &mut FactorWorkspace,
 ) -> Result<(SparseFactors, Inertia), FeralError> {
+    check_index_width(matrix.n)?;
     // Phase 2.10 profiler. When `params.profiler.is_none()`, every
     // `Instant::now()` below is gated out, so the production path
     // does no timing work.
@@ -3017,13 +3048,13 @@ fn factor_one_supernode<L: BlockLayout>(
         refill_rows(recycled_rows, static_rows)
     } else {
         let mut rows = Vec::with_capacity(static_rows.len() + n_delayed_in);
-        rows.extend_from_slice(&static_rows[..own_ncol]);
+        rows.extend(static_rows[..own_ncol].iter().map(|&r| index32(r)));
         for &c in &snode.children {
             if let Some(cb) = contrib_blocks[c].as_ref() {
                 rows.extend_from_slice(&cb.row_indices[..cb.n_delayed]);
             }
         }
-        rows.extend_from_slice(&static_rows[own_ncol..]);
+        rows.extend(static_rows[own_ncol..].iter().map(|&r| index32(r)));
         rows
     };
     phase_timing::stop(&phase_timing::BUILDROW_NS, _pt_br);
@@ -3045,7 +3076,7 @@ fn factor_one_supernode<L: BlockLayout>(
         let own_last = first_col + own_ncol;
         for (pos, &r) in row_indices.iter().enumerate().skip(expanded_ncol) {
             debug_assert!(
-                r >= own_last,
+                r as usize >= own_last,
                 "trailing row {} at position {} of supernode (first_col={}, own_ncol={}, expanded_ncol={}) is < first_col+own_ncol={}",
                 r,
                 pos,
@@ -3081,7 +3112,7 @@ fn factor_one_supernode<L: BlockLayout>(
     // Populate the pooled `ws.row_map`. Invariant on entry: every entry
     // is `usize::MAX`. Mirror-clear at the end restores it.
     for (local, &global) in row_indices.iter().enumerate() {
-        ws.row_map[global] = local;
+        ws.row_map[global as usize] = local;
     }
 
     // Steps 1-2: the frontal. With an accumulator and no delays it *is*
@@ -3136,6 +3167,7 @@ fn factor_one_supernode<L: BlockLayout>(
                 .enumerate()
             {
                 let local_j = own_col_offset + k_local;
+                let gj = gj as usize;
                 let s_j = scaling[gj];
                 for k in permuted.col_ptr[gj]..permuted.col_ptr[gj + 1] {
                     let gi = permuted.row_idx[k];
@@ -3286,7 +3318,7 @@ fn factor_one_supernode<L: BlockLayout>(
 
     // Restore the `row_map` invariant.
     for &global in &row_indices {
-        ws.row_map[global] = usize::MAX;
+        ws.row_map[global as usize] = usize::MAX;
     }
 
     Ok(NodeFactors {
@@ -3337,7 +3369,7 @@ fn assemble_children<L: BlockLayout>(
             extend_add(
                 &contrib,
                 cols,
-                |i| row_map[contrib.row_indices[i]],
+                |i| row_map[contrib.row_indices[i] as usize],
                 &mut frontal.data,
                 frontal.n,
             );
@@ -3438,13 +3470,14 @@ fn factor_one_small_leaf(
     debug_assert!(actual_nrow >= expanded_ncol);
 
     for (local, &global) in row_indices.iter().enumerate() {
-        ws.row_map[global] = local;
+        ws.row_map[global as usize] = local;
     }
 
     let scaling = scaling_pivot_order;
     let frontal_buf = std::mem::take(&mut ws.frontal_values);
     let mut frontal = SymmetricMatrix::from_pooled_buf(actual_nrow, frontal_buf);
     for (local_j, &gj) in row_indices[..own_ncol].iter().enumerate() {
+        let gj = gj as usize;
         let s_j = scaling[gj];
         for k in permuted.col_ptr[gj]..permuted.col_ptr[gj + 1] {
             let gi = permuted.row_idx[k];
@@ -3491,7 +3524,7 @@ fn factor_one_small_leaf(
         ContribBlock::from_factor(&mut ff, &row_indices, own_ncol * nrow, 0)?;
 
     for &global in &row_indices {
-        ws.row_map[global] = usize::MAX;
+        ws.row_map[global as usize] = usize::MAX;
     }
 
     Ok(NodeFactors {
@@ -3708,6 +3741,7 @@ pub fn factorize_multifrontal_supernodal_parallel_with_workspace(
     params: &NumericParams,
     ws: &mut FactorWorkspace,
 ) -> Result<(SparseFactors, Inertia), FeralError> {
+    check_index_width(matrix.n)?;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::sync::Mutex;
@@ -5094,7 +5128,7 @@ fn build_row_indices<L: BlockLayout>(
     build_delayed: &mut Vec<usize>,
     build_trailing: &mut Vec<usize>,
     build_seen: &mut Vec<bool>,
-) -> Vec<usize> {
+) -> Vec<u32> {
     let own_ncol = snode.ncol();
     let first_col = snode.first_col;
     let n = full_pattern.n;
@@ -5112,7 +5146,11 @@ fn build_row_indices<L: BlockLayout>(
     build_delayed.clear();
     for &child_idx in &snode.children {
         if let Some(contrib) = &contrib_blocks[child_idx] {
-            build_delayed.extend_from_slice(&contrib.row_indices[..contrib.n_delayed]);
+            build_delayed.extend(
+                contrib.row_indices[..contrib.n_delayed]
+                    .iter()
+                    .map(|&r| r as usize),
+            );
         }
     }
 
@@ -5158,6 +5196,7 @@ fn build_row_indices<L: BlockLayout>(
     for &child_idx in &snode.children {
         if let Some(contrib) = &contrib_blocks[child_idx] {
             for &r in &contrib.row_indices[contrib.n_delayed..] {
+                let r = r as usize;
                 if r < own_last {
                     continue;
                 }
@@ -5172,9 +5211,9 @@ fn build_row_indices<L: BlockLayout>(
 
     let total = own_ncol + build_delayed.len() + build_trailing.len();
     let mut result = Vec::with_capacity(total);
-    result.extend(first_col..first_col + own_ncol);
-    result.extend_from_slice(build_delayed);
-    result.extend_from_slice(build_trailing);
+    result.extend(index32(first_col)..index32(first_col + own_ncol));
+    result.extend(build_delayed.iter().map(|&r| index32(r)));
+    result.extend(build_trailing.iter().map(|&r| index32(r)));
 
     // Restore the all-`false` invariant on `build_seen` by clearing
     // only the entries we touched. Cheaper than a full `resize` and
@@ -5211,6 +5250,20 @@ mod tests {
     /// (identical behavior on `A` and `γ·A`). Pre-fix it was passed to
     /// `PerturbToEps` as an absolute `1e-10`, so a `γ`-scaled matrix received a
     /// floor that was `γ⁻¹`× too large/small relative to its own pivots.
+    /// Issue #268: fronts store `u32` indices, so an order they cannot
+    /// index is an error, not a silent truncation.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn index_width_is_checked() {
+        let max = u32::MAX as usize;
+        assert!(check_index_width(0).is_ok());
+        assert!(check_index_width(max).is_ok());
+        assert!(matches!(
+            check_index_width(max + 1),
+            Err(FeralError::InvalidInput(_))
+        ));
+    }
+
     #[test]
     fn cascade_break_eps_scaled_by_matrix_norm() {
         let mut params = make_params();

@@ -141,6 +141,13 @@ impl Fnv {
             self.word(*x as u64);
         }
     }
+    /// Same digest as [`Self::usizes`] of the same numbers.
+    pub fn u32s(&mut self, xs: &[u32]) {
+        self.word(xs.len() as u64);
+        for x in xs {
+            self.word(u64::from(*x));
+        }
+    }
 }
 
 /// Digest of a factor: its global `perm`, every front's shape, local
@@ -153,7 +160,7 @@ pub fn factor_digest(f: &SparseFactors, inertia: &Inertia) -> u64 {
         h.word(nf.nelim as u64);
         h.word(nf.nrow as u64);
         let ff = &nf.frontal_factors;
-        h.usizes(&ff.perm);
+        h.u32s(&ff.perm);
         h.f64s(&ff.l);
         h.f64s(&ff.d_diag);
         h.f64s(&ff.d_subdiag);

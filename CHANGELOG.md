@@ -20,11 +20,15 @@ All notable changes to FERAL will be documented in this file.
   the column counts is the new field `factor_nnz`, and `pattern_nnz` is the
   size of the full pattern. `row_indices` was only a placeholder range; use
   `static_rows(i)`. Python's `etree_parent` and `col_counts` still work.
+- **Breaking:** `NodeFactors::row_indices` and `FrontalFactors::{perm,
+  perm_inv}` (and the matching `FactorOutputBufs` fields) are `Vec<u32>`. The
+  new `NodeFactors::pivot_row(i)` returns the global row at pivot position `i`
+  as a `usize`. A matrix of order 2^32 or more is an `InvalidInput` error.
 - `use_static_row_indices = false` rebuilds the pattern on every factorization.
 
-On an AC-OPF KKT with 1.5 million unknowns a `Solver` holds 804 MB instead of
-1018 MB after refactoring. `WorkEstimate::workspace_bytes`, `analysis_bytes`
-and `peak_bytes` drop to match. Factors are bit-identical.
+On an AC-OPF KKT with 1.5 million unknowns a `Solver` holds 768 MB instead of
+1018 MB after refactoring. `WorkEstimate::workspace_bytes`, `analysis_bytes`,
+`factor_index_bytes` and `peak_bytes` drop to match. Factors are bit-identical.
 
 ### Changed - a child that adds no explicit zeros merges into a parent of any width (#266)
 
