@@ -1,0 +1,30 @@
+#+TITLE: Session 2026-12-24-01
+#+DATE: 2026-12-24
+
+* 14:20 :amalgamation:issue266:prototype:
+Prototype of the #266 rule in a scratch copy, on lattice KKTs: serial 0.94x
+(sparse lattice, n=240k) and 0.70x (full lattice, n=154k). Only the two
+digest-pinned tests failed, both by design of the change.
+
+* 14:27 :amalgamation:issue266:fixtures:
+Built AC-OPF KKTs from MATPOWER grids. case13659pegase gives n = 349,358; the
+issue reports 349,359 for POUNCE's, so the formulation matches closely. The
+barrier values are invented.
+
+* 14:35 :amalgamation:issue266:tests:
+Tests first: with the field but no rule, 3 of 5 new tests failed
+(=[(0,1,3),(1,2,5),(3,3,3)]= instead of =[(0,1,3),(1,5,5)]=). With the rule all
+pass, and with the switch off the pinned digests pass unchanged.
+
+* 14:45 :amalgamation:issue266:benchmark:surprise:
+Real grids do not reproduce the lattice gain: 13659pegase 0.999 serial,
+ACTIVSg25k 1.013 serial / 0.980 parallel over 25 pairs. An A/A control on the
+same matrix gives 1.001 / 0.978, so that is noise. A first run with 7 pairs had
+shown 1.055 parallel with 1/7 wins: too few pairs to read. Lattices keep their
+gain (0.944 / 0.896 and 0.774 / 0.719).
+
+* 15:05 :benchmark:issue266:noise:
+ACTIVSg70k parallel looked slower: median 1.052 (4 pairs), 1.048 (14 pairs, 4
+wins). A 40-pair parallel-only run gave 0.985, minimum 0.988, 23/40 wins. Not a
+regression. On this 4-core container, medians of under about 25 pairs are off by
+5% on matrices this large.
