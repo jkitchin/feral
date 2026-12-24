@@ -1730,15 +1730,15 @@ pub struct FactorWorkspace {
     /// precomputed `value_map` instead of rebuilding triplets and
     /// re-sorting through `CscMatrix::from_triplets`.
     pub(crate) permute_cache: Option<PermuteCache>,
-    /// Issue #237: set by `Solver::factor_impl` (only) when it has just
-    /// compared this call's input pattern exactly against the pattern of
-    /// its previous factorization and found it unchanged. The drivers
-    /// consume it (`std::mem::take`) at the value permutation, so it
-    /// covers exactly one driver call and a later direct-API call through
-    /// the same workspace cannot inherit it. When set (and
-    /// `pattern_reused_hint` is on), the permute warm path skips its own
-    /// `O(nnz)` re-comparison of `col_ptr` / `row_idx`.
-    pub(crate) pattern_verified: bool,
+    /// Issues #237, #268: this call's input pattern, set by
+    /// `Solver::factor_impl` (only), which has just compared it exactly
+    /// with the input matrix or copied it from there. The drivers consume
+    /// it (`Option::take`) at the value permutation, so it covers exactly
+    /// one driver call and a later direct-API call through the same
+    /// workspace cannot inherit it. The permute cache keeps this handle
+    /// instead of a copy of its own, and a warm call given the very
+    /// pattern the cache was built from skips the `O(nnz)` re-comparison.
+    pub(crate) input_pattern: Option<Arc<InputPattern>>,
     /// Issue #153: per-supernode output buffers recycled from the
     /// previous factorization of the same pattern, indexed by supernode
     /// (postorder). Filled by [`FactorWorkspace::begin_recycle`] (called
@@ -1761,6 +1761,28 @@ pub(crate) struct RecycledNode {
     row_indices: Vec<usize>,
 }
 
+/// `col_ptr` and `row_idx` of an input matrix. Shared between
+/// `Solver::last_pattern` and [`PermuteCache`] (issue #268).
+#[derive(Debug, Default)]
+pub(crate) struct InputPattern {
+    pub(crate) col_ptr: Vec<usize>,
+    pub(crate) row_idx: Vec<usize>,
+}
+
+impl InputPattern {
+    pub(crate) fn of(matrix: &CscMatrix) -> Self {
+        Self {
+            col_ptr: matrix.col_ptr.clone(),
+            row_idx: matrix.row_idx.clone(),
+        }
+    }
+
+    /// Exact comparison, `O(n + nnz)`.
+    pub(crate) fn matches(&self, matrix: &CscMatrix) -> bool {
+        self.col_ptr == matrix.col_ptr && self.row_idx == matrix.row_idx
+    }
+}
+
 /// Cached permute structure. See `FactorWorkspace::permute_cache`.
 ///
 /// The structure (`col_ptr`, `row_idx`) of P·A·Pᵀ depends only on the
@@ -1777,7 +1799,7 @@ pub(crate) struct PermuteCache {
     input_n: usize,
     /// Input matrix nnz at cache build (`matrix.values.len()`).
     input_nnz: usize,
-    /// Input `col_ptr` at cache build. The permuted structure and
+    /// Input pattern at cache build. The permuted structure and
     /// `value_map` are a pure function of the input *pattern*
     /// (`col_ptr` + `row_idx`) and `perm_inv`; the warm path is valid
     /// only if all three are byte-identical to the build-time inputs.
@@ -1788,10 +1810,11 @@ pub(crate) struct PermuteCache {
     /// so a fingerprint collision can never reintroduce that silent
     /// wrong answer; the compare is O(n + nnz), still strictly cheaper
     /// than the `from_triplets` sort the warm path skips.
-    input_col_ptr: Vec<usize>,
-    /// Input `row_idx` at cache build (see `input_col_ptr`).
-    input_row_idx: Vec<usize>,
-    /// `perm_inv` at cache build (see `input_col_ptr`).
+    ///
+    /// The `Solver`'s own handle when it supplied one, so the pattern is
+    /// held once (issue #268).
+    pub(crate) input_pattern: Arc<InputPattern>,
+    /// `perm_inv` at cache build (see `input_pattern`).
     input_perm_inv: Vec<usize>,
     /// Issue #237: the permuted matrix itself (pattern + value buffer),
     /// kept between calls so a warm call overwrites its values in place
@@ -2302,14 +2325,14 @@ fn factorize_multifrontal_with_schur_inner(
         symbolic.perm.iter().map(|&old| scaling_user[old]).collect();
 
     // Issue #237: consumed here — covers this one driver call only.
-    let pattern_verified = std::mem::take(&mut ws.pattern_verified);
+    let input_pattern = ws.input_pattern.take();
     let (permuted, _) = permute_csc_values_with_cache(
         matrix,
         &symbolic.perm,
         &symbolic.perm_inv,
         false,
         params.pattern_reused_hint,
-        pattern_verified,
+        input_pattern,
         &mut ws.permute_cache,
     )?;
     // Issue #56 Lever A.1: `symbolic.permuted_pattern` is the full
@@ -2550,14 +2573,14 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
     // that dominated the prologue on Thomson IPM trajectories.
     let t_phase = tic();
     // Issue #237: consumed here — covers this one driver call only.
-    let pattern_verified = std::mem::take(&mut ws.pattern_verified);
+    let input_pattern = ws.input_pattern.take();
     let (permuted, from_triplets_us) = permute_csc_values_with_cache(
         matrix,
         &symbolic.perm,
         &symbolic.perm_inv,
         profiling,
         params.pattern_reused_hint,
-        pattern_verified,
+        input_pattern,
         &mut ws.permute_cache,
     )?;
     bd.permute_us = toc(t_phase);
@@ -2677,7 +2700,12 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
                         let recycled = ws.take_recycled(m);
                         let node = match factor_one_small_leaf(
                             m,
-                            &group.member_rows[i],
+                            // Issue #268: the analysis leaves `member_rows`
+                            // empty; a leaf's static rows are the same list.
+                            match group.member_rows.get(i) {
+                                Some(rows) => rows,
+                                None => symbolic.static_rows(m),
+                            },
                             symbolic,
                             &permuted,
                             &scaling_pivot_order,
@@ -3353,7 +3381,7 @@ fn assemble_children<L: BlockLayout>(
 /// * `n_delayed_in == 0`, `expanded_ncol == own_ncol`.
 /// * No extend-add pass (the children loop is empty anyway).
 /// * `row_indices` is passed in pre-computed at symbolic time
-///   (`SmallLeafGroup::member_rows`), saving the per-front
+///   (`SymbolicFactorization::static_rows`), saving the per-front
 ///   `build_row_indices` call and its `build_delayed`/`build_seen`
 ///   scratch churn on every leaf.
 ///
@@ -3792,14 +3820,14 @@ pub fn factorize_multifrontal_supernodal_parallel_with_workspace(
     // (cold call or pattern change) this rebuilds and repopulates the cache,
     // exactly as the sequential driver does.
     // Issue #237: consumed here — covers this one driver call only.
-    let pattern_verified = std::mem::take(&mut ws.pattern_verified);
+    let input_pattern = ws.input_pattern.take();
     let (permuted, _) = permute_csc_values_with_cache(
         matrix,
         &symbolic.perm,
         &symbolic.perm_inv,
         false,
         params.pattern_reused_hint,
-        pattern_verified,
+        input_pattern,
         &mut ws.permute_cache,
     )?;
     if let (Some(t), Some(start)) = (telemetry, t_phase) {
@@ -4842,7 +4870,7 @@ fn permute_csc_values_with_cache(
     perm_inv: &[usize],
     profile: bool,
     pattern_reused_hint: bool,
-    pattern_verified: bool,
+    input_pattern: Option<Arc<InputPattern>>,
     cache: &mut Option<PermuteCache>,
 ) -> Result<(CscMatrix, u64), FeralError> {
     let n = matrix.n;
@@ -4856,21 +4884,30 @@ fn permute_csc_values_with_cache(
     // to the cold rebuild rather than scatter values through a stale
     // structure.
     //
-    // Issue #237: `pattern_verified` (the Solver compared the input
-    // pattern exactly against its previous factorization's this call)
-    // skips the `O(nnz)` `col_ptr` / `row_idx` re-comparison. The size
-    // checks and the `O(n)` `perm_inv` comparison always run: the
-    // Solver's check covers the pattern, not the ordering.
+    // Issue #237: `input_pattern` is the Solver's copy of this call's
+    // pattern, already checked against `matrix`. If the cache was built
+    // from that same allocation, the `O(nnz)` `col_ptr` / `row_idx`
+    // comparison is skipped. The size checks and the `O(n)` `perm_inv`
+    // comparison always run: the Solver's check covers the pattern, not
+    // the ordering.
+    debug_assert!(input_pattern.as_ref().is_none_or(|p| p.matches(matrix)));
     if pattern_reused_hint {
         if let Some(c) = cache.as_mut() {
             if c.permuted.is_some()
                 && c.input_n == n
                 && c.input_nnz == nnz
                 && c.route.len() == nnz
-                && (pattern_verified
-                    || (c.input_col_ptr == matrix.col_ptr && c.input_row_idx == matrix.row_idx))
+                && (input_pattern
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &c.input_pattern))
+                    || c.input_pattern.matches(matrix))
                 && c.input_perm_inv.as_slice() == perm_inv
             {
+                // Equal pattern in another allocation (the Solver dropped
+                // and rebuilt its analysis): keep only the Solver's.
+                if let Some(p) = input_pattern.as_ref() {
+                    c.input_pattern = Arc::clone(p);
+                }
                 if let Some(mut permuted) = c.permuted.take() {
                     write_permuted_values(&c.route, &matrix.values, &mut permuted.values);
                     return Ok((permuted, 0));
@@ -4913,8 +4950,8 @@ fn permute_csc_values_with_cache(
                 *cache = Some(PermuteCache {
                     input_n: n,
                     input_nnz: nnz,
-                    input_col_ptr: matrix.col_ptr.clone(),
-                    input_row_idx: matrix.row_idx.clone(),
+                    input_pattern: input_pattern
+                        .unwrap_or_else(|| Arc::new(InputPattern::of(matrix))),
                     input_perm_inv: perm_inv.to_vec(),
                     permuted: None,
                     route,
@@ -6506,7 +6543,7 @@ mod tests {
         // One-shot: hint off, empty cache.
         let mut cache: Option<PermuteCache> = None;
         let (permuted, _us) =
-            permute_csc_values_with_cache(&m, &perm, &perm_inv, false, false, false, &mut cache)
+            permute_csc_values_with_cache(&m, &perm, &perm_inv, false, false, None, &mut cache)
                 .unwrap();
 
         // Permuted matrix is correct (identity perm ⇒ equals input).
@@ -6528,7 +6565,7 @@ mod tests {
         // blanket disable.
         let mut warm_cache: Option<PermuteCache> = None;
         let (_permuted2, _us2) =
-            permute_csc_values_with_cache(&m, &perm, &perm_inv, true, true, false, &mut warm_cache)
+            permute_csc_values_with_cache(&m, &perm, &perm_inv, true, true, None, &mut warm_cache)
                 .unwrap();
         assert!(
             warm_cache.is_some(),
@@ -6705,18 +6742,17 @@ mod tests {
 
         // Warm-reuse caller builds A's cache (hint=true cold call).
         let mut cache: Option<PermuteCache> = None;
-        permute_csc_values_with_cache(&a, &perm, &perm_inv, false, true, false, &mut cache)
-            .unwrap();
+        permute_csc_values_with_cache(&a, &perm, &perm_inv, false, true, None, &mut cache).unwrap();
         assert!(cache.is_some());
 
         // A one-shot (hint=false) call on pattern B follows.
-        permute_csc_values_with_cache(&b, &perm, &perm_inv, false, false, false, &mut cache)
+        permute_csc_values_with_cache(&b, &perm, &perm_inv, false, false, None, &mut cache)
             .unwrap();
 
         // Warm call on pattern B must equal the canonical permutation of
         // B — NOT B's values scattered through A's structure.
         let (warm_b, _) =
-            permute_csc_values_with_cache(&b, &perm, &perm_inv, false, true, false, &mut cache)
+            permute_csc_values_with_cache(&b, &perm, &perm_inv, false, true, None, &mut cache)
                 .unwrap();
         let (canon_b, _) = permute_csc_values(&b, &perm, &perm_inv, false).unwrap();
         assert_eq!(warm_b.col_ptr, canon_b.col_ptr, "stale-pattern col_ptr");
@@ -6748,7 +6784,7 @@ mod tests {
         let perm1: Vec<usize> = (0..n).collect();
         let perm1_inv: Vec<usize> = (0..n).collect();
         let mut cache: Option<PermuteCache> = None;
-        permute_csc_values_with_cache(&m, &perm1, &perm1_inv, false, true, false, &mut cache)
+        permute_csc_values_with_cache(&m, &perm1, &perm1_inv, false, true, None, &mut cache)
             .unwrap();
         assert!(cache.is_some());
 
@@ -6759,7 +6795,7 @@ mod tests {
             perm2_inv[p] = i;
         }
         let (warm, _) =
-            permute_csc_values_with_cache(&m, &perm2, &perm2_inv, false, true, false, &mut cache)
+            permute_csc_values_with_cache(&m, &perm2, &perm2_inv, false, true, None, &mut cache)
                 .unwrap();
         let (canon, _) = permute_csc_values(&m, &perm2, &perm2_inv, false).unwrap();
         assert_eq!(warm.col_ptr, canon.col_ptr, "stale-perm col_ptr");
@@ -6780,7 +6816,7 @@ mod tests {
     /// Issue #237: the in-place warm path must reproduce the cold
     /// `permute_csc_values` output (`from_triplets`, an independent code
     /// path) bit for bit, across value changes, with and without the
-    /// Solver's `pattern_verified` signal, on both a bijective value map
+    /// Solver's `input_pattern` handle, on both a bijective value map
     /// and one with a `(i, j)` / `(j, i)` duplicate pair.
     ///
     /// One pre-existing difference is kept on purpose: the cold path
@@ -6820,7 +6856,7 @@ mod tests {
             }
             let mut cache: Option<PermuteCache> = None;
             let (cold, _) = permute_csc_values_with_cache(
-                &base, &perm, &perm_inv, false, true, false, &mut cache,
+                &base, &perm, &perm_inv, false, true, None, &mut cache,
             )
             .unwrap();
             let (oracle, _) = permute_csc_values(&base, &perm, &perm_inv, false).unwrap();
@@ -6839,13 +6875,16 @@ mod tests {
             assert!(ws.permute_cache.as_ref().unwrap().permuted.is_some());
 
             let mut m = base.clone();
+            let shared = Arc::new(InputPattern::of(&base));
             for step in 0..4 {
                 for (k, v) in m.values.iter_mut().enumerate() {
                     if v.to_bits() != (-0.0f64).to_bits() {
                         *v *= 1.0 + 0.01 * ((k + step) % 5) as f64;
                     }
                 }
-                let verified = step % 2 == 0;
+                // Steps 0 and 2: the Solver's handle (new to the cache, then
+                // the same one again). Others: none, so a full compare.
+                let handle = (step % 2 == 0).then(|| Arc::clone(&shared));
                 let buf_ptr = ws
                     .permute_cache
                     .as_ref()
@@ -6857,7 +6896,7 @@ mod tests {
                     &perm_inv,
                     false,
                     true,
-                    verified,
+                    handle,
                     &mut ws.permute_cache,
                 )
                 .unwrap();
@@ -6878,6 +6917,10 @@ mod tests {
                     "{name} step {step}: warm path must keep 0.23.0's +0.0"
                 );
                 ws.restore_permuted(warm);
+                assert!(
+                    Arc::ptr_eq(&ws.permute_cache.as_ref().unwrap().input_pattern, &shared),
+                    "{name} step {step}: cache must adopt the shared pattern"
+                );
             }
         }
     }
@@ -6902,25 +6945,25 @@ mod tests {
         }
         let mut cache: Option<PermuteCache> = None;
         // Cold build; the returned matrix is dropped (never restored).
-        let _ = permute_csc_values_with_cache(&m, &perm, &perm_inv, false, true, true, &mut cache)
+        let _ = permute_csc_values_with_cache(&m, &perm, &perm_inv, false, true, None, &mut cache)
             .unwrap();
         assert!(cache.as_ref().unwrap().permuted.is_none());
         let mut m2 = m.clone();
         m2.values[3] = -7.5;
         let (out, _) =
-            permute_csc_values_with_cache(&m2, &perm, &perm_inv, false, true, true, &mut cache)
+            permute_csc_values_with_cache(&m2, &perm, &perm_inv, false, true, None, &mut cache)
                 .unwrap();
         let (oracle, _) = permute_csc_values(&m2, &perm, &perm_inv, false).unwrap();
         assert_csc_bits_eq(&out, &oracle, "lost buffer");
         assert!(cache.is_some(), "cold fallback must rebuild the cache");
     }
 
-    /// Issue #237: both drivers consume `pattern_verified` (one call
+    /// Issue #237: both drivers consume `input_pattern` (one call
     /// only), hand the permuted matrix back to the cache, and produce
     /// factors bit-identical to a fresh cache-less factorization on the
     /// warm, in-place call.
     #[test]
-    fn drivers_consume_pattern_verified_and_restore_buffer_issue_237() {
+    fn drivers_consume_input_pattern_and_restore_buffer_issue_237() {
         let n = 48usize;
         let mut rows: Vec<usize> = Vec::new();
         let mut cols: Vec<usize> = Vec::new();
@@ -6956,6 +6999,7 @@ mod tests {
 
         let mut params = make_params();
         params.pattern_reused_hint = true;
+        let pattern = Arc::new(InputPattern::of(&m));
         for parallel in [false, true] {
             let mut ws = FactorWorkspace::new();
             let run = |ws: &mut FactorWorkspace, a: &CscMatrix| {
@@ -6965,11 +7009,11 @@ mod tests {
                     factorize_multifrontal_supernodal_with_workspace(a, &sym, &params, ws)
                 }
             };
-            ws.pattern_verified = true;
+            ws.input_pattern = Some(Arc::clone(&pattern));
             run(&mut ws, &m).unwrap();
             assert!(
-                !ws.pattern_verified,
-                "parallel={parallel}: flag not consumed"
+                ws.input_pattern.is_none(),
+                "parallel={parallel}: pattern not consumed"
             );
             assert!(
                 ws.permute_cache
@@ -6977,9 +7021,9 @@ mod tests {
                     .is_some_and(|c| c.permuted.is_some()),
                 "parallel={parallel}: buffer not handed back"
             );
-            ws.pattern_verified = true;
+            ws.input_pattern = Some(Arc::clone(&pattern));
             let (f, i) = run(&mut ws, &m2).unwrap();
-            assert!(!ws.pattern_verified);
+            assert!(ws.input_pattern.is_none());
             assert!(ws
                 .permute_cache
                 .as_ref()

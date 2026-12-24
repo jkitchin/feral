@@ -1904,8 +1904,12 @@ fn symbolic_finish(prefix: SymbolicPrefix) -> SymbolicFactorization {
     // `small_leaf` gate is `On`. O(n_snodes), no allocations beyond
     // the groups themselves.
     let t_slg = prof.map(|_| std::time::Instant::now());
-    let (small_leaf_groups, snode_group) =
-        find_small_leaf_groups(&supernodes, &permuted_pattern, &snode_params.small_leaf);
+    let (small_leaf_groups, snode_group) = small_leaf::group_small_leaves(
+        &supernodes,
+        &permuted_pattern,
+        &snode_params.small_leaf,
+        false,
+    );
     if let Some(t) = t_slg {
         record_stage(prof, "small_leaf_groups", t);
     }
@@ -2198,8 +2202,12 @@ fn symbolic_factorize_with_schur_inner(
 
     // Step 9: small-leaf grouping (consumed at numeric time only when
     // the small_leaf gate is On). Same as the standard pipeline.
-    let (small_leaf_groups, snode_group) =
-        find_small_leaf_groups(&supernodes, &permuted_pattern, &effective_params.small_leaf);
+    let (small_leaf_groups, snode_group) = small_leaf::group_small_leaves(
+        &supernodes,
+        &permuted_pattern,
+        &effective_params.small_leaf,
+        false,
+    );
 
     // Step 10: contribution sizes + peak memory.
     let contrib_sizes: Vec<usize> = supernodes.iter().map(|s| s.contrib_size()).collect();

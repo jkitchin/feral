@@ -142,7 +142,7 @@ fn profile_matrix(label: &str, mtx_path: &str, prof: &mut Profile) {
         for (i, &_snode_idx) in group.members.iter().enumerate() {
             let snode = &sym.supernodes[group.members[i]];
             let own_ncol = snode.ncol;
-            let row_indices = &group.member_rows[i];
+            let row_indices = sym.static_rows(group.members[i]);
             if row_indices.is_empty() || own_ncol == 0 {
                 continue;
             }

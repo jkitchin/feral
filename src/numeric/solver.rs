@@ -15,7 +15,8 @@ use crate::inertia::Inertia;
 use crate::numeric::condition::estimate_condition_1norm;
 use crate::numeric::factorize::{
     factorize_multifrontal_parallel_with_workspace, factorize_multifrontal_with_workspace,
-    EarlyAssembly, FactorWorkspace, NumericParams, ProfileReport, Profiler, SparseFactors,
+    EarlyAssembly, FactorWorkspace, InputPattern, NumericParams, ProfileReport, Profiler,
+    SparseFactors,
 };
 use crate::numeric::reanalysis::{
     cheaper_by_margin, cost_ratio_fires, effective, is_probe_index, pick, probes_allowed,
@@ -562,7 +563,10 @@ pub struct Solver {
     /// miss, dropping entries and corrupting the factor/inertia with no error.
     /// The exact `O(n + nnz)` compare on a fingerprint hit forecloses that
     /// (issue #121), mirroring the permute-cache's REG-1 stored-pattern rule.
-    last_pattern: Option<(Vec<usize>, Vec<usize>)>,
+    ///
+    /// Shared with the workspace's permute cache, so the pattern is held once
+    /// (issue #268).
+    last_pattern: Option<Arc<InputPattern>>,
     /// Diagnostic counter: number of times `symbolic_factorize` was
     /// called from this `Solver`. Used by integration tests to
     /// verify the cache-reuse property and by future telemetry.
@@ -2083,9 +2087,10 @@ impl Solver {
         // outside the driver on a 6 M-nnz KKT) is skipped. A mismatch
         // usually exits the compare early; then, and on a first call,
         // the fingerprint is computed as before.
-        let exact_pattern_match = self.last_pattern.as_ref().is_some_and(|(cp, ri)| {
-            cp.as_slice() == matrix.col_ptr && ri.as_slice() == matrix.row_idx
-        });
+        let exact_pattern_match = self
+            .last_pattern
+            .as_ref()
+            .is_some_and(|p| p.matches(matrix));
         let fp = match (exact_pattern_match, self.last_pattern_fingerprint) {
             (true, Some(stored)) => stored,
             _ => PatternFingerprint::of(matrix),
@@ -2223,7 +2228,7 @@ impl Solver {
                     // Store the exact pattern (issue #121) so a future
                     // fingerprint hit is confirmed by an exact compare, never
                     // reused on a hash collision. Cloned only on a cache miss.
-                    self.last_pattern = Some((matrix.col_ptr.clone(), matrix.row_idx.clone()));
+                    self.last_pattern = Some(Arc::new(InputPattern::of(matrix)));
                 }
                 Err(e) => return FactorStatus::FatalError(e),
             }
@@ -2501,10 +2506,11 @@ impl Solver {
         // reads `last_factors`. Memory only — the reused buffers are
         // fully re-initialized (tests/factor_output_recycling.rs).
         self.workspace.begin_recycle(self.last_factors.take());
-        // Issue #237: `cache_valid` is the exact `col_ptr` / `row_idx`
-        // comparison above; tell the permute warm path so it does not
-        // repeat it. Consumed by the driver (one call only).
-        self.workspace.pattern_verified = cache_valid;
+        // Issues #237, #268: `last_pattern` is this matrix's pattern,
+        // compared or copied above. The permute cache shares it, and its
+        // warm path does not compare again. Consumed by the driver (one
+        // call only).
+        self.workspace.input_pattern = self.last_pattern.clone();
         let result = Self::dispatch_numeric(
             self.use_parallel,
             pool.as_ref(),
@@ -2514,8 +2520,8 @@ impl Solver {
             &effective_params,
         );
         // Issue #237: paths that never reach the permute (dense fast
-        // path) leave the flag set; never let it outlive this call.
-        self.workspace.pattern_verified = false;
+        // path) leave the handle set; never let it outlive this call.
+        self.workspace.input_pattern = None;
 
         // Issue #65: inertia-guided MC64 scaling fallback. When the user
         // configured `Auto`, the resolved scaling was NOT MC64, and the
@@ -2561,7 +2567,7 @@ impl Solver {
                 // Same #154 pool-or-sequential dispatch as the initial
                 // factor above — never the parallel driver bare.
                 // Issue #237: same matrix, same validation as above.
-                self.workspace.pattern_verified = cache_valid;
+                self.workspace.input_pattern = self.last_pattern.clone();
                 let retry = Self::dispatch_numeric(
                     self.use_parallel,
                     pool.as_ref(),
@@ -2570,7 +2576,7 @@ impl Solver {
                     symbolic,
                     &retry_params,
                 );
-                self.workspace.pattern_verified = false;
+                self.workspace.input_pattern = None;
                 match retry {
                     Ok((rf, ri)) if ri.zero < first_zero => {
                         effective_params.scaling = ScalingStrategy::Mc64Symmetric;
@@ -4454,6 +4460,55 @@ mod tests {
             PatternFingerprint::of(&b),
             "different col_ptr distribution must fingerprint differently"
         );
+    }
+
+    /// Issue #268: the input pattern is held once. The permute cache
+    /// must share `last_pattern`'s allocation after a warm refactor, after
+    /// the analysis is dropped and rebuilt for the same pattern, and after
+    /// a pattern change, in both drivers. Inertia by hand: all matrices
+    /// are diagonally dominant with a known count of negative diagonals.
+    #[test]
+    fn input_pattern_is_shared_with_the_permute_cache_issue_268() {
+        let banded = |n: usize, off: usize| {
+            let (mut r, mut c, mut v) = (vec![], vec![], vec![]);
+            for i in 0..n {
+                r.push(i);
+                c.push(i);
+                v.push(if i % 3 == 0 { -4.0 } else { 4.0 });
+                if i + off < n {
+                    r.push(i + off);
+                    c.push(i);
+                    v.push(1.0);
+                }
+            }
+            CscMatrix::from_triplets(n, &r, &c, &v).expect("banded")
+        };
+        // Same n and nnz would need the same `off`; these differ in both.
+        let (a, b) = (banded(600, 1), banded(600, 7));
+        let want = Inertia::new(400, 200, 0);
+        for parallel in [false, true] {
+            let mut s = Solver::new().with_parallel(parallel);
+            let factor = |s: &mut Solver, m: &CscMatrix, shared: bool, what: &str| {
+                let st = s.factor(m, Some(want.clone()));
+                assert!(matches!(st, FactorStatus::Success), "{what}: {st:?}");
+                let kept = s.last_pattern.as_ref().expect("pattern");
+                assert!(kept.matches(m), "{what}: wrong pattern kept");
+                assert!(s.workspace.input_pattern.is_none(), "{what}: handle left");
+                if shared {
+                    let c = s.workspace.permute_cache.as_ref().expect("cache");
+                    assert!(Arc::ptr_eq(kept, &c.input_pattern), "{what}: two copies");
+                }
+            };
+            // The first factorization of a pattern builds no permute cache.
+            factor(&mut s, &a, false, "a cold");
+            factor(&mut s, &a, true, "a warm 1");
+            factor(&mut s, &a, true, "a warm 2");
+            s.invalidate_symbolic_cache();
+            factor(&mut s, &a, false, "a rebuilt");
+            factor(&mut s, &a, true, "a rebuilt, warm");
+            factor(&mut s, &b, false, "b cold");
+            factor(&mut s, &b, true, "b warm");
+        }
     }
 
     /// F4 — issue #121: a forged fingerprint collision must NOT reuse the

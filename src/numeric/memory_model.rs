@@ -92,9 +92,9 @@ fn input_stored_nnz(sym: &SymbolicFactorization) -> usize {
 
 /// Numeric workspace and `Solver` caches of the sequential path, sized
 /// from the input: the permuted copy `P·A·Pᵀ` (kept by the permute cache
-/// after the call), the cache's copy of the input pattern, inverse
-/// permutation and value route, the pattern the `Solver` keeps for its
-/// fingerprint check, `row_map`, `build_seen`, the two scaling vectors,
+/// after the call), the input pattern (held once, by the `Solver` and the
+/// cache together: issue #268), the cache's inverse permutation and value
+/// route, `row_map`, `build_seen`, the two scaling vectors,
 /// the per-supernode contribution-slot vector and `is_root`.
 pub(crate) fn workspace_bytes(sym: &SymbolicFactorization) -> usize {
     let n = sym.n;
@@ -103,10 +103,9 @@ pub(crate) fn workspace_bytes(sym: &SymbolicFactorization) -> usize {
     let csc_pattern = (n + 1) * IB + nnz * IB;
     let permuted = csc_pattern + nnz * VB;
     let permute_cache = csc_pattern + n * IB + nnz * IB;
-    let solver_pattern = csc_pattern;
     let scratch = n * IB + n + 2 * n * VB;
     let slots = s * (size_of::<Option<ContribBlock<Packed>>>() + 1);
-    permuted + permute_cache + solver_pattern + scratch + slots
+    permuted + permute_cache + scratch + slots
 }
 
 /// The pooled frontal buffer's capacity (entries) after a sequence of

@@ -4,6 +4,19 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed - less memory held between factorizations (#268)
+
+- `Solver` and its permute cache each kept a copy of the input pattern
+  (`col_ptr`, `row_idx`). They now share one.
+- `SymbolicFactorization::small_leaf_groups[k].member_rows` is empty: it
+  repeated `static_rows` for every small leaf, whether or not batching was on.
+  Read `static_rows(members[i])` instead. The public `find_small_leaf_groups`
+  still fills it.
+
+On an AC-OPF KKT with 1.5 million unknowns a `Solver` holds 950 MB instead of
+1018 MB after refactoring. `WorkEstimate::workspace_bytes`, `analysis_bytes`
+and `peak_bytes` drop to match. Factors are bit-identical.
+
 ### Changed - a child that adds no explicit zeros merges into a parent of any width (#266)
 
 Supernode amalgamation now also merges an adjacent child whose contribution
