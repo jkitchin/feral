@@ -30,20 +30,25 @@ On an AC-OPF KKT with 1.5 million unknowns a `Solver` holds 768 MB instead of
 1018 MB after refactoring. `WorkEstimate::workspace_bytes`, `analysis_bytes`,
 `factor_index_bytes` and `peak_bytes` drop to match. Factors are bit-identical.
 
-### Fixed - `peak_bytes` bounds a first factorization on low-fill matrices (#268)
+### Fixed - `peak_bytes` bounds first and repeat factorizations (#268)
 
 - `WorkEstimate::peak_bytes` left out what the analysis holds while it runs and
-  the triplets the first value permutation is built from. On matrices with
-  little fill (tridiagonal, trees, narrow bands) those are the peak, and the
-  first `Solver::factor` used up to 1.7x the prediction (2.4x under
-  `AutoRace`). `peak_bytes` is now the largest of the three stages, so
-  `max_factor_bytes` can refuse a low-fill matrix it used to admit.
+  the triplets the values are permuted from. On matrices with little fill
+  (tridiagonal, trees, narrow bands) those are the peak, and the first
+  `Solver::factor` used up to 1.7x the prediction (2.4x under `AutoRace`).
+- It also left out that a later call on the same `Solver` reuses the previous
+  factor's buffers, so the whole factor is live from the start. Repeat calls
+  exceeded the prediction on every matrix measured, by 20% on a 250 x 250 grid.
+- `peak_bytes` is now the largest of these stages. **`max_factor_bytes` can
+  refuse a matrix it used to admit**, also for callers that factor once.
+- Not covered: delayed pivots, which depend on the values, and the second
+  factorization of the MC64 retry on singular matrices.
 - **API addition:** `WorkEstimate::{analysis_peak_bytes,
-  first_permute_peak_bytes}` and `SymbolicFactorization::analysis_peak_bytes`.
-  A struct literal of either type needs the new fields.
-- `peak_bytes_parallel` also counts the thread pool (8 KB per thread).
-- Later factorizations with the same `Solver` still hold the previous factor
-  and can exceed `peak_bytes`, as before.
+  first_permute_peak_bytes, repeat_peak_bytes}` and
+  `SymbolicFactorization::analysis_peak_bytes`. A struct literal of either type
+  needs the new fields.
+- `peak_bytes_parallel` also counts the thread pool (8 KB per thread) and the
+  buffers waiting to be reused.
 
 ### Changed - a child that adds no explicit zeros merges into a parent of any width (#266)
 

@@ -21,19 +21,21 @@
 //!    per worker.
 //!
 //! On a matrix with little fill the first factorization peaks elsewhere, and
-//! `peak_bytes` is the largest of three figures (review of issue #268):
+//! `peak_bytes` is the largest of four figures (review of issue #268):
 //! the sum of the terms above, the analysis's own working arrays
-//! ([`count_arrays`] and below, recorded while it runs), and the triplet rebuild of
-//! the first value permutation ([`first_permute_peak`]).
+//! ([`count_arrays`] and below, recorded while it runs), the triplet rebuild of the
+//! first value permutation ([`first_permute_peak`]), and a later call on the
+//! same pattern ([`repeat_peak`]).
 //!
 //! Every term assumes no delayed pivots: a delay moves columns into a
 //! larger parent front and grows the factor beyond this model.
 
 use std::mem::size_of;
+use std::sync::Mutex;
 
 use crate::dense::factor::{recycle_cap_limit, recycled_block_cap};
 use crate::numeric::contrib::{ContribBlock, Packed};
-use crate::numeric::factorize::NodeFactors;
+use crate::numeric::factorize::{NodeFactors, RecycledNode};
 use crate::sparse::csc::CscPattern;
 use crate::symbolic::supernode::Supernode;
 use crate::symbolic::{OrderingMethod, SymbolicFactorization};
@@ -249,13 +251,66 @@ fn block_bytes_bound(sn: &Supernode) -> usize {
 /// block is then extracted into the pooled buffer, keeping its capacity,
 /// so block capacities are simulated, not just their lengths.
 pub(crate) fn sequential_numeric_peak(sym: &SymbolicFactorization) -> usize {
+    walk_fronts(sym, None).peak
+}
+
+/// High-water of a repeat `Solver::factor` on the same pattern, analysis and
+/// caches included (issue #268 review). The previous factor's buffers are
+/// handed back to the driver, which takes them one node at a time, so the
+/// whole stored factor is live from the start, with the frontal buffer, the
+/// kernel scratch and the recycled block at their final size. Two peaks:
+///
+/// - the second call permutes the values from triplets once more, because
+///   the first does not build the permute cache (a one-shot caller would
+///   not use it);
+/// - the numeric phase, over the full factor instead of a growing one.
+///
+/// A call that reuses an MC64 scaling also holds the cached vector with its
+/// mask, the copy handed to the driver, and the driver's own copy of its
+/// parameters.
+pub(crate) fn repeat_peak(sym: &SymbolicFactorization) -> usize {
+    let first = walk_fronts(sym, None);
+    let stored: usize = sym
+        .supernodes
+        .iter()
+        .map(|sn| node_value_bytes(sn) + node_index_bytes(sn) + node_rounding_bytes(sn))
+        .sum();
+    let scaling = sym.n * (3 * VB + 1);
+    let recycled = sym.supernodes.len() * size_of::<Option<RecycledNode>>();
+    let permute = first_permute_peak(sym) + stored + first.kept();
+    let numeric = analysis_heap_bytes(sym)
+        + workspace_bytes(sym)
+        + stored
+        + walk_fronts(sym, Some(&first)).peak;
+    permute.max(numeric) + scaling + recycled
+}
+
+/// What [`walk_fronts`] reports: the high-water, and the buffers the
+/// workspace keeps for the next call.
+struct FrontWalk {
+    peak: usize,
+    front_cap: usize,
+    pool: Option<usize>,
+    max_rows: usize,
+}
+
+impl FrontWalk {
+    fn kept(&self) -> usize {
+        (self.front_cap + self.pool.unwrap_or(0)) * VB + kernel_scratch_bytes(self.max_rows)
+    }
+}
+
+/// The postorder walk of the sequential driver. With `prev`, the walk of a
+/// repeat call: it starts from the buffers `prev` left and does not count
+/// the stored factor, which the caller adds whole.
+fn walk_fronts(sym: &SymbolicFactorization, prev: Option<&FrontWalk>) -> FrontWalk {
     let sns = &sym.supernodes;
     let mut cap_of = vec![0usize; sns.len()];
     let mut stored = 0usize;
     let mut live = 0usize;
-    let mut front_cap = 0usize;
-    let mut pool: Option<usize> = None;
-    let mut max_rows = 0usize;
+    let mut front_cap = prev.map_or(0, |p| p.front_cap);
+    let mut pool = prev.and_then(|p| p.pool);
+    let mut max_rows = prev.map_or(0, |p| p.max_rows);
     let mut peak = 0usize;
     for (k, sn) in sns.iter().enumerate() {
         front_cap = grow_pool(front_cap, sn.nrow);
@@ -272,7 +327,9 @@ pub(crate) fn sequential_numeric_peak(sym: &SymbolicFactorization) -> usize {
                 }
             }
         }
-        stored += node_value_bytes(sn) + node_index_bytes(sn) + node_rounding_bytes(sn);
+        if prev.is_none() {
+            stored += node_value_bytes(sn) + node_index_bytes(sn) + node_rounding_bytes(sn);
+        }
         let len = packed_len(sn);
         if len > 0 {
             cap_of[k] = recycled_block_cap(pool.take(), len);
@@ -280,7 +337,12 @@ pub(crate) fn sequential_numeric_peak(sym: &SymbolicFactorization) -> usize {
         }
         peak = peak.max(stored + live + front_cap * VB + held(pool));
     }
-    peak
+    FrontWalk {
+        peak,
+        front_cap,
+        pool,
+        max_rows,
+    }
 }
 
 /// The parallel task-graph driver's extra memory over the factor.
@@ -377,9 +439,11 @@ pub(crate) fn parallel_model(
         running.push(acc);
     }
     // Shared: contribution slots, result slots, the task plan (owned
-    // lists, parent/pending/flop arrays, is_root), and the rounding of the
-    // stored factor's short vectors.
+    // lists, parent/pending/flop arrays, is_root), the previous factor's
+    // buffers waiting to be reused (their contents are the stored factor),
+    // and the rounding of the stored factor's short vectors.
     let shared = s * (slot + size_of::<Option<NodeFactors>>())
+        + s * size_of::<Mutex<Option<RecycledNode>>>()
         + s * (3 * IB + 2 * IB + 1 + 8)
         + sns.iter().map(node_rounding_bytes).sum::<usize>();
 

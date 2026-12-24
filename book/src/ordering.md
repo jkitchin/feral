@@ -166,15 +166,18 @@ match solver.factor(&kkt, None) {
 There are two checks. The first runs right after the ordering, on the
 predicted factor size, before the analysis allocates anything that scales
 with the factor. The second runs at the end of the analysis, on
-`WorkEstimate::peak_bytes`: the predicted high-water of a first
-`Solver::factor` on the sequential driver. (A later call on the same `Solver`
-also holds the previous factor and can use more.) That figure counts the factor as stored (dense
+`WorkEstimate::peak_bytes`: the predicted high-water of `Solver::factor` on
+the sequential driver, over the first and later calls on one pattern. That
+figure counts the factor as stored (dense
 supernode blocks, including the explicit zeros amalgamation adds), each
 supernode's index data, the analysis the `Solver` keeps, the numeric
 workspace and caches, and the contribution blocks, walked in the order the
-driver allocates and frees them. On a matrix with little fill the peak comes
-earlier, in the analysis's own working arrays or in the first permutation of
-the values; `peak_bytes` is the largest of the three. The same budget is available as
+driver allocates and frees them. On a matrix with little fill the peak can come
+earlier, in the analysis's own working arrays or in the permutation of the
+values. A later call holds the whole previous factor from the start, because it
+reuses those buffers. `peak_bytes` is the largest of these stages
+(`WorkEstimate::repeat_peak_bytes` is the last one). Delayed pivots depend on
+the values and are not predicted. The same budget is available as
 `SupernodeParams::max_factor_bytes` for callers of
 `symbolic_factorize_with_method`.
 

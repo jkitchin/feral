@@ -115,8 +115,8 @@ fn dense_factor_nnz_and_shape_match_the_closed_form() {
 #[test]
 fn peak_bytes_is_the_largest_of_its_documented_stages() {
     // The headline number a host budgets against must be the largest of its
-    // documented stages: the analysis, the first value permutation, and the
-    // sum of the numeric parts, on a matrix where the transient part is
+    // documented stages: the analysis, the first value permutation, the
+    // sum of the numeric parts, and a later call, on a matrix where the transient part is
     // actually non-zero. Issue #249 redefined it from `factor_bytes +
     // peak_contrib_bytes` (which ran 1.4-2.6x below the measured
     // high-water) to analysis + workspace + the simulated numeric peak.
@@ -127,9 +127,12 @@ fn peak_bytes_is_the_largest_of_its_documented_stages() {
         numeric
             .max(e.analysis_peak_bytes)
             .max(e.first_permute_peak_bytes)
+            .max(e.repeat_peak_bytes)
             + 4096
     );
-    // A tridiagonal factor is small: the analysis decides.
+    // A tridiagonal factor is small: the analysis decides a first call. A
+    // later call holds the whole factor from the start.
+    assert!(e.repeat_peak_bytes > numeric);
     assert!(e.analysis_peak_bytes > numeric);
     assert!(e.n_supernodes > 1, "expected a real supernode tree");
     assert!(e.peak_contrib_bytes > 0);

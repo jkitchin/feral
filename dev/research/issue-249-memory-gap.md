@@ -219,3 +219,8 @@ Predicted / measured before and after (n = 20,000, default ordering,
 `tests/issue249_memory_model.rs`): diagonal 0.85 -> 1.01, tridiagonal
 0.83 -> 1.00, binary tree 0.82 -> 1.03, band 6 0.77 -> 1.00, band 20 (n = 5,000)
 0.58 -> 1.00, arrow 0.90 -> 1.03.
+
+Repeat calls, same test (n = 10,000; dense n = 300), first / repeat / predicted in
+MB: diagonal 8.57 / 10.09 / 10.35, tridiagonal 4.16 / 4.55 / 5.05, band 6
+7.26 / 9.44 / 9.95, dense 4.00 / 5.82 / 5.93. The dense repeat is the second
+call's triplet permute over the stored factor.

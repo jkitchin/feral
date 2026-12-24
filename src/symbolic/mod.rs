@@ -972,6 +972,11 @@ pub struct WorkEstimate {
     /// included: the permuted matrix is rebuilt from triplets once per
     /// pattern.
     pub first_permute_peak_bytes: usize,
+    /// High-water of a later `Solver::factor` on the same pattern, analysis
+    /// and caches included. The previous factor's buffers are reused, so the
+    /// whole factor is live from the start of the call. Usually the largest
+    /// stage.
+    pub repeat_peak_bytes: usize,
     /// Numeric workspace and `Solver` caches of the sequential path,
     /// proportional to the input: the permuted copy of the matrix, the
     /// permute cache, the pattern kept for the fingerprint check, `O(n)`
@@ -986,13 +991,12 @@ pub struct WorkEstimate {
     /// frontal pool, freeing blocks as their parents assemble them, and
     /// keeping the largest total.
     pub numeric_peak_bytes: usize,
-    /// Predicted high-water of a first `Solver::factor` under the
-    /// sequential driver: the largest of `analysis_bytes + workspace_bytes +
-    /// numeric_peak_bytes`, [`Self::analysis_peak_bytes`] and
-    /// [`Self::first_permute_peak_bytes`], plus 4 KB for small fixed
-    /// allocations. The last two decide on matrices with little fill.
-    /// A later call on the same `Solver` also holds the previous factor and
-    /// can use more.
+    /// Predicted high-water of `Solver::factor` under the sequential driver,
+    /// over the first and later calls on one pattern: the largest of
+    /// `analysis_bytes + workspace_bytes + numeric_peak_bytes`,
+    /// [`Self::analysis_peak_bytes`], [`Self::first_permute_peak_bytes`] and
+    /// [`Self::repeat_peak_bytes`], plus 4 KB for small fixed allocations.
+    /// The first three bound a first call, the last a later one.
     /// The headline number to compare against a memory budget; for the
     /// parallel driver use [`Self::peak_bytes_parallel`]. Before issue
     /// #249 this was `factor_bytes + peak_contrib_bytes`, which ran
@@ -1113,6 +1117,7 @@ impl SymbolicFactorization {
         let workspace_bytes = mm::workspace_bytes(self);
         let numeric_peak_bytes = mm::sequential_numeric_peak(self);
         let first_permute_peak_bytes = mm::first_permute_peak(self);
+        let repeat_peak_bytes = mm::repeat_peak(self);
         let par = crate::numeric::factorize::parallel_memory_model(self);
         WorkEstimate {
             n: self.n,
@@ -1128,9 +1133,11 @@ impl SymbolicFactorization {
             numeric_peak_bytes,
             analysis_peak_bytes: self.analysis_peak_bytes,
             first_permute_peak_bytes,
+            repeat_peak_bytes,
             peak_bytes: (analysis_bytes + workspace_bytes + numeric_peak_bytes)
                 .max(self.analysis_peak_bytes)
                 .max(first_permute_peak_bytes)
+                .max(repeat_peak_bytes)
                 + mm::FIXED_BYTES,
             parallel_frontier_bytes: par.as_ref().map(|p| p.frontier_bytes),
             parallel_worker_bytes: par.as_ref().map_or(0, |p| p.worker_fixed_bytes),
