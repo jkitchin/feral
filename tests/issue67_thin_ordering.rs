@@ -39,7 +39,7 @@ fn check(file: &str, n_expect: usize, nnz_l_ceiling: usize, metis_nnz_l: usize) 
 
     let sym =
         symbolic_factorize(&m, &SupernodeParams::default()).expect("symbolic factorize fixture");
-    let nnz_l: usize = sym.col_counts.iter().sum();
+    let nnz_l: usize = sym.factor_nnz;
 
     assert_eq!(
         sym.resolved_method,

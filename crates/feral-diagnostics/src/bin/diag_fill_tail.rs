@@ -39,7 +39,7 @@ fn run(path: &Path) {
     for (tag, m) in methods.iter() {
         match symbolic_factorize_with_method(&csc, &params, m.clone()) {
             Ok(sym) => {
-                let raw = sym.col_counts.iter().sum::<usize>();
+                let raw = sym.factor_nnz;
                 fnnz.push((tag.to_string(), raw));
             }
             Err(_) => fnnz.push((tag.to_string(), usize::MAX)),

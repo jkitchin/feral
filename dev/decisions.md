@@ -8674,3 +8674,66 @@ in the two entries above means dev/journal/2026-12-20-03.org.
 - `SupernodeParams::merge_zero_fill = false` keeps the 0.27.0 rule bit for bit.
   Tests pinned to digests of older releases use it, so those digests did not
   change. No digest is pinned for the new default.
+
+## 2026-12-24: one shared input pattern, no stored small-leaf rows (#268)
+
+- `Solver::last_pattern` is an `Arc<InputPattern>` and the permute cache holds
+  the same `Arc`. It replaces the `pattern_verified` flag of #237: the warm path
+  skips its comparison only when the cache was built from that very allocation,
+  otherwise it compares in full and adopts the `Solver`'s copy.
+- `member_rows` stays as a public field but is left empty in an analysis;
+  `static_rows` is the same list. Removing the field would break callers.
+- Not done: `permuted_pattern`, `Supernode::row_indices`, `etree`, `col_counts`
+  and 32-bit indices. See the plan for who still reads them.
+
+## 2026-12-24: the analysis drops its per-column arrays (#268, breaking)
+
+- Removed `permuted_pattern`, `etree`, `col_counts` and
+  `Supernode::row_indices`. No factorization or solve needs them; the first
+  three are rebuilt by `column_structure()`, for diagnostics and Python.
+- Fronts with delayed pivots take their rows from `static_rows` with the delayed
+  columns inserted, as the accumulator path already did. `build_row_indices`
+  stays as the independent reference behind `use_static_row_indices = false`,
+  which now rebuilds the pattern per call.
+- Supersedes the "Not done" line of the previous entry, except 32-bit indices.
+
+## 2026-12-24: fronts store 32-bit indices (#268, breaking)
+
+- `NodeFactors::row_indices` and `FrontalFactors::{perm, perm_inv}` are
+  `Vec<u32>`. The multifrontal drivers reject n >= 2^32 up front
+  (`check_index_width`), so narrowing never truncates. The orderings already
+  stop at `i32::MAX`.
+- The dense `Factors` and `SparseFactors::perm` stay `usize`: one array per
+  factorization, and callers index with them.
+- Completes the list in #268. Supersedes "except 32-bit indices" above.
+
+## 2026-12-24: `peak_bytes` is the largest of three stages (#268 review)
+
+- `peak_bytes` is the maximum of the old sum (analysis + workspace + numeric
+  peak), the analysis's own high-water (`analysis_peak_bytes`) and the first
+  value permutation (`first_permute_peak_bytes`), plus 4 KB. The old sum missed
+  the last two, which decide on low-fill matrices. The arrays #268 stopped
+  keeping had hidden most of the gap.
+- The analysis high-water is recorded in `SymbolicFactorization` while the
+  pipeline runs, because the ordering and preprocessing races hold a losing
+  prefix that the result does not show. Sizes are computed from array lengths.
+  The nested-dissection scratch is the exception: 8 words per pattern entry,
+  measured. It makes the bound loose (up to 1.6x) for ScotchND on dense inputs.
+- Limits: a refactorization on the same `Solver` still holds the previous
+  factor and can exceed `peak_bytes`; delayed pivots are not modelled. Both
+  predate this change.
+- Extends the 2026-11-24 entry on #249.
+
+## 2026-12-24: `peak_bytes` also covers repeat calls (#268 review)
+
+- Adds `repeat_peak_bytes` to the maximum. Supersedes the "refactorization can
+  exceed `peak_bytes`" limit in the previous entry.
+- A repeat call reuses the previous factor's buffers node by node (#153), so the
+  stored factor is live throughout. Its peak is either the numeric walk over the
+  full factor, or the second call's triplet permute: the first call does not
+  build the permute cache (N7), so the second one permutes from scratch.
+- Consequence, accepted by the maintainer: `max_factor_bytes` is stricter for
+  callers that factor once.
+- Remaining limits: delayed pivots (a KKT with about 1,000 delays ran 9% over),
+  the MC64 retry on singular input (two factors live), and a pattern change,
+  which keeps the old pattern's workspace buffers.

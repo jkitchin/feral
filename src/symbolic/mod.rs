@@ -5,6 +5,7 @@ pub mod small_leaf;
 pub mod supernode;
 
 use crate::error::FeralError;
+use crate::numeric::memory_model;
 use crate::ordering::amd::permute_pattern;
 use crate::ordering::elimination_tree::EliminationTree;
 use crate::ordering::postorder::{biased_postorder, postorder};
@@ -443,14 +444,19 @@ pub struct SymbolicFactorization {
     /// at the deepest point of the tree traversal).
     pub peak_contrib_bytes: usize,
 
-    /// Elimination tree of the permuted matrix.
-    pub etree: EliminationTree,
+    /// Nonzeros in `L`: the sum of its column counts, before
+    /// amalgamation and without slack. The counts themselves, the
+    /// elimination tree and the permuted pattern come from
+    /// [`Self::column_structure`] (issue #268).
+    pub factor_nnz: usize,
 
-    /// Full symmetric pattern of the permuted matrix.
-    pub permuted_pattern: CscPattern,
+    /// Entries in the full symmetric pattern (both triangles).
+    pub pattern_nnz: usize,
 
-    /// Column counts of L.
-    pub col_counts: Vec<usize>,
+    /// Predicted heap high-water of the analysis itself, its working
+    /// arrays and the raced alternatives included (see
+    /// [`WorkEstimate::analysis_peak_bytes`]).
+    pub analysis_peak_bytes: usize,
 
     /// Phase 2.9 small-leaf-subtree groups (`dev/plans/phase-2.9-
     /// small-leaf-subtree.md`). Populated unconditionally at
@@ -468,10 +474,10 @@ pub struct SymbolicFactorization {
     /// static_row_offsets[i + 1]]`. Each slice is `[own columns |
     /// sorted trailing rows]` — bit-for-bit the output of the numeric
     /// `build_row_indices` **when no pivots are delayed into this node**
-    /// (`n_delayed_in == 0`). The numeric phase reads these directly on
-    /// the no-delay fast path (the common case) instead of re-scanning
-    /// the pattern and re-sorting the trailing set every factorization;
-    /// delayed-pivot fronts fall back to `build_row_indices`. Computed
+    /// (`n_delayed_in == 0`). The numeric phase reads these directly
+    /// instead of re-scanning the pattern and re-sorting the trailing set
+    /// every factorization; for delayed-pivot fronts it inserts the
+    /// delayed columns after the own columns (issue #268). Computed
     /// in one postorder pass (supernodes are child-before-parent). See
     /// `dev/research/issue-131-parallelism-design-2026-07-10.md`.
     pub static_row_offsets: Vec<usize>,
@@ -957,11 +963,25 @@ pub struct WorkEstimate {
     /// Heap bytes of the analysis itself, which a `Solver` keeps cached
     /// (issue #249). Exact: read off this analysis by capacity.
     pub analysis_bytes: usize,
+    /// High-water of the analysis while it runs: its working arrays, freed
+    /// before the numeric phase, and what its ordering and preprocessing
+    /// races hold. Counted from array sizes, except the scratch of the
+    /// nested-dissection orderings, which is a measured allowance.
+    pub analysis_peak_bytes: usize,
+    /// High-water of the first value permutation of a `Solver`, analysis
+    /// included: the permuted matrix is rebuilt from triplets once per
+    /// pattern.
+    pub first_permute_peak_bytes: usize,
+    /// High-water of a later `Solver::factor` on the same pattern, analysis
+    /// and caches included. The previous factor's buffers are reused, so the
+    /// whole factor is live from the start of the call. Usually the largest
+    /// stage.
+    pub repeat_peak_bytes: usize,
     /// Numeric workspace and `Solver` caches of the sequential path,
     /// proportional to the input: the permuted copy of the matrix, the
-    /// permute cache, the pattern kept for the fingerprint check, and
-    /// `O(n)` scratch (issue #249). The input matrix itself is the
-    /// caller's and is not counted.
+    /// permute cache, the pattern kept for the fingerprint check, `O(n)`
+    /// scratch (issue #249), and the factor's copies of the permutations.
+    /// The input matrix itself is the caller's and is not counted.
     pub workspace_bytes: usize,
     /// Predicted high-water of the sequential numeric phase over the
     /// analysis and workspace: a postorder walk adding each node's stored
@@ -971,8 +991,12 @@ pub struct WorkEstimate {
     /// frontal pool, freeing blocks as their parents assemble them, and
     /// keeping the largest total.
     pub numeric_peak_bytes: usize,
-    /// Predicted high-water of `Solver::factor` under the sequential
-    /// driver: `analysis_bytes + workspace_bytes + numeric_peak_bytes`.
+    /// Predicted high-water of `Solver::factor` under the sequential driver,
+    /// over the first and later calls on one pattern: the largest of
+    /// `analysis_bytes + workspace_bytes + numeric_peak_bytes`,
+    /// [`Self::analysis_peak_bytes`], [`Self::first_permute_peak_bytes`] and
+    /// [`Self::repeat_peak_bytes`], plus 4 KB for small fixed allocations.
+    /// The first three bound a first call, the last a later one.
     /// The headline number to compare against a memory budget; for the
     /// parallel driver use [`Self::peak_bytes_parallel`]. Before issue
     /// #249 this was `factor_bytes + peak_contrib_bytes`, which ran
@@ -1015,7 +1039,64 @@ pub struct WorkEstimate {
     pub factor_flops: f64,
 }
 
+/// Per-column structure behind an analysis, in its permuted order. An
+/// analysis does not keep these arrays (issue #268);
+/// [`SymbolicFactorization::column_structure`] rebuilds them.
+#[derive(Debug, Clone)]
+pub struct ColumnStructure {
+    /// Full symmetric pattern of the permuted matrix, columns sorted.
+    pub permuted_pattern: CscPattern,
+    /// Elimination tree of `permuted_pattern`.
+    pub etree: EliminationTree,
+    /// Nonzeros in each column of `L`, diagonal included, before
+    /// amalgamation. They sum to [`SymbolicFactorization::factor_nnz`].
+    pub col_counts: Vec<usize>,
+}
+
 impl SymbolicFactorization {
+    /// Rebuild the permuted pattern, elimination tree and column counts
+    /// of `matrix`, the matrix this analysis was computed from (only its
+    /// pattern is read). Close to linear in the number of nonzeros, and
+    /// no factorization or solve needs it. A `Solver` user without the
+    /// matrix at hand can call `Solver::column_structure`.
+    ///
+    /// Errors when `matrix` differs from the analysed one in order or
+    /// number of nonzeros. A different pattern of the same size is not
+    /// detected.
+    pub fn column_structure(&self, matrix: &CscMatrix) -> Result<ColumnStructure, FeralError> {
+        self.column_structure_of(matrix.n, &matrix.col_ptr, &matrix.row_idx)
+    }
+
+    pub(crate) fn column_structure_of(
+        &self,
+        n: usize,
+        col_ptr: &[usize],
+        row_idx: &[usize],
+    ) -> Result<ColumnStructure, FeralError> {
+        if n != self.n {
+            return Err(FeralError::InvalidInput(format!(
+                "column_structure: matrix has order {n}, the analysis {}",
+                self.n
+            )));
+        }
+        let full = crate::sparse::csc::full_symmetric_pattern(n, col_ptr, row_idx);
+        if full.row_idx.len() != self.pattern_nnz {
+            return Err(FeralError::InvalidInput(format!(
+                "column_structure: matrix pattern has {} entries, the analysed one {}",
+                full.row_idx.len(),
+                self.pattern_nnz
+            )));
+        }
+        let permuted_pattern = permute_pattern(&full, &self.perm);
+        let etree = EliminationTree::from_pattern(&permuted_pattern);
+        let col_counts = column_counts_gnp(&permuted_pattern, &etree);
+        Ok(ColumnStructure {
+            permuted_pattern,
+            etree,
+            col_counts,
+        })
+    }
+
     /// Read an a-priori [`WorkEstimate`] off this analysis (issue #204).
     ///
     /// `O(n_supernodes)`, allocation-free.
@@ -1028,19 +1109,20 @@ impl SymbolicFactorization {
             flops += sn.ncol as f64 * nrow * nrow;
             max_front_rows = max_front_rows.max(sn.nrow);
         }
-        let factor_nnz: usize = self.col_counts.iter().sum();
         let factor_bytes = self.factor_nnz_estimate * vb;
-        use crate::numeric::memory_model as mm;
+        use memory_model as mm;
         let factor_stored_bytes = self.supernodes.iter().map(mm::node_value_bytes).sum();
         let factor_index_bytes = self.supernodes.iter().map(mm::node_index_bytes).sum();
         let analysis_bytes = mm::analysis_heap_bytes(self);
         let workspace_bytes = mm::workspace_bytes(self);
         let numeric_peak_bytes = mm::sequential_numeric_peak(self);
+        let first_permute_peak_bytes = mm::first_permute_peak(self);
+        let repeat_peak_bytes = mm::repeat_peak(self);
         let par = crate::numeric::factorize::parallel_memory_model(self);
         WorkEstimate {
             n: self.n,
             n_supernodes: self.supernodes.len(),
-            factor_nnz,
+            factor_nnz: self.factor_nnz,
             factor_alloc_nnz: self.factor_nnz_estimate,
             factor_bytes,
             peak_contrib_bytes: self.peak_contrib_bytes,
@@ -1049,7 +1131,14 @@ impl SymbolicFactorization {
             analysis_bytes,
             workspace_bytes,
             numeric_peak_bytes,
-            peak_bytes: analysis_bytes + workspace_bytes + numeric_peak_bytes,
+            analysis_peak_bytes: self.analysis_peak_bytes,
+            first_permute_peak_bytes,
+            repeat_peak_bytes,
+            peak_bytes: (analysis_bytes + workspace_bytes + numeric_peak_bytes)
+                .max(self.analysis_peak_bytes)
+                .max(first_permute_peak_bytes)
+                .max(repeat_peak_bytes)
+                + mm::FIXED_BYTES,
             parallel_frontier_bytes: par.as_ref().map(|p| p.frontier_bytes),
             parallel_worker_bytes: par.as_ref().map_or(0, |p| p.worker_fixed_bytes),
             parallel_shared_bytes: par.as_ref().map_or(0, |p| p.shared_bytes),
@@ -1068,8 +1157,9 @@ impl WorkEstimate {
     /// its frontier ([`Self::parallel_frontier_bytes`]) and
     /// [`Self::parallel_running_bytes`] for `threads + 1` running tasks
     /// (the workers and the calling thread). Never below
-    /// [`Self::peak_bytes`]; equal to it when the parallel driver would
-    /// run the sequential path.
+    /// [`Self::peak_bytes`], and always with the thread pool's own few
+    /// kilobytes per thread, which a parallel `Solver` holds even when the
+    /// driver runs the sequential path.
     ///
     /// The frontier term is a bound over every schedule, so this is
     /// conservative: on the Primal2_1000 KKT with 4 threads it is 1.7×
@@ -1080,8 +1170,9 @@ impl WorkEstimate {
     /// run at once (a task stolen inside a wide front's intra-front
     /// parallel loop can add one more), and no delayed pivots.
     pub fn peak_bytes_parallel(&self, threads: usize) -> usize {
+        let pool = memory_model::thread_pool_bytes(threads);
         let Some(frontier) = self.parallel_frontier_bytes else {
-            return self.peak_bytes;
+            return self.peak_bytes.saturating_add(pool);
         };
         // The workers plus the calling thread, which also runs tasks.
         let running = threads.max(1).saturating_add(1);
@@ -1099,7 +1190,7 @@ impl WorkEstimate {
             .saturating_add(self.parallel_shared_bytes)
             .saturating_add(frontier)
             .saturating_add(held);
-        par.max(self.peak_bytes)
+        par.max(self.peak_bytes).saturating_add(pool)
     }
 }
 
@@ -1245,6 +1336,7 @@ fn symbolic_factorize_race_over(
     // every candidate: the same `factor_nnz_estimate` and the same `<`
     // (first-wins on ties) as before.
     let mut best: Option<SymbolicPrefix> = None;
+    let mut peak_bytes = 0usize;
     // S7: when a symbolic profiler is attached, give each candidate its
     // own fresh profiler instead of letting all RACE_CANDIDATES append
     // into the caller's shared one. Sharing accumulated one full stage
@@ -1275,6 +1367,8 @@ fn symbolic_factorize_race_over(
         // candidate (all `RACE_CANDIDATES` are payload-free unit variants).
         match resolve_prefix(matrix, &cand_params, cand.clone(), &mc64) {
             Ok(prefix) => {
+                let held = best.as_ref().map_or(0, SymbolicPrefix::held_bytes);
+                peak_bytes = peak_bytes.max(held + prefix.peak_bytes);
                 let is_better = best
                     .as_ref()
                     .map(|b| prefix.factor_nnz_estimate < b.factor_nnz_estimate)
@@ -1290,11 +1384,12 @@ fn symbolic_factorize_race_over(
             }
         }
     }
-    let best = best.ok_or_else(|| {
+    let mut best = best.ok_or_else(|| {
         last_err.unwrap_or_else(|| {
             FeralError::InvalidInput("AutoRace: no candidates available".to_string())
         })
     })?;
+    best.peak_bytes = peak_bytes;
     finish_checked(best, snode_params)
 }
 
@@ -1373,17 +1468,26 @@ fn symbolic_prefix_preprocess_auto(
     // the normal ~1.1–1.2× compression overhead and well below qap15's
     // 6.3×. Validated by the full corpus suite (no inertia regression) plus
     // `tests/issue91_preprocess_misfire.rs`.
-    let none = run(OrderingPreprocess::None)?;
+    let mut none = run(OrderingPreprocess::None)?;
     interrupt_check("race")?;
     let none_limit = (none.factor_nnz_estimate as f64) * PREPROCESS_FILL_INFLATION_LIMIT;
     match run(OrderingPreprocess::LdltCompress) {
         // Issue #246: an interrupt in the second arm must not be mistaken for
         // a failed LdltCompress and silently fall back to `None`.
         Err(e @ FeralError::Interrupted { .. }) => Err(e),
-        Ok(comp) if (comp.factor_nnz_estimate as f64) <= none_limit => Ok(comp),
-        // LdltCompress inflates fill past the catastrophe limit (or failed)
-        // — use None.
-        _ => Ok(none),
+        Ok(mut comp) => {
+            let peak = none.peak_bytes.max(none.held_bytes() + comp.peak_bytes);
+            if (comp.factor_nnz_estimate as f64) <= none_limit {
+                comp.peak_bytes = peak;
+                Ok(comp)
+            } else {
+                // LdltCompress inflates fill past the catastrophe limit.
+                none.peak_bytes = peak;
+                Ok(none)
+            }
+        }
+        // LdltCompress failed: use None.
+        Err(_) => Ok(none),
     }
 }
 
@@ -1461,6 +1565,21 @@ struct SymbolicPrefix {
     /// Wall-clock start captured at prefix entry (Some iff a profiler is
     /// attached); [`symbolic_finish`] uses it for `set_total`.
     t_total: Option<std::time::Instant>,
+    /// Predicted heap high-water of the analysis so far. A race raises its
+    /// winner's to cover the prefixes it held side by side.
+    peak_bytes: usize,
+}
+
+impl SymbolicPrefix {
+    /// Heap bytes this prefix holds while a race runs another one.
+    fn held_bytes(&self) -> usize {
+        memory_model::pattern_bytes(&self.permuted_pattern)
+            + memory_model::prefix_arrays(self.n)
+            + self
+                .cached_mc64
+                .as_ref()
+                .map_or(0, memory_model::mc64_bytes)
+    }
 }
 
 // Per-thread count of `symbolic_finish` calls — a `#[cfg(test)]` probe
@@ -1547,6 +1666,11 @@ impl Mc64Memo {
         let cache = cache?;
         *self.0.borrow_mut() = Some(cache.clone());
         Ok(cache)
+    }
+
+    /// Heap bytes of the stored matching.
+    fn held_bytes(&self) -> usize {
+        self.0.borrow().as_ref().map_or(0, memory_model::mc64_bytes)
     }
 }
 
@@ -1637,6 +1761,8 @@ fn symbolic_prefix_concrete(
         }
         Ok(r)
     };
+    // Heap high-water of the ordering stage over `full_pattern`.
+    let mut ordering_peak = memory_model::ordering_scratch(&method, &full_pattern);
     let (amd_perm, resolved_method): (Vec<usize>, OrderingMethod) = match resolved_preprocess {
         OrderingPreprocess::None => record_ordering(&full_pattern)?,
         OrderingPreprocess::Auto => unreachable!("resolved above"),
@@ -1668,6 +1794,10 @@ fn symbolic_prefix_concrete(
                 if let Some(t) = t_cmp {
                     record_stage(prof, "compress_pattern", t);
                 }
+                // The super-variable map takes at most four words a column.
+                ordering_peak = memory_model::pattern_bytes(&cpat)
+                    + 4 * n * std::mem::size_of::<usize>()
+                    + memory_model::ordering_scratch(&method, &cpat);
                 let (super_perm, resolved) = record_ordering(&cpat)?;
                 let t_exp = prof.map(|_| std::time::Instant::now());
                 let expanded = expand_permutation(&super_perm, &map);
@@ -1760,6 +1890,13 @@ fn symbolic_prefix_concrete(
     interrupt_check("ordering")?;
     let mut col_counts = column_counts_gnp(&permuted_pattern, &etree);
     interrupt_check("column_counts")?;
+    // Held through the whole prefix: the unpermuted pattern and the MC64
+    // matching (this prefix's copy and the one shared across a race).
+    let pattern = memory_model::pattern_bytes(&full_pattern);
+    let mc64_held = mc64.held_bytes() + cached_mc64.as_ref().map_or(0, memory_model::mc64_bytes);
+    // Three patterns of one size: as given, and permuted twice.
+    let counts_peak = 3 * pattern + memory_model::count_arrays(n);
+    let mut peak_bytes = mc64_held + counts_peak.max(pattern + ordering_peak);
     if let Some(t) = t_cc {
         record_stage(prof, "col_counts", t);
     }
@@ -1823,6 +1960,8 @@ fn symbolic_prefix_concrete(
             // O(nnz · α(n)) is small for the matrices we target.
             let new_etree = EliminationTree::from_pattern(&new_permuted_pattern);
             let new_col_counts = column_counts_gnp(&new_permuted_pattern, &new_etree);
+            peak_bytes = peak_bytes
+                .max(mc64_held + counts_peak + pattern + memory_model::renumber_arrays(n));
 
             perm = new_perm;
             perm_inv = new_perm_inv;
@@ -1856,6 +1995,7 @@ fn symbolic_prefix_concrete(
         resolved_preprocess,
         effective_params,
         t_total,
+        peak_bytes,
     })
 }
 
@@ -1882,6 +2022,7 @@ fn symbolic_finish(prefix: SymbolicPrefix) -> SymbolicFactorization {
         resolved_preprocess,
         effective_params,
         t_total,
+        peak_bytes,
     } = prefix;
     let snode_params = &effective_params;
     let prof = snode_params.symbolic_profiler.as_ref();
@@ -1904,8 +2045,12 @@ fn symbolic_finish(prefix: SymbolicPrefix) -> SymbolicFactorization {
     // `small_leaf` gate is `On`. O(n_snodes), no allocations beyond
     // the groups themselves.
     let t_slg = prof.map(|_| std::time::Instant::now());
-    let (small_leaf_groups, snode_group) =
-        find_small_leaf_groups(&supernodes, &permuted_pattern, &snode_params.small_leaf);
+    let (small_leaf_groups, snode_group) = small_leaf::group_small_leaves(
+        &supernodes,
+        &permuted_pattern,
+        &snode_params.small_leaf,
+        false,
+    );
     if let Some(t) = t_slg {
         record_stage(prof, "small_leaf_groups", t);
     }
@@ -1933,7 +2078,7 @@ fn symbolic_finish(prefix: SymbolicPrefix) -> SymbolicFactorization {
         }
     }
 
-    SymbolicFactorization {
+    let mut sym = SymbolicFactorization {
         n,
         perm,
         perm_inv,
@@ -1942,9 +2087,9 @@ fn symbolic_finish(prefix: SymbolicPrefix) -> SymbolicFactorization {
         factor_slack,
         contrib_sizes,
         peak_contrib_bytes,
-        etree,
-        permuted_pattern,
-        col_counts,
+        factor_nnz: total_factor_nnz(&col_counts),
+        pattern_nnz: permuted_pattern.row_idx.len(),
+        analysis_peak_bytes: peak_bytes,
         small_leaf_groups,
         snode_group,
         static_row_offsets,
@@ -1954,7 +2099,20 @@ fn symbolic_finish(prefix: SymbolicPrefix) -> SymbolicFactorization {
         resolved_amalgamation: snode_params.amalgamation_strategy,
         resolved_preprocess,
         is_schur_tail: None,
-    }
+    };
+    raise_to_finish_peak(&mut sym, &permuted_pattern);
+    sym
+}
+
+/// Raise `analysis_peak_bytes` to what the end of the analysis holds: the
+/// result, the arrays it is built from (pattern, tree, counts), and one
+/// word per column for the static rows' scratch.
+fn raise_to_finish_peak(sym: &mut SymbolicFactorization, permuted_pattern: &CscPattern) {
+    let word = std::mem::size_of::<usize>();
+    let finish = memory_model::analysis_heap_bytes(sym)
+        + memory_model::pattern_bytes(permuted_pattern)
+        + (2 + 1 + 1) * sym.n * word;
+    sym.analysis_peak_bytes = sym.analysis_peak_bytes.max(finish);
 }
 
 /// Finish the winning prefix and reconcile the profiler. When the prefix
@@ -2198,8 +2356,12 @@ fn symbolic_factorize_with_schur_inner(
 
     // Step 9: small-leaf grouping (consumed at numeric time only when
     // the small_leaf gate is On). Same as the standard pipeline.
-    let (small_leaf_groups, snode_group) =
-        find_small_leaf_groups(&supernodes, &permuted_pattern, &effective_params.small_leaf);
+    let (small_leaf_groups, snode_group) = small_leaf::group_small_leaves(
+        &supernodes,
+        &permuted_pattern,
+        &effective_params.small_leaf,
+        false,
+    );
 
     // Step 10: contribution sizes + peak memory.
     let contrib_sizes: Vec<usize> = supernodes.iter().map(|s| s.contrib_size()).collect();
@@ -2211,7 +2373,7 @@ fn symbolic_factorize_with_schur_inner(
     let (static_row_offsets, static_row_flat) =
         compute_static_row_indices(&supernodes, &permuted_pattern);
 
-    Ok(SymbolicFactorization {
+    let mut sym = SymbolicFactorization {
         n,
         perm,
         perm_inv,
@@ -2220,9 +2382,11 @@ fn symbolic_factorize_with_schur_inner(
         factor_slack,
         contrib_sizes,
         peak_contrib_bytes,
-        etree,
-        permuted_pattern,
-        col_counts,
+        factor_nnz: total_factor_nnz(&col_counts),
+        pattern_nnz: permuted_pattern.row_idx.len(),
+        analysis_peak_bytes: 3 * memory_model::pattern_bytes(&permuted_pattern)
+            + memory_model::count_arrays(n)
+            + n,
         small_leaf_groups,
         snode_group,
         static_row_offsets,
@@ -2232,7 +2396,9 @@ fn symbolic_factorize_with_schur_inner(
         resolved_amalgamation: effective_params.amalgamation_strategy,
         resolved_preprocess: OrderingPreprocess::None,
         is_schur_tail: Some(n_schur),
-    })
+    };
+    raise_to_finish_peak(&mut sym, &permuted_pattern);
+    Ok(sym)
 }
 
 /// F3.2b helper: collapse all Schur-bearing supernodes (those whose
@@ -2389,8 +2555,6 @@ fn merge_schur_tail_supernodes(
     if merged_nrow < merged_ncol {
         merged_nrow = merged_ncol;
     }
-    let merged_row_indices: Vec<usize> =
-        (merged_first_col..merged_first_col + merged_nrow).collect();
 
     // Replace supernodes[start] with the merged supernode and drop the
     // rest. Children indices in the surviving supernodes don't shift —
@@ -2400,7 +2564,6 @@ fn merge_schur_tail_supernodes(
         first_col: merged_first_col,
         ncol: merged_ncol,
         nrow: merged_nrow,
-        row_indices: merged_row_indices,
         children: merged_children,
         // B1: merged supernode inherits the unbounded sentinel; the
         // B2 capacity-estimate pass runs after all merges complete
@@ -2454,14 +2617,6 @@ fn split_straddling_supernode(
     let ncol_ns = schur_lo - original.first_col;
     let ncol_sc = original.ncol - ncol_ns;
     let nrow_total = original.nrow;
-    if original.row_indices.len() != nrow_total {
-        return Err(FeralError::InvalidInput(format!(
-            "F3.2b split: supernode {} has nrow={} but row_indices len={}",
-            b,
-            nrow_total,
-            original.row_indices.len()
-        )));
-    }
 
     // Rewrite all child references before insertion. Indices > b shift
     // up by one; index == b (the original) remaps to b + 1 (the Schur
@@ -2487,7 +2642,6 @@ fn split_straddling_supernode(
         first_col: original.first_col,
         ncol: ncol_ns,
         nrow: nrow_total,
-        row_indices: original.row_indices.clone(),
         children: original.children,
         // B1: inherit the unbounded sentinel. The split happens
         // before the B2 capacity-estimate pass, so the post-split
@@ -2498,7 +2652,6 @@ fn split_straddling_supernode(
         first_col: schur_lo,
         ncol: ncol_sc,
         nrow: nrow_total - ncol_ns,
-        row_indices: original.row_indices[ncol_ns..].to_vec(),
         children: vec![b],
         delayed_capacity: usize::MAX,
     };
@@ -3064,7 +3217,6 @@ mod tests {
             first_col,
             ncol,
             nrow: 0,
-            row_indices: Vec::new(),
             children,
             delayed_capacity: usize::MAX,
         };

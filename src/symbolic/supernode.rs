@@ -232,11 +232,6 @@ pub struct Supernode {
     pub ncol: usize,
     /// Total number of rows in the frontal matrix (nrow >= ncol).
     pub nrow: usize,
-    /// Row indices of the frontal matrix (length nrow).
-    /// The first `ncol` entries are the eliminated columns themselves;
-    /// the remaining `nrow - ncol` are the non-eliminated rows that form
-    /// the contribution block.
-    pub row_indices: Vec<usize>,
     /// Children supernode indices.
     pub children: Vec<usize>,
     /// Issue #55 Phase B1: column-count budget for *incoming* delayed
@@ -566,19 +561,12 @@ pub fn find_supernodes(
         // dispatch, and the profiler's front-size buckets.
         let nrow = snode_nrow[s].max(ncol);
 
-        // Row indices: the first_col..first_col+ncol are the eliminated columns,
-        // plus the remaining rows from col_counts
-        // For now, store just the column range — actual row indices are
-        // determined during symbolic factorization with the full pattern
-        let row_indices = (first_col..first_col + nrow).collect();
-
         new_snode_id[s] = final_snodes.len();
 
         final_snodes.push(Supernode {
             first_col,
             ncol,
             nrow,
-            row_indices,
             children: Vec::new(),
             // B1: pre-populate with the unbounded sentinel; B2 patches
             // this with a real estimate after the supernode list is
@@ -897,7 +885,6 @@ mod tests {
             first_col: 0,
             ncol,
             nrow,
-            row_indices: Vec::new(),
             children,
             delayed_capacity: usize::MAX,
         }

@@ -180,7 +180,7 @@ fn assert_trailing_invariant(matrix: &CscMatrix, label: &str) {
         let expanded_ncol = own_ncol + nf.n_delayed_in;
         for (pos, &r) in nf.row_indices.iter().enumerate().skip(expanded_ncol) {
             assert!(
-                r >= own_last,
+                r as usize >= own_last,
                 "[{}] supernode #{} (first_col={}, own_ncol={}, n_delayed_in={}): \
                  trailing row {} at position {} is below first_col+own_ncol={} \
                  — upper-triangle pollution leaked into the frontal",

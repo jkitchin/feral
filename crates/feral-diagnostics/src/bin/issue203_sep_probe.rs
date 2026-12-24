@@ -155,7 +155,7 @@ fn measure(matrix: &CscMatrix, perm: &[usize]) -> Option<(u64, f64, u64)> {
             .ok()?;
     let mut flops = 0.0f64;
     let mut wide = 0u64;
-    for &c in &sym.col_counts {
+    for &c in &sym.column_structure(matrix).ok()?.col_counts {
         let below = c.saturating_sub(1) as f64;
         flops += below * below;
         wide = wide.max(c as u64);

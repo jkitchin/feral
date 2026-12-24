@@ -262,7 +262,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for nf in &f.node_factors {
                 if nf.n_delayed_in == 0 && nf.nelim < nf.ncol && shown < 4 {
                     shown += 1;
-                    let orig: Vec<usize> = nf.row_indices.iter().map(|&r| f.perm[r]).collect();
+                    let orig: Vec<usize> =
+                        nf.row_indices.iter().map(|&r| f.perm[r as usize]).collect();
                     println!(
                         "    origin front ncol={} nelim={} nrow={} cols={:?} rows={:?}",
                         nf.ncol,
@@ -280,6 +281,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for nf in &f.node_factors {
                     let own = nf.ncol - nf.n_delayed_in;
                     for &r in &nf.row_indices[own..nf.ncol] {
+                        let r = r as usize;
                         if r < f.n {
                             hops[f.perm[r]] += 1;
                         }

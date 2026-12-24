@@ -312,16 +312,13 @@ pub struct NumericParams {
     /// in `dev/decisions.md`.
     pub pattern_reused_hint: bool,
 
-    /// Issue #125: when `true` (default), `factor_one_supernode` reads
-    /// each front's row layout from the symbolic-time
-    /// `SymbolicFactorization::static_rows` on the no-delay fast path
-    /// (`n_delayed_in == 0`) instead of recomputing it with
-    /// `build_row_indices`. The static layout is bit-for-bit identical
-    /// to `build_row_indices`' output in that case, so factors are
-    /// unchanged. Setting `false` forces the `build_row_indices` path
-    /// unconditionally — used only for A/B benchmarking of the prologue
-    /// win and by the equivalence test in
-    /// `tests/static_assembly_maps.rs`. Default `true`.
+    /// Issue #125: when `true` (default), each front's row layout comes
+    /// from the symbolic-time `SymbolicFactorization::static_rows`, with
+    /// any delayed columns inserted. `false` rebuilds the full pattern on
+    /// every call and scans it in `build_row_indices` instead (issue
+    /// #268). The layouts are identical, so the factors are too: `false`
+    /// is the independent reference `tests/static_assembly_maps.rs`
+    /// compares against, and slower.
     pub use_static_row_indices: bool,
 
     /// How children's contribution blocks reach their parent front in the
@@ -1153,7 +1150,7 @@ impl SparseFactors {
         for node in &self.node_factors {
             let ff = &node.frontal_factors;
             for j in 0..ff.nelim {
-                let g = node.row_indices[ff.perm[j]];
+                let g = node.pivot_row(j);
                 e_of_g[g] = e;
                 // `self.perm` is fill-reducing new→old; `g` is the
                 // permuted index, so `self.perm[g]` is the original.
@@ -1181,12 +1178,12 @@ impl SparseFactors {
             for j in 0..ff.nelim {
                 col.clear();
                 // Unit diagonal, stored explicitly.
-                let diag_e = e_of_g[node.row_indices[ff.perm[j]]];
+                let diag_e = e_of_g[node.pivot_row(j)];
                 col.push((diag_e, 1.0));
                 for i in (j + 1)..nrow {
                     let v = ff.l[j * nrow + i];
                     if v != 0.0 {
-                        let row_e = e_of_g[node.row_indices[ff.perm[i]]];
+                        let row_e = e_of_g[node.pivot_row(i)];
                         col.push((row_e, v));
                     }
                 }
@@ -1604,6 +1601,15 @@ impl SparseFactors {
     }
 }
 
+impl NodeFactors {
+    /// Global index (in the factor's permuted numbering) of the row at
+    /// pivot position `i` of this front, `i < nrow`.
+    #[inline]
+    pub fn pivot_row(&self, i: usize) -> usize {
+        self.row_indices[self.frontal_factors.perm[i] as usize] as usize
+    }
+}
+
 /// Factor data for a single supernode.
 #[derive(Debug)]
 pub struct NodeFactors {
@@ -1629,7 +1635,7 @@ pub struct NodeFactors {
     /// Total number of rows in the frontal.
     pub nrow: usize,
     /// Row indices of the frontal (length nrow).
-    pub row_indices: Vec<usize>,
+    pub row_indices: Vec<u32>,
     /// The frontal factors from partial BK factorization.
     pub frontal_factors: FrontalFactors,
     /// Inertia of this node's eliminated pivots.
@@ -1730,15 +1736,15 @@ pub struct FactorWorkspace {
     /// precomputed `value_map` instead of rebuilding triplets and
     /// re-sorting through `CscMatrix::from_triplets`.
     pub(crate) permute_cache: Option<PermuteCache>,
-    /// Issue #237: set by `Solver::factor_impl` (only) when it has just
-    /// compared this call's input pattern exactly against the pattern of
-    /// its previous factorization and found it unchanged. The drivers
-    /// consume it (`std::mem::take`) at the value permutation, so it
-    /// covers exactly one driver call and a later direct-API call through
-    /// the same workspace cannot inherit it. When set (and
-    /// `pattern_reused_hint` is on), the permute warm path skips its own
-    /// `O(nnz)` re-comparison of `col_ptr` / `row_idx`.
-    pub(crate) pattern_verified: bool,
+    /// Issues #237, #268: this call's input pattern, set by
+    /// `Solver::factor_impl` (only), which has just compared it exactly
+    /// with the input matrix or copied it from there. The drivers consume
+    /// it (`Option::take`) at the value permutation, so it covers exactly
+    /// one driver call and a later direct-API call through the same
+    /// workspace cannot inherit it. The permute cache keeps this handle
+    /// instead of a copy of its own, and a warm call given the very
+    /// pattern the cache was built from skips the `O(nnz)` re-comparison.
+    pub(crate) input_pattern: Option<Arc<InputPattern>>,
     /// Issue #153: per-supernode output buffers recycled from the
     /// previous factorization of the same pattern, indexed by supernode
     /// (postorder). Filled by [`FactorWorkspace::begin_recycle`] (called
@@ -1758,7 +1764,29 @@ pub struct FactorWorkspace {
 #[derive(Debug, Default)]
 pub(crate) struct RecycledNode {
     out: FactorOutputBufs,
-    row_indices: Vec<usize>,
+    row_indices: Vec<u32>,
+}
+
+/// `col_ptr` and `row_idx` of an input matrix. Shared between
+/// `Solver::last_pattern` and [`PermuteCache`] (issue #268).
+#[derive(Debug, Default)]
+pub(crate) struct InputPattern {
+    pub(crate) col_ptr: Vec<usize>,
+    pub(crate) row_idx: Vec<usize>,
+}
+
+impl InputPattern {
+    pub(crate) fn of(matrix: &CscMatrix) -> Self {
+        Self {
+            col_ptr: matrix.col_ptr.clone(),
+            row_idx: matrix.row_idx.clone(),
+        }
+    }
+
+    /// Exact comparison, `O(n + nnz)`.
+    pub(crate) fn matches(&self, matrix: &CscMatrix) -> bool {
+        self.col_ptr == matrix.col_ptr && self.row_idx == matrix.row_idx
+    }
 }
 
 /// Cached permute structure. See `FactorWorkspace::permute_cache`.
@@ -1777,7 +1805,7 @@ pub(crate) struct PermuteCache {
     input_n: usize,
     /// Input matrix nnz at cache build (`matrix.values.len()`).
     input_nnz: usize,
-    /// Input `col_ptr` at cache build. The permuted structure and
+    /// Input pattern at cache build. The permuted structure and
     /// `value_map` are a pure function of the input *pattern*
     /// (`col_ptr` + `row_idx`) and `perm_inv`; the warm path is valid
     /// only if all three are byte-identical to the build-time inputs.
@@ -1788,10 +1816,11 @@ pub(crate) struct PermuteCache {
     /// so a fingerprint collision can never reintroduce that silent
     /// wrong answer; the compare is O(n + nnz), still strictly cheaper
     /// than the `from_triplets` sort the warm path skips.
-    input_col_ptr: Vec<usize>,
-    /// Input `row_idx` at cache build (see `input_col_ptr`).
-    input_row_idx: Vec<usize>,
-    /// `perm_inv` at cache build (see `input_col_ptr`).
+    ///
+    /// The `Solver`'s own handle when it supplied one, so the pattern is
+    /// held once (issue #268).
+    pub(crate) input_pattern: Arc<InputPattern>,
+    /// `perm_inv` at cache build (see `input_pattern`).
     input_perm_inv: Vec<usize>,
     /// Issue #237: the permuted matrix itself (pattern + value buffer),
     /// kept between calls so a warm call overwrites its values in place
@@ -1894,7 +1923,7 @@ impl FactorWorkspace {
 
 /// Install `recycled`'s kernel outputs into `scratch` and return its
 /// row-index buffer (empty when there was nothing to recycle).
-fn install_recycled(scratch: &mut FactorScratch, recycled: Option<RecycledNode>) -> Vec<usize> {
+fn install_recycled(scratch: &mut FactorScratch, recycled: Option<RecycledNode>) -> Vec<u32> {
     match recycled {
         Some(r) => {
             scratch.out = r.out;
@@ -1904,10 +1933,30 @@ fn install_recycled(scratch: &mut FactorScratch, recycled: Option<RecycledNode>)
     }
 }
 
-/// `src.to_vec()` into `buf`'s allocation.
-fn refill_rows(mut buf: Vec<usize>, src: &[usize]) -> Vec<usize> {
+/// Global row or column index as stored in a front. Lossless: every driver
+/// calls [`check_index_width`] first.
+#[inline]
+fn index32(i: usize) -> u32 {
+    debug_assert!(u32::try_from(i).is_ok());
+    i as u32
+}
+
+/// Fronts store their indices as `u32` (issue #268): reject an order whose
+/// indices do not fit.
+fn check_index_width(n: usize) -> Result<(), FeralError> {
+    if u32::try_from(n).is_err() {
+        return Err(FeralError::InvalidInput(format!(
+            "matrix order {n} exceeds the largest supported, {}",
+            u32::MAX
+        )));
+    }
+    Ok(())
+}
+
+/// `src` narrowed into `buf`'s allocation.
+fn refill_rows(mut buf: Vec<u32>, src: &[usize]) -> Vec<u32> {
     buf.clear();
-    buf.extend_from_slice(src);
+    buf.extend(src.iter().map(|&r| index32(r)));
     buf
 }
 
@@ -2088,7 +2137,7 @@ pub fn dense_fast_factor_with_workspace(
     let perm_inv: Vec<usize> = (0..n).collect();
     let mut row_indices = recycled_rows;
     row_indices.clear();
-    row_indices.extend(0..n);
+    row_indices.extend(0..index32(n));
 
     let node = NodeFactors {
         first_col: 0,
@@ -2291,6 +2340,7 @@ fn factorize_multifrontal_with_schur_inner(
     ws: &mut FactorWorkspace,
     nvschur_per_snode: &[usize],
 ) -> Result<(SparseFactors, Inertia, SchurBlock), FeralError> {
+    check_index_width(matrix.n)?;
     let n = symbolic.n;
     let n_snodes = symbolic.supernodes.len();
 
@@ -2302,21 +2352,18 @@ fn factorize_multifrontal_with_schur_inner(
         symbolic.perm.iter().map(|&old| scaling_user[old]).collect();
 
     // Issue #237: consumed here — covers this one driver call only.
-    let pattern_verified = std::mem::take(&mut ws.pattern_verified);
+    let input_pattern = ws.input_pattern.take();
     let (permuted, _) = permute_csc_values_with_cache(
         matrix,
         &symbolic.perm,
         &symbolic.perm_inv,
         false,
         params.pattern_reused_hint,
-        pattern_verified,
+        input_pattern,
         &mut ws.permute_cache,
     )?;
-    // Issue #56 Lever A.1: `symbolic.permuted_pattern` is the full
-    // symmetric pattern of P·A·Pᵀ — identical (up to sort, which
-    // `permute_pattern` enforces) to what `permuted.symmetric_pattern()`
-    // returns. Use it directly instead of recomputing every numeric call.
-    let full_pattern = &symbolic.permuted_pattern;
+    let full_pattern = pattern_without_static_rows(symbolic, params, &permuted);
+    let full_pattern = full_pattern.as_ref();
 
     let mut is_root = vec![true; n_snodes];
     for snode in &symbolic.supernodes {
@@ -2471,6 +2518,7 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
     params: &NumericParams,
     ws: &mut FactorWorkspace,
 ) -> Result<(SparseFactors, Inertia), FeralError> {
+    check_index_width(matrix.n)?;
     // Phase 2.10 profiler. When `params.profiler.is_none()`, every
     // `Instant::now()` below is gated out, so the production path
     // does no timing work.
@@ -2550,14 +2598,14 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
     // that dominated the prologue on Thomson IPM trajectories.
     let t_phase = tic();
     // Issue #237: consumed here — covers this one driver call only.
-    let pattern_verified = std::mem::take(&mut ws.pattern_verified);
+    let input_pattern = ws.input_pattern.take();
     let (permuted, from_triplets_us) = permute_csc_values_with_cache(
         matrix,
         &symbolic.perm,
         &symbolic.perm_inv,
         profiling,
         params.pattern_reused_hint,
-        pattern_verified,
+        input_pattern,
         &mut ws.permute_cache,
     )?;
     bd.permute_us = toc(t_phase);
@@ -2581,13 +2629,9 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
     let params: &NumericParams = local_params.as_ref().unwrap_or(params);
     bd.infnorm_tol_us = toc(t_phase);
 
-    // Issue #56 Lever A.1: reuse `symbolic.permuted_pattern` (which is
-    // `permute_pattern(&matrix.symmetric_pattern(), &perm)`) instead of
-    // recomputing `permuted.symmetric_pattern()` here. Both produce the
-    // full symmetric pattern of P·A·Pᵀ with sorted columns. The recompute
-    // was ~5% of total factor wall on Thomson n=100 and ~4% at n=200.
     let t_phase = tic();
-    let full_pattern = &symbolic.permuted_pattern;
+    let full_pattern = pattern_without_static_rows(symbolic, params, &permuted);
+    let full_pattern = full_pattern.as_ref();
     bd.symmetric_pattern_us = toc(t_phase);
 
     // Phase 2.3 Step 5: identify root supernodes (no parent in the etree
@@ -2677,7 +2721,12 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
                         let recycled = ws.take_recycled(m);
                         let node = match factor_one_small_leaf(
                             m,
-                            &group.member_rows[i],
+                            // Issue #268: the analysis leaves `member_rows`
+                            // empty; a leaf's static rows are the same list.
+                            match group.member_rows.get(i) {
+                                Some(rows) => rows,
+                                None => symbolic.static_rows(m),
+                            },
                             symbolic,
                             &permuted,
                             &scaling_pivot_order,
@@ -2861,7 +2910,7 @@ fn factor_one_supernode<L: BlockLayout>(
     snode_idx: usize,
     symbolic: &SymbolicFactorization,
     permuted: &CscMatrix,
-    full_pattern: &crate::sparse::csc::CscPattern,
+    full_pattern: Option<&crate::sparse::csc::CscPattern>,
     scaling_pivot_order: &[f64],
     is_root: &[bool],
     params: &NumericParams,
@@ -2976,42 +3025,17 @@ fn factor_one_supernode<L: BlockLayout>(
         });
     }
 
-    // Build the row indices for this frontal. The default layout is
-    // [own native cols (own_ncol) | delayed cols from children (n_delayed_in) | trailing rows].
-    //
-    // Issue #125: on the no-delay fast path (`n_delayed_in == 0`, the
-    // common case) the layout is `[own cols | sorted trailing]` with no
-    // delayed block, which the symbolic phase already materialized in
-    // `symbolic.static_rows(snode_idx)` — bit-for-bit what
-    // `build_row_indices` would produce here (its trailing set is a
-    // sorted seen-dedup independent of numeric pivot order). Copy it
-    // directly and skip the pattern re-scan + sort. Delayed-pivot fronts
-    // (`n_delayed_in > 0`) still go through `build_row_indices`, which
-    // interleaves the child-order delayed columns. The static map may be
-    // absent for ad-hoc/stub `SymbolicFactorization`s (empty offsets);
-    // fall back to `build_row_indices` then.
+    // Row indices of this frontal: [own cols | delayed cols from children,
+    // in `children` order | sorted trailing rows]. The analysis stores own
+    // and trailing rows (`static_rows`, issue #125), and the trailing set
+    // does not depend on delays (module docs of `numeric::contrib`), so
+    // only the delayed columns are inserted here. `full_pattern` is set
+    // when the static rows are switched off or absent; the layout is then
+    // built from the pattern, with the same result.
     let _pt_asm = phase_timing::start();
     let _pt_br = phase_timing::start();
-    //
-    // With an accumulator the absorbed children's rows are gone, so the
-    // layout comes from the static rows, with the remainders' delayed
-    // columns inserted after the own columns — the same layout
-    // `build_row_indices` produces, since the trailing set does not
-    // depend on delays (module docs of `numeric::contrib`).
     let static_rows = symbolic.static_rows(snode_idx);
-    let mut row_indices = if accumulator.is_some() && n_delayed_in > 0 {
-        let mut rows = Vec::with_capacity(static_rows.len() + n_delayed_in);
-        rows.extend_from_slice(&static_rows[..own_ncol]);
-        for &c in &snode.children {
-            if let Some(cb) = contrib_blocks[c].as_ref() {
-                rows.extend_from_slice(&cb.row_indices[..cb.n_delayed]);
-            }
-        }
-        rows.extend_from_slice(&static_rows[own_ncol..]);
-        rows
-    } else if params.use_static_row_indices && n_delayed_in == 0 && !static_rows.is_empty() {
-        refill_rows(recycled_rows, static_rows)
-    } else {
+    let mut row_indices = if let Some(full_pattern) = full_pattern {
         build_row_indices(
             snode,
             full_pattern,
@@ -3020,6 +3044,18 @@ fn factor_one_supernode<L: BlockLayout>(
             &mut ws.build_trailing,
             &mut ws.build_seen,
         )
+    } else if n_delayed_in == 0 {
+        refill_rows(recycled_rows, static_rows)
+    } else {
+        let mut rows = Vec::with_capacity(static_rows.len() + n_delayed_in);
+        rows.extend(static_rows[..own_ncol].iter().map(|&r| index32(r)));
+        for &c in &snode.children {
+            if let Some(cb) = contrib_blocks[c].as_ref() {
+                rows.extend_from_slice(&cb.row_indices[..cb.n_delayed]);
+            }
+        }
+        rows.extend(static_rows[own_ncol..].iter().map(|&r| index32(r)));
+        rows
     };
     phase_timing::stop(&phase_timing::BUILDROW_NS, _pt_br);
     let actual_nrow = row_indices.len();
@@ -3040,7 +3076,7 @@ fn factor_one_supernode<L: BlockLayout>(
         let own_last = first_col + own_ncol;
         for (pos, &r) in row_indices.iter().enumerate().skip(expanded_ncol) {
             debug_assert!(
-                r >= own_last,
+                r as usize >= own_last,
                 "trailing row {} at position {} of supernode (first_col={}, own_ncol={}, expanded_ncol={}) is < first_col+own_ncol={}",
                 r,
                 pos,
@@ -3076,7 +3112,7 @@ fn factor_one_supernode<L: BlockLayout>(
     // Populate the pooled `ws.row_map`. Invariant on entry: every entry
     // is `usize::MAX`. Mirror-clear at the end restores it.
     for (local, &global) in row_indices.iter().enumerate() {
-        ws.row_map[global] = local;
+        ws.row_map[global as usize] = local;
     }
 
     // Steps 1-2: the frontal. With an accumulator and no delays it *is*
@@ -3131,6 +3167,7 @@ fn factor_one_supernode<L: BlockLayout>(
                 .enumerate()
             {
                 let local_j = own_col_offset + k_local;
+                let gj = gj as usize;
                 let s_j = scaling[gj];
                 for k in permuted.col_ptr[gj]..permuted.col_ptr[gj + 1] {
                     let gi = permuted.row_idx[k];
@@ -3281,7 +3318,7 @@ fn factor_one_supernode<L: BlockLayout>(
 
     // Restore the `row_map` invariant.
     for &global in &row_indices {
-        ws.row_map[global] = usize::MAX;
+        ws.row_map[global as usize] = usize::MAX;
     }
 
     Ok(NodeFactors {
@@ -3332,7 +3369,7 @@ fn assemble_children<L: BlockLayout>(
             extend_add(
                 &contrib,
                 cols,
-                |i| row_map[contrib.row_indices[i]],
+                |i| row_map[contrib.row_indices[i] as usize],
                 &mut frontal.data,
                 frontal.n,
             );
@@ -3353,7 +3390,7 @@ fn assemble_children<L: BlockLayout>(
 /// * `n_delayed_in == 0`, `expanded_ncol == own_ncol`.
 /// * No extend-add pass (the children loop is empty anyway).
 /// * `row_indices` is passed in pre-computed at symbolic time
-///   (`SmallLeafGroup::member_rows`), saving the per-front
+///   (`SymbolicFactorization::static_rows`), saving the per-front
 ///   `build_row_indices` call and its `build_delayed`/`build_seen`
 ///   scratch churn on every leaf.
 ///
@@ -3433,13 +3470,14 @@ fn factor_one_small_leaf(
     debug_assert!(actual_nrow >= expanded_ncol);
 
     for (local, &global) in row_indices.iter().enumerate() {
-        ws.row_map[global] = local;
+        ws.row_map[global as usize] = local;
     }
 
     let scaling = scaling_pivot_order;
     let frontal_buf = std::mem::take(&mut ws.frontal_values);
     let mut frontal = SymmetricMatrix::from_pooled_buf(actual_nrow, frontal_buf);
     for (local_j, &gj) in row_indices[..own_ncol].iter().enumerate() {
+        let gj = gj as usize;
         let s_j = scaling[gj];
         for k in permuted.col_ptr[gj]..permuted.col_ptr[gj + 1] {
             let gi = permuted.row_idx[k];
@@ -3486,7 +3524,7 @@ fn factor_one_small_leaf(
         ContribBlock::from_factor(&mut ff, &row_indices, own_ncol * nrow, 0)?;
 
     for &global in &row_indices {
-        ws.row_map[global] = usize::MAX;
+        ws.row_map[global as usize] = usize::MAX;
     }
 
     Ok(NodeFactors {
@@ -3703,6 +3741,7 @@ pub fn factorize_multifrontal_supernodal_parallel_with_workspace(
     params: &NumericParams,
     ws: &mut FactorWorkspace,
 ) -> Result<(SparseFactors, Inertia), FeralError> {
+    check_index_width(matrix.n)?;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::sync::Mutex;
@@ -3792,14 +3831,14 @@ pub fn factorize_multifrontal_supernodal_parallel_with_workspace(
     // (cold call or pattern change) this rebuilds and repopulates the cache,
     // exactly as the sequential driver does.
     // Issue #237: consumed here — covers this one driver call only.
-    let pattern_verified = std::mem::take(&mut ws.pattern_verified);
+    let input_pattern = ws.input_pattern.take();
     let (permuted, _) = permute_csc_values_with_cache(
         matrix,
         &symbolic.perm,
         &symbolic.perm_inv,
         false,
         params.pattern_reused_hint,
-        pattern_verified,
+        input_pattern,
         &mut ws.permute_cache,
     )?;
     if let (Some(t), Some(start)) = (telemetry, t_phase) {
@@ -3820,10 +3859,9 @@ pub fn factorize_multifrontal_supernodal_parallel_with_workspace(
     let local_params = apply_post_scaling_overrides(params, scaled_norm, n);
     let params: &NumericParams = local_params.as_ref().unwrap_or(params);
 
-    // Issue #56 Lever A.1: reuse `symbolic.permuted_pattern` — see the
-    // sequential driver above for the rationale.
     let t_phase = telemetry.map(|_| std::time::Instant::now());
-    let full_pattern = &symbolic.permuted_pattern;
+    let full_pattern = pattern_without_static_rows(symbolic, params, &permuted);
+    let full_pattern = full_pattern.as_ref();
     if let (Some(t), Some(start)) = (telemetry, t_phase) {
         t.phase_symmetric_pattern_ns
             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -4303,7 +4341,7 @@ fn run_parallel_task<'a>(
     task_idx: usize,
     symbolic: &'a SymbolicFactorization,
     permuted: &'a CscMatrix,
-    full_pattern: &'a crate::sparse::csc::CscPattern,
+    full_pattern: Option<&'a crate::sparse::csc::CscPattern>,
     scaling_pivot_order: &'a [f64],
     is_root: &'a [bool],
     params: &'a NumericParams,
@@ -4842,7 +4880,7 @@ fn permute_csc_values_with_cache(
     perm_inv: &[usize],
     profile: bool,
     pattern_reused_hint: bool,
-    pattern_verified: bool,
+    input_pattern: Option<Arc<InputPattern>>,
     cache: &mut Option<PermuteCache>,
 ) -> Result<(CscMatrix, u64), FeralError> {
     let n = matrix.n;
@@ -4856,21 +4894,30 @@ fn permute_csc_values_with_cache(
     // to the cold rebuild rather than scatter values through a stale
     // structure.
     //
-    // Issue #237: `pattern_verified` (the Solver compared the input
-    // pattern exactly against its previous factorization's this call)
-    // skips the `O(nnz)` `col_ptr` / `row_idx` re-comparison. The size
-    // checks and the `O(n)` `perm_inv` comparison always run: the
-    // Solver's check covers the pattern, not the ordering.
+    // Issue #237: `input_pattern` is the Solver's copy of this call's
+    // pattern, already checked against `matrix`. If the cache was built
+    // from that same allocation, the `O(nnz)` `col_ptr` / `row_idx`
+    // comparison is skipped. The size checks and the `O(n)` `perm_inv`
+    // comparison always run: the Solver's check covers the pattern, not
+    // the ordering.
+    debug_assert!(input_pattern.as_ref().is_none_or(|p| p.matches(matrix)));
     if pattern_reused_hint {
         if let Some(c) = cache.as_mut() {
             if c.permuted.is_some()
                 && c.input_n == n
                 && c.input_nnz == nnz
                 && c.route.len() == nnz
-                && (pattern_verified
-                    || (c.input_col_ptr == matrix.col_ptr && c.input_row_idx == matrix.row_idx))
+                && (input_pattern
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &c.input_pattern))
+                    || c.input_pattern.matches(matrix))
                 && c.input_perm_inv.as_slice() == perm_inv
             {
+                // Equal pattern in another allocation (the Solver dropped
+                // and rebuilt its analysis): keep only the Solver's.
+                if let Some(p) = input_pattern.as_ref() {
+                    c.input_pattern = Arc::clone(p);
+                }
                 if let Some(mut permuted) = c.permuted.take() {
                     write_permuted_values(&c.route, &matrix.values, &mut permuted.values);
                     return Ok((permuted, 0));
@@ -4913,8 +4960,8 @@ fn permute_csc_values_with_cache(
                 *cache = Some(PermuteCache {
                     input_n: n,
                     input_nnz: nnz,
-                    input_col_ptr: matrix.col_ptr.clone(),
-                    input_row_idx: matrix.row_idx.clone(),
+                    input_pattern: input_pattern
+                        .unwrap_or_else(|| Arc::new(InputPattern::of(matrix))),
                     input_perm_inv: perm_inv.to_vec(),
                     permuted: None,
                     route,
@@ -5061,6 +5108,19 @@ fn build_node_parents(symbolic: &SymbolicFactorization) -> Vec<Option<usize>> {
     parents
 }
 
+/// The full symmetric pattern of `permuted`, only when this call cannot
+/// use the analysis's static rows (`use_static_row_indices` off, or a stub
+/// analysis without them): what [`build_row_indices`] scans. Nothing else
+/// needs it, so the analysis does not keep it (issue #268).
+fn pattern_without_static_rows(
+    symbolic: &SymbolicFactorization,
+    params: &NumericParams,
+    permuted: &CscMatrix,
+) -> Option<crate::sparse::csc::CscPattern> {
+    (!params.use_static_row_indices || symbolic.static_row_offsets.is_empty())
+        .then(|| permuted.symmetric_pattern())
+}
+
 fn build_row_indices<L: BlockLayout>(
     snode: &crate::symbolic::supernode::Supernode,
     full_pattern: &crate::sparse::csc::CscPattern,
@@ -5068,7 +5128,7 @@ fn build_row_indices<L: BlockLayout>(
     build_delayed: &mut Vec<usize>,
     build_trailing: &mut Vec<usize>,
     build_seen: &mut Vec<bool>,
-) -> Vec<usize> {
+) -> Vec<u32> {
     let own_ncol = snode.ncol();
     let first_col = snode.first_col;
     let n = full_pattern.n;
@@ -5086,7 +5146,11 @@ fn build_row_indices<L: BlockLayout>(
     build_delayed.clear();
     for &child_idx in &snode.children {
         if let Some(contrib) = &contrib_blocks[child_idx] {
-            build_delayed.extend_from_slice(&contrib.row_indices[..contrib.n_delayed]);
+            build_delayed.extend(
+                contrib.row_indices[..contrib.n_delayed]
+                    .iter()
+                    .map(|&r| r as usize),
+            );
         }
     }
 
@@ -5132,6 +5196,7 @@ fn build_row_indices<L: BlockLayout>(
     for &child_idx in &snode.children {
         if let Some(contrib) = &contrib_blocks[child_idx] {
             for &r in &contrib.row_indices[contrib.n_delayed..] {
+                let r = r as usize;
                 if r < own_last {
                     continue;
                 }
@@ -5146,9 +5211,9 @@ fn build_row_indices<L: BlockLayout>(
 
     let total = own_ncol + build_delayed.len() + build_trailing.len();
     let mut result = Vec::with_capacity(total);
-    result.extend(first_col..first_col + own_ncol);
-    result.extend_from_slice(build_delayed);
-    result.extend_from_slice(build_trailing);
+    result.extend(index32(first_col)..index32(first_col + own_ncol));
+    result.extend(build_delayed.iter().map(|&r| index32(r)));
+    result.extend(build_trailing.iter().map(|&r| index32(r)));
 
     // Restore the all-`false` invariant on `build_seen` by clearing
     // only the entries we touched. Cheaper than a full `resize` and
@@ -5185,6 +5250,20 @@ mod tests {
     /// (identical behavior on `A` and `γ·A`). Pre-fix it was passed to
     /// `PerturbToEps` as an absolute `1e-10`, so a `γ`-scaled matrix received a
     /// floor that was `γ⁻¹`× too large/small relative to its own pivots.
+    /// Issue #268: fronts store `u32` indices, so an order they cannot
+    /// index is an error, not a silent truncation.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn index_width_is_checked() {
+        let max = u32::MAX as usize;
+        assert!(check_index_width(0).is_ok());
+        assert!(check_index_width(max).is_ok());
+        assert!(matches!(
+            check_index_width(max + 1),
+            Err(FeralError::InvalidInput(_))
+        ));
+    }
+
     #[test]
     fn cascade_break_eps_scaled_by_matrix_norm() {
         let mut params = make_params();
@@ -6232,7 +6311,6 @@ mod tests {
                 first_col: 0,
                 ncol,
                 nrow,
-                row_indices: Vec::new(),
                 children: vec![0; n_children],
                 delayed_capacity: usize::MAX,
             })
@@ -6254,16 +6332,9 @@ mod tests {
             factor_slack: 1.2,
             contrib_sizes: Vec::new(),
             peak_contrib_bytes: 0,
-            etree: crate::ordering::elimination_tree::EliminationTree {
-                parent: Vec::new(),
-                n: 0,
-            },
-            permuted_pattern: crate::sparse::csc::CscPattern {
-                n: 0,
-                col_ptr: vec![0],
-                row_idx: Vec::new(),
-            },
-            col_counts: Vec::new(),
+            factor_nnz: 0,
+            pattern_nnz: 0,
+            analysis_peak_bytes: 0,
             small_leaf_groups: Vec::new(),
             snode_group: Vec::new(),
             static_row_offsets: Vec::new(),
@@ -6506,7 +6577,7 @@ mod tests {
         // One-shot: hint off, empty cache.
         let mut cache: Option<PermuteCache> = None;
         let (permuted, _us) =
-            permute_csc_values_with_cache(&m, &perm, &perm_inv, false, false, false, &mut cache)
+            permute_csc_values_with_cache(&m, &perm, &perm_inv, false, false, None, &mut cache)
                 .unwrap();
 
         // Permuted matrix is correct (identity perm ⇒ equals input).
@@ -6528,7 +6599,7 @@ mod tests {
         // blanket disable.
         let mut warm_cache: Option<PermuteCache> = None;
         let (_permuted2, _us2) =
-            permute_csc_values_with_cache(&m, &perm, &perm_inv, true, true, false, &mut warm_cache)
+            permute_csc_values_with_cache(&m, &perm, &perm_inv, true, true, None, &mut warm_cache)
                 .unwrap();
         assert!(
             warm_cache.is_some(),
@@ -6705,18 +6776,17 @@ mod tests {
 
         // Warm-reuse caller builds A's cache (hint=true cold call).
         let mut cache: Option<PermuteCache> = None;
-        permute_csc_values_with_cache(&a, &perm, &perm_inv, false, true, false, &mut cache)
-            .unwrap();
+        permute_csc_values_with_cache(&a, &perm, &perm_inv, false, true, None, &mut cache).unwrap();
         assert!(cache.is_some());
 
         // A one-shot (hint=false) call on pattern B follows.
-        permute_csc_values_with_cache(&b, &perm, &perm_inv, false, false, false, &mut cache)
+        permute_csc_values_with_cache(&b, &perm, &perm_inv, false, false, None, &mut cache)
             .unwrap();
 
         // Warm call on pattern B must equal the canonical permutation of
         // B — NOT B's values scattered through A's structure.
         let (warm_b, _) =
-            permute_csc_values_with_cache(&b, &perm, &perm_inv, false, true, false, &mut cache)
+            permute_csc_values_with_cache(&b, &perm, &perm_inv, false, true, None, &mut cache)
                 .unwrap();
         let (canon_b, _) = permute_csc_values(&b, &perm, &perm_inv, false).unwrap();
         assert_eq!(warm_b.col_ptr, canon_b.col_ptr, "stale-pattern col_ptr");
@@ -6748,7 +6818,7 @@ mod tests {
         let perm1: Vec<usize> = (0..n).collect();
         let perm1_inv: Vec<usize> = (0..n).collect();
         let mut cache: Option<PermuteCache> = None;
-        permute_csc_values_with_cache(&m, &perm1, &perm1_inv, false, true, false, &mut cache)
+        permute_csc_values_with_cache(&m, &perm1, &perm1_inv, false, true, None, &mut cache)
             .unwrap();
         assert!(cache.is_some());
 
@@ -6759,7 +6829,7 @@ mod tests {
             perm2_inv[p] = i;
         }
         let (warm, _) =
-            permute_csc_values_with_cache(&m, &perm2, &perm2_inv, false, true, false, &mut cache)
+            permute_csc_values_with_cache(&m, &perm2, &perm2_inv, false, true, None, &mut cache)
                 .unwrap();
         let (canon, _) = permute_csc_values(&m, &perm2, &perm2_inv, false).unwrap();
         assert_eq!(warm.col_ptr, canon.col_ptr, "stale-perm col_ptr");
@@ -6780,7 +6850,7 @@ mod tests {
     /// Issue #237: the in-place warm path must reproduce the cold
     /// `permute_csc_values` output (`from_triplets`, an independent code
     /// path) bit for bit, across value changes, with and without the
-    /// Solver's `pattern_verified` signal, on both a bijective value map
+    /// Solver's `input_pattern` handle, on both a bijective value map
     /// and one with a `(i, j)` / `(j, i)` duplicate pair.
     ///
     /// One pre-existing difference is kept on purpose: the cold path
@@ -6820,7 +6890,7 @@ mod tests {
             }
             let mut cache: Option<PermuteCache> = None;
             let (cold, _) = permute_csc_values_with_cache(
-                &base, &perm, &perm_inv, false, true, false, &mut cache,
+                &base, &perm, &perm_inv, false, true, None, &mut cache,
             )
             .unwrap();
             let (oracle, _) = permute_csc_values(&base, &perm, &perm_inv, false).unwrap();
@@ -6839,13 +6909,16 @@ mod tests {
             assert!(ws.permute_cache.as_ref().unwrap().permuted.is_some());
 
             let mut m = base.clone();
+            let shared = Arc::new(InputPattern::of(&base));
             for step in 0..4 {
                 for (k, v) in m.values.iter_mut().enumerate() {
                     if v.to_bits() != (-0.0f64).to_bits() {
                         *v *= 1.0 + 0.01 * ((k + step) % 5) as f64;
                     }
                 }
-                let verified = step % 2 == 0;
+                // Steps 0 and 2: the Solver's handle (new to the cache, then
+                // the same one again). Others: none, so a full compare.
+                let handle = (step % 2 == 0).then(|| Arc::clone(&shared));
                 let buf_ptr = ws
                     .permute_cache
                     .as_ref()
@@ -6857,7 +6930,7 @@ mod tests {
                     &perm_inv,
                     false,
                     true,
-                    verified,
+                    handle,
                     &mut ws.permute_cache,
                 )
                 .unwrap();
@@ -6878,6 +6951,10 @@ mod tests {
                     "{name} step {step}: warm path must keep 0.23.0's +0.0"
                 );
                 ws.restore_permuted(warm);
+                assert!(
+                    Arc::ptr_eq(&ws.permute_cache.as_ref().unwrap().input_pattern, &shared),
+                    "{name} step {step}: cache must adopt the shared pattern"
+                );
             }
         }
     }
@@ -6902,25 +6979,25 @@ mod tests {
         }
         let mut cache: Option<PermuteCache> = None;
         // Cold build; the returned matrix is dropped (never restored).
-        let _ = permute_csc_values_with_cache(&m, &perm, &perm_inv, false, true, true, &mut cache)
+        let _ = permute_csc_values_with_cache(&m, &perm, &perm_inv, false, true, None, &mut cache)
             .unwrap();
         assert!(cache.as_ref().unwrap().permuted.is_none());
         let mut m2 = m.clone();
         m2.values[3] = -7.5;
         let (out, _) =
-            permute_csc_values_with_cache(&m2, &perm, &perm_inv, false, true, true, &mut cache)
+            permute_csc_values_with_cache(&m2, &perm, &perm_inv, false, true, None, &mut cache)
                 .unwrap();
         let (oracle, _) = permute_csc_values(&m2, &perm, &perm_inv, false).unwrap();
         assert_csc_bits_eq(&out, &oracle, "lost buffer");
         assert!(cache.is_some(), "cold fallback must rebuild the cache");
     }
 
-    /// Issue #237: both drivers consume `pattern_verified` (one call
+    /// Issue #237: both drivers consume `input_pattern` (one call
     /// only), hand the permuted matrix back to the cache, and produce
     /// factors bit-identical to a fresh cache-less factorization on the
     /// warm, in-place call.
     #[test]
-    fn drivers_consume_pattern_verified_and_restore_buffer_issue_237() {
+    fn drivers_consume_input_pattern_and_restore_buffer_issue_237() {
         let n = 48usize;
         let mut rows: Vec<usize> = Vec::new();
         let mut cols: Vec<usize> = Vec::new();
@@ -6956,6 +7033,7 @@ mod tests {
 
         let mut params = make_params();
         params.pattern_reused_hint = true;
+        let pattern = Arc::new(InputPattern::of(&m));
         for parallel in [false, true] {
             let mut ws = FactorWorkspace::new();
             let run = |ws: &mut FactorWorkspace, a: &CscMatrix| {
@@ -6965,11 +7043,11 @@ mod tests {
                     factorize_multifrontal_supernodal_with_workspace(a, &sym, &params, ws)
                 }
             };
-            ws.pattern_verified = true;
+            ws.input_pattern = Some(Arc::clone(&pattern));
             run(&mut ws, &m).unwrap();
             assert!(
-                !ws.pattern_verified,
-                "parallel={parallel}: flag not consumed"
+                ws.input_pattern.is_none(),
+                "parallel={parallel}: pattern not consumed"
             );
             assert!(
                 ws.permute_cache
@@ -6977,9 +7055,9 @@ mod tests {
                     .is_some_and(|c| c.permuted.is_some()),
                 "parallel={parallel}: buffer not handed back"
             );
-            ws.pattern_verified = true;
+            ws.input_pattern = Some(Arc::clone(&pattern));
             let (f, i) = run(&mut ws, &m2).unwrap();
-            assert!(!ws.pattern_verified);
+            assert!(ws.input_pattern.is_none());
             assert!(ws
                 .permute_cache
                 .as_ref()

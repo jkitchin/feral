@@ -252,17 +252,13 @@ fn main() {
 
     // ---- retained structures -------------------------------------------
     if let Some(sym) = s.symbolic() {
-        let mut sn_rows = 0usize;
         let mut sn_children = 0usize;
         for sn in &sym.supernodes {
-            sn_rows += vbytes(&sn.row_indices);
             sn_children += vbytes(&sn.children);
         }
         let sn_struct = vbytes(&sym.supernodes);
-        let pat = vbytes(&sym.permuted_pattern.col_ptr) + vbytes(&sym.permuted_pattern.row_idx);
         let perm = vbytes(&sym.perm) + vbytes(&sym.perm_inv);
         let etc = vbytes(&sym.contrib_sizes)
-            + vbytes(&sym.col_counts)
             + vbytes(&sym.snode_group)
             + vbytes(&sym.static_row_offsets)
             + vbytes(&sym.static_row_flat);
@@ -272,7 +268,7 @@ fn main() {
             rect += sn.nrow * sn.ncol;
             tri += sn.ncol * (sn.ncol + 1) / 2;
         }
-        let cc: usize = sym.col_counts.iter().sum();
+        let cc = sym.factor_nnz;
         println!(
             "symbolic structure: sum col_counts {} | sum nrow*ncol {} | trapezoid {} | \
              factor_nnz_estimate {}",
@@ -306,9 +302,7 @@ fn main() {
         );
         println!("symbolic (retained):");
         println!("  supernodes Vec<Supernode>   {:.3} GB", gb(sn_struct));
-        println!("  supernode row_indices       {:.3} GB", gb(sn_rows));
         println!("  supernode children          {:.3} GB", gb(sn_children));
-        println!("  permuted_pattern            {:.3} GB", gb(pat));
         println!("  perm + perm_inv             {:.3} GB", gb(perm));
         println!(
             "  static rows/counts/etc      {:.3} GB (static_row_flat {:.3})",
@@ -316,8 +310,8 @@ fn main() {
             gb(vbytes(&sym.static_row_flat))
         );
         println!(
-            "  sum (excl. etree, mc64)     {:.3} GB",
-            gb(sn_struct + sn_rows + sn_children + pat + perm + etc)
+            "  sum (excl. mc64)            {:.3} GB",
+            gb(sn_struct + sn_children + perm + etc)
         );
     }
     if let Some(f) = s.factors() {

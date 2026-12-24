@@ -203,3 +203,24 @@ Measured here (not the reviewer's machine):
   16.97 GB; `1 << 14` 10.84; `1 << 13` 10.51 (chosen). On the small test
   matrices the parallel bound loosens from 1.2× to 1.7–2.8× (64 KiB charged
   per live block). Primal2 memory unchanged (AMF seq 4.862, par 5.894 GB).
+
+## Addendum 2026-12-24: low-fill matrices (review of #268)
+
+On low-fill matrices the peak of a first `Solver::factor` is not in the numeric
+phase. Located with a backtrace at the allocator's high-water, n = 60,000:
+
+- tridiagonal, binary tree: `column_counts_gnp`, in the analysis;
+- band of half-width 6: `CscMatrix::from_triplets`, in the first
+  `permute_csc_values`;
+- diagonal, arrow: the numeric phase, short by per-factor arrays and by the
+  minimum capacity of tiny vectors.
+
+Predicted / measured before and after (n = 20,000, default ordering,
+`tests/issue249_memory_model.rs`): diagonal 0.85 -> 1.01, tridiagonal
+0.83 -> 1.00, binary tree 0.82 -> 1.03, band 6 0.77 -> 1.00, band 20 (n = 5,000)
+0.58 -> 1.00, arrow 0.90 -> 1.03.
+
+Repeat calls, same test (n = 10,000; dense n = 300), first / repeat / predicted in
+MB: diagonal 8.57 / 10.09 / 10.35, tridiagonal 4.16 / 4.55 / 5.05, band 6
+7.26 / 9.44 / 9.95, dense 4.00 / 5.82 / 5.93. The dense repeat is the second
+call's triplet permute over the stored factor.

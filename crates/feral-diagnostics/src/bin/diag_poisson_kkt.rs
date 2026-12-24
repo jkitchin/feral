@@ -250,7 +250,7 @@ fn main() {
         .max()
         .unwrap_or(0);
     let sum_work: usize = symbolic.supernodes.iter().map(|s| s.nrow * s.ncol).sum();
-    let sum_col_counts: usize = symbolic.col_counts.iter().sum();
+    let sum_col_counts: usize = symbolic.factor_nnz;
     eprintln!(
         "symbolic: {} us  ({} supernodes, max_nrow={}, Σ nrow·ncol={}, Σ col_counts={}, factor_nnz_estimate={}, resolved_method={:?})",
         symb_us,
@@ -322,7 +322,7 @@ fn main() {
                 //   (3) numeric factor_nnz              — actual storage incl. delayed pivots
                 // Δ_amalgamation = (2) - (1) is supernodal padding (zeros added to share row pattern).
                 // Δ_delayed      = (3) - (2) is delayed-pivot fill (rows pulled into parents).
-                let sum_col_counts: usize = symbolic.col_counts.iter().sum();
+                let sum_col_counts: usize = symbolic.factor_nnz;
                 let sym_supernodal_nnz: usize = symbolic
                     .supernodes
                     .iter()
@@ -352,6 +352,10 @@ fn main() {
                 //   Δ splits into:
                 //     (a) delayed-pivot inflation: nelim > own_ncol contributes own block growth + extra trailing
                 //     (b) pass-through padding: rows in trailing that don't appear in own-col L
+                let col_counts = symbolic
+                    .column_structure(&csc)
+                    .expect("column structure")
+                    .col_counts;
                 let mut delta_delayed_only = 0i64; // sym-predicted padded - true L
                 let mut delta_passthrough = 0i64; // numeric padded - sym-predicted padded
                 let mut zero_delayed_passthrough = 0i64; // pass-through on nodes with n_delayed_in=0 only
@@ -360,9 +364,7 @@ fn main() {
                     let s = &symbolic.supernodes[i];
                     let own_ncol = s.ncol;
                     let first_col = s.first_col;
-                    let true_l_nnz: usize = (0..own_ncol)
-                        .map(|k| symbolic.col_counts[first_col + k])
-                        .sum();
+                    let true_l_nnz: usize = (0..own_ncol).map(|k| col_counts[first_col + k]).sum();
                     let sym_padded =
                         own_ncol * (own_ncol + 1) / 2 + s.nrow.saturating_sub(own_ncol) * own_ncol;
                     let nelim = nf.frontal_factors.nelim;
@@ -433,7 +435,7 @@ fn main() {
                     let mut row_below = 0usize;
                     let mut row_above_or_eq = 0usize;
                     for &r in &nf.row_indices {
-                        if r < s.first_col {
+                        if (r as usize) < s.first_col {
                             row_below += 1;
                         } else {
                             row_above_or_eq += 1;

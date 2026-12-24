@@ -115,8 +115,8 @@ fn reconstruct_residual(ff: &feral::dense::factor::FrontalFactors, orig_lower: &
     let mut max_err = 0.0f64;
     for j in 0..n {
         for i in j..n {
-            let ri = ff.perm_inv[i];
-            let rj = ff.perm_inv[j];
+            let ri = ff.perm_inv[i] as usize;
+            let rj = ff.perm_inv[j] as usize;
             let (pi, pj) = if ri >= rj { (ri, rj) } else { (rj, ri) };
             let recovered = a_perm[pj * n + pi];
             let original = orig_lower[j * n + i];

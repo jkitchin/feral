@@ -1,11 +1,11 @@
 //! Issue #249: `WorkEstimate::peak_bytes` (sequential) and
 //! `WorkEstimate::peak_bytes_parallel` must bound what `Solver::factor`
-//! really allocates, and the stored-factor terms must equal what the
-//! numeric phase really keeps.
+//! really allocates, on the first call and on later ones, and the
+//! stored-factor terms must equal what the numeric phase really keeps.
 //!
 //! The oracle is the process's own heap: a counting global allocator
 //! (this test binary's only allocator) records the high-water of live
-//! heap bytes during one `Solver::factor`. It is external to the model —
+//! heap bytes during a few `Solver::factor` calls. It is external to the model —
 //! the model is computed from the analysis alone, before any numeric
 //! allocation. Everything runs in a single `#[test]` so no other test
 //! thread allocates while a peak is being measured.
@@ -13,6 +13,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use feral::scaling::ScalingStrategy;
 use feral::symbolic::OrderingMethod;
 use feral::{CscMatrix, FactorStatus, Solver};
 
@@ -125,15 +126,87 @@ fn kkt(k: usize) -> (CscMatrix, usize, usize) {
     (CscMatrix::from_triplets(n, &r, &c, &v).expect("kkt"), nv, m)
 }
 
-/// Factor once with a fresh `Solver`, returning (measured peak heap bytes
-/// above the pre-factor level, the solver).
-fn measure(m: &CscMatrix, method: OrderingMethod, parallel: bool) -> (usize, Solver) {
-    let mut s = Solver::new().with_ordering(method).with_parallel(parallel);
+/// Diagonally dominant matrix of order `n` with the given off-diagonal
+/// pairs `(i, j)`, `i < j`.
+fn from_pairs(n: usize, pairs: impl Iterator<Item = (usize, usize)>) -> CscMatrix {
+    let (mut r, mut c): (Vec<_>, Vec<_>) = ((0..n).collect(), (0..n).collect());
+    let mut v = vec![40.0; n];
+    for (i, j) in pairs {
+        r.push(j);
+        c.push(i);
+        v.push(-1.0);
+    }
+    CscMatrix::from_triplets(n, &r, &c, &v).expect("pairs")
+}
+
+/// Band of half-width `b`.
+fn band(n: usize, b: usize) -> CscMatrix {
+    from_pairs(
+        n,
+        (0..n).flat_map(move |i| (i + 1..(i + b + 1).min(n)).map(move |j| (i, j))),
+    )
+}
+
+/// Mostly matrices whose factor is so sparse that the peak is not in the numeric
+/// phase proper: the analysis's own working arrays (tridiagonal, tree,
+/// METIS on a band), the triplet rebuild of the first value permutation
+/// (band), or tiny fronts by the thousand (diagonal, arrow). And one dense
+/// matrix, where the nested-dissection orderings' own scratch decides.
+fn off_numeric_peaks() -> Vec<(&'static str, CscMatrix)> {
+    let n = 10_000;
+    vec![
+        ("diagonal", band(n, 0)),
+        ("tridiagonal", band(n, 1)),
+        (
+            "binary tree",
+            from_pairs(n, (1..n).map(|i| ((i - 1) / 2, i))),
+        ),
+        ("band 6", band(n, 6)),
+        ("band 20", band(n / 2, 20)),
+        ("arrow", from_pairs(n / 4, (1..n / 4).map(|i| (0, i)))),
+        ("dense", band(300, 299)),
+    ]
+}
+
+/// Wait until no thread is still allocating or freeing. Dropping a rayon
+/// pool does not join its workers, so the pool of an earlier `Solver` can be
+/// freed during the next measurement and hide as many bytes of its peak.
+fn settle() {
+    let (mut last, mut calm) = (LIVE.load(Ordering::Relaxed), 0);
+    while calm < 5 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let now = LIVE.load(Ordering::Relaxed);
+        calm = if now == last { calm + 1 } else { 0 };
+        last = now;
+    }
+}
+
+/// Factor three times with a fresh `Solver`, returning the peak heap bytes
+/// of the first call and of the repeats, both above the level before the
+/// first call, and the solver. A repeat runs with the previous factor's
+/// buffers and the caches of the calls before it, and the last one with
+/// other values.
+fn measure(m: &CscMatrix, method: OrderingMethod, parallel: bool) -> (usize, usize, Solver) {
+    let s = Solver::new().with_ordering(method).with_parallel(parallel);
+    measure_with(m, s)
+}
+
+fn measure_with(m: &CscMatrix, mut s: Solver) -> (usize, usize, Solver) {
+    let mut other = m.clone();
+    for (k, v) in other.values.iter_mut().enumerate() {
+        *v *= 1.0 + 0.01 * (k % 7) as f64;
+    }
+    settle();
     let base = LIVE.load(Ordering::Relaxed);
-    PEAK.store(base, Ordering::Relaxed);
-    let st = s.factor(m, None);
-    assert!(matches!(st, FactorStatus::Success), "factor: {st:?}");
-    (PEAK.load(Ordering::Relaxed) - base, s)
+    let mut peak = |m: &CscMatrix| {
+        PEAK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+        let st = s.factor(m, None);
+        assert!(matches!(st, FactorStatus::Success), "factor: {st:?}");
+        PEAK.load(Ordering::Relaxed) - base
+    };
+    let first = peak(m);
+    let repeat = peak(m).max(peak(&other));
+    (first, repeat, s)
 }
 
 #[test]
@@ -147,7 +220,8 @@ fn predicted_peak_bounds_the_measured_heap_and_stored_terms_are_exact() {
     let threads = rayon::current_num_threads();
     for (name, m, method) in &cases {
         // Sequential driver.
-        let (measured, s) = measure(m, method.clone(), false);
+        let (first, repeat, s) = measure(m, method.clone(), false);
+        let measured = first.max(repeat);
         let e = s.work_estimate().expect("estimate");
         let f = s.factors().expect("factors");
         if name.starts_with("kkt") {
@@ -170,7 +244,9 @@ fn predicted_peak_bounds_the_measured_heap_and_stored_terms_are_exact() {
                 .iter()
                 .map(|nf| {
                     let ff = &nf.frontal_factors;
-                    (nf.row_indices.len() + ff.perm.len() + ff.perm_inv.len()) * 8
+                    std::mem::size_of_val(nf.row_indices.as_slice())
+                        + std::mem::size_of_val(ff.perm.as_slice())
+                        + std::mem::size_of_val(ff.perm_inv.as_slice())
                         + (ff.d_diag.len() + ff.d_subdiag.len()) * 8
                         + std::mem::size_of::<feral::numeric::factorize::NodeFactors>()
                 })
@@ -193,7 +269,8 @@ fn predicted_peak_bounds_the_measured_heap_and_stored_terms_are_exact() {
         );
 
         // Parallel driver, the Solver's own pool size.
-        let (measured_par, s) = measure(m, method.clone(), true);
+        let (first, repeat, s) = measure(m, method.clone(), true);
+        let measured_par = first.max(repeat);
         let e = s.work_estimate().expect("estimate");
         let predicted = e.peak_bytes_parallel(threads);
         assert!(
@@ -209,4 +286,54 @@ fn predicted_peak_bounds_the_measured_heap_and_stored_terms_are_exact() {
         );
         assert!(predicted >= e.peak_bytes);
     }
+
+    // Issue #268 review: the bound where the peak of a first call is not in
+    // the numeric phase. Collected before asserting, so one run reports
+    // every case.
+    let mut bad = Vec::new();
+    for (name, m) in &off_numeric_peaks() {
+        for method in [
+            OrderingMethod::Auto,
+            OrderingMethod::Amd,
+            OrderingMethod::Amf,
+            OrderingMethod::MetisND,
+            OrderingMethod::ScotchND,
+            OrderingMethod::KahipND,
+            OrderingMethod::AutoRace,
+        ] {
+            for parallel in [false, true] {
+                let (first, repeat, s) = measure(m, method.clone(), parallel);
+                let measured = first.max(repeat);
+                let e = s.work_estimate().expect("estimate");
+                let predicted = if parallel {
+                    e.peak_bytes_parallel(threads)
+                } else {
+                    e.peak_bytes
+                };
+                let ratio = predicted as f64 / measured as f64;
+                let line = format!(
+                    "{name}/{method:?} parallel={parallel}: predicted {predicted} \
+                     measured {measured} (first {first}, repeat {repeat}) ratio {ratio:.2}"
+                );
+                eprintln!("{line}");
+                if ratio < 1.0 || (!parallel && ratio > 2.0) {
+                    bad.push(line);
+                }
+            }
+        }
+    }
+    // A cached MC64 scaling is held on top, in several copies.
+    for (name, m) in &off_numeric_peaks() {
+        let s = Solver::new()
+            .with_parallel(false)
+            .with_scaling(ScalingStrategy::Mc64Symmetric);
+        let (first, repeat, s) = measure_with(m, s);
+        let predicted = s.work_estimate().expect("estimate").peak_bytes;
+        if predicted < first.max(repeat) {
+            bad.push(format!(
+                "{name}/mc64: predicted {predicted} first {first} repeat {repeat}"
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "outside [1, 2]x:\n{}", bad.join("\n"));
 }

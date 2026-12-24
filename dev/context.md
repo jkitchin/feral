@@ -1,57 +1,57 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-24T14:43:28Z
+Generated: 2026-12-24T17:02:02Z
 
 ## Latest Session
-File: dev/sessions/2026-12-24-01.md
+File: dev/sessions/2026-12-24-03.md
 ```
-# Session 2026-12-24-01
+# Session 2026-12-24-03
 
 ## Goal
-Review issues #266, #267 and #268; implement #266.
+Make `WorkEstimate::peak_bytes` bound `Solver::factor`, first and repeat calls
+(review of #268).
 
 ## Accomplished
-- #266: `SupernodeParams::merge_zero_fill` (default on) merges an adjacent child
-  whose contribution rows are exactly its parent's rows. Five new tests in
-  `tests/issue266_zero_fill_merge.rs`, three of which failed before the rule.
-- Factor time: 0.72-0.94x on two lattice KKTs. **No measurable change on AC-OPF
-  KKTs built from four MATPOWER grids**, which is the family the issue is about.
-- Inertia the same on all 61 parity matrices and all six large KKTs.
-- `cargo test --workspace --release`: 1460 passed, 0 failed, 27 ignored.
-- New `diag_zero_fill_merge` in feral-diagnostics.
+- `peak_bytes` is the largest of four stages: the previous sum, the analysis's
+  own high-water, the first value permutation, and a repeat call, plus 4 KB.
+- `peak_bytes_parallel` counts the thread pool.
+- `tests/issue249_memory_model.rs`: seven shapes, seven orderings, both drivers.
+  Failed before the fix (down to 0.42x), passes after. No tolerance changed.
+- `peak_bytes_is_the_sum_of_its_documented_parts` in
+  `tests/issue204_work_estimate.rs` now asserts the new definition and is renamed.
+- One-off sweep: 0 of 728 cases below the measured heap, loosest 1.41x. With
+  values changing between calls, 6 of 216 are short by up to 9.4%, all with
+  800-1000 delayed pivots, which the model excludes.
+- The first push failed CI: the measurement raced a rayon pool's teardown. Fixed
+  in the test.
+- `cargo test --workspace --release`: 1469 passed, 0 failed. The debug suite
+  passes too.
 
 ## Benchmark Results
 ```
-cargo run --bin bench --release: the KKT corpus is not in this container, so
-only 2 matrices ran. Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16.
-No oracle timings. Not comparable with the previous session.
+cargo run --bin bench --release: 2 matrices only (the corpus is not in this
+container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
 ```
 
 ## Decisions Made
-- The new rule is on by default (dev/decisions.md, 2026-12-24).
+- `peak_bytes` is a maximum over stages (dev/decisions.md).
 
 ## Abandoned Approaches
 - None.
 
 ## Next Session Should
-- Run the full corpus bench against 0.27.0 before a release; it was not possible
-  here.
-- Time #266 on POUNCE dumps of 30000_goc and 78484_epigrids, where the issue
-  counts 28-31% of contribution entries in zero-fill pairs.
-- #268: share one copy of the input pattern between `Solver` and the permute
-  cache; build `member_rows` only when small-leaf batching is on. `col_counts`
-  and `permuted_pattern` still have readers after analysis (`work_estimate`,
-  the memory model).
-- #267: re-measure extend-add after #266.
+- Decide whether an allowance for delayed pivots is worth having.
+- Consider lowering the peaks themselves: the first two permutes hold the values
+  about five times over (triplets, three arrays, two CSC copies).
 ```
 
 ## Git Status
 ```
-d51a805 Merge pull request #265 from jkitchin/claude/release-0.27.0
-f8a28e9 release: bump feral to 0.27.0
-a218d98 Merge pull request #264 from jkitchin/claude/modest-sagan-k7kqh8
-fea6006 session: 2026-12-20-08 checkpoint (#264 review, overflow-check cost)
-3cfcb78 docs: record where overflow is checked now and what it costs (#262)
+43fde29 docs: decision, journal and checkpoint for the peak_bytes fix (#268)
+dd2472c fix(memory): peak_bytes bounds a first factorization on low-fill inputs (#268)
+95b337f docs: decision, timing and checkpoint for u32 front indices (#268)
+59311b1 perf(memory)!: store per-front indices as u32 (#268)
+cd578c5 docs: decision, plan and checkpoint for the rest of #268
 ```
 
 ## Test Status
@@ -70,55 +70,54 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
-test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
+test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
+test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 
-test result: ok. 524 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.20s
+test result: ok. 526 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 7.55s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-24-01.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-24-03.md)
 
-cargo run --bin bench --release: the KKT corpus is not in this container, so
-only 2 matrices ran. Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16.
-No oracle timings. Not comparable with the previous session.
+cargo run --bin bench --release: 2 matrices only (the corpus is not in this
+container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
 
 ```
 
 ## Recent Decisions
+## 2026-12-24: `peak_bytes` is the largest of three stages (#268 review)
 
-## 2026-12-20: front overflow is checked where a value could be lost, not on entry (#262)
+- `peak_bytes` is the maximum of the old sum (analysis + workspace + numeric
+  peak), the analysis's own high-water (`analysis_peak_bytes`) and the first
+  value permutation (`first_permute_peak_bytes`), plus 4 KB. The old sum missed
+  the last two, which decide on low-fill matrices. The arrays #268 stopped
+  keeping had hidden most of the gap.
+- The analysis high-water is recorded in `SymbolicFactorization` while the
+  pipeline runs, because the ordering and preprocessing races hold a losing
+  prefix that the result does not show. Sizes are computed from array lengths.
+  The nested-dissection scratch is the exception: 8 words per pattern entry,
+  measured. It makes the bound loose (up to 1.6x) for ScotchND on dense inputs.
+- Limits: a refactorization on the same `Solver` still holds the previous
+  factor and can exceed `peak_bytes`; delayed pivots are not modelled. Both
+  predate this change.
+- Extends the 2026-11-24 entry on #249.
 
-- Supersedes layers 1 and 2 of "overflow during factorization or solve is a
-  `NumericalOverflow` error" above. Those were separate passes over every
-  front and over the stored factor, and cost 3-17% of factor time.
-- Now: (1) the growth scan each kernel already made over `L` at exit also
-  finds non-finite values, in the same pass; (2) a pivot column is checked
-  when it is about to be zeroed (`erase_finite`). Everywhere else a
-  non-finite value carries into `L`, `D` or the contribution block; a column
-  maximum ignores NaN, so zeroing is the one place it could vanish.
-- The contribution block is not scanned: each of its rows is fully summed in
-  an ancestor. Kept rows of a Schur factorization are not, so the returned
-  complement is scanned.
-- `D A D` is scanned entry by entry only if its infinity norm, computed
-  anyway, is not finite.
-- Consequence: a first factorization that overflows returns its error before
-  the MC64 zero-pivot retry (#65) is considered.
+## 2026-12-24: `peak_bytes` also covers repeat calls (#268 review)
 
-## 2026-12-24: merge a child that adds no explicit zeros, on by default (#266)
-
-- Third merge rule in `find_supernodes` (mirrored in `predict_merges`): merge
-  when `nrow(child) - ncol(child) == nrow(parent)`, whatever the widths. The
-  root cap and `merge_flop_budget` still apply.
-- On by default although AC-OPF KKTs on real grids showed no measurable gain:
-  it adds no fill or flops, was not measurably slower on any matrix tried, and gave 6-28% on
-  lattice KKTs. Evidence: `dev/research/issue-266-zero-fill-merge.md`.
-- `SupernodeParams::merge_zero_fill = false` keeps the 0.27.0 rule bit for bit.
-  Tests pinned to digests of older releases use it, so those digests did not
-  change. No digest is pinned for the new default.
+- Adds `repeat_peak_bytes` to the maximum. Supersedes the "refactorization can
+  exceed `peak_bytes`" limit in the previous entry.
+- A repeat call reuses the previous factor's buffers node by node (#153), so the
+  stored factor is live throughout. Its peak is either the numeric walk over the
+  full factor, or the second call's triplet permute: the first call does not
+  build the permute cache (N7), so the second one permutes from scratch.
+- Consequence, accepted by the maintainer: `max_factor_bytes` is stricter for
+  callers that factor once.
+- Remaining limits: delayed pivots (a KKT with about 1,000 delays ran 9% over),
+  the MC64 retry on singular input (two factors live), and a pattern change,
+  which keeps the old pattern's workspace buffers.
 
 ## Recent Tried-and-Rejected
   key order, so live candidates are read in place instead of popped and
@@ -266,6 +265,7 @@ tests/issue262_nonfinite_factor_solve.rs
 tests/issue262_overflow_regressions.rs
 tests/issue262_scaled_matrix_finite.rs
 tests/issue266_zero_fill_merge.rs
+tests/issue268_retained_memory.rs
 tests/issue52_stats.rs
 tests/issue64_arrow_ordering.rs
 tests/issue65_mc64_fallback.rs

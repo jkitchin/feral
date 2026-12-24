@@ -8,8 +8,8 @@
 //! Usage: cargo run --release --example bench_qap15 -- <path.mtx>
 
 use feral::symbolic::{
-    pick_ordering_preprocess, symbolic_factorize_with_method, total_factor_nnz,
-    AmalgamationStrategy, OrderingMethod, OrderingPreprocess, SupernodeParams,
+    pick_ordering_preprocess, symbolic_factorize_with_method, AmalgamationStrategy, OrderingMethod,
+    OrderingPreprocess, SupernodeParams,
 };
 use feral::{read_mtx, BunchKaufmanParams, CscMatrix, NumericParams, Solver};
 use std::path::Path;
@@ -56,7 +56,7 @@ fn symbolic_report(csc: &CscMatrix) {
         ] {
             match symbolic_factorize_with_method(csc, &sn, method.clone()) {
                 Ok(sym) => {
-                    let simplicial = total_factor_nnz(&sym.col_counts);
+                    let simplicial = sym.factor_nnz;
                     println!(
                         "  {mname:<8} {sname:<20} simplicial_nnz_L={simplicial:>10}  \
                          amalgamated_est={:>10}  n_supernodes={}",
@@ -85,8 +85,7 @@ fn symbolic_report(csc: &CscMatrix) {
         match symbolic_factorize_with_method(csc, &sn, OrderingMethod::Amd) {
             Ok(sym) => println!(
                 "  {pname:<14} simplicial_nnz_L={:>10}  est={:>10}",
-                total_factor_nnz(&sym.col_counts),
-                sym.factor_nnz_estimate
+                sym.factor_nnz, sym.factor_nnz_estimate
             ),
             Err(e) => println!("  {pname:<14} ERR {e:?}"),
         }

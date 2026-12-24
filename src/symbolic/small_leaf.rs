@@ -52,6 +52,11 @@ pub struct SmallLeafGroup {
     /// symbolic time so the batched numeric path can reuse it across
     /// every factorization that shares this `SymbolicFactorization`.
     ///
+    /// Filled by [`find_small_leaf_groups`]. Empty in
+    /// `SymbolicFactorization::small_leaf_groups`, where
+    /// `SymbolicFactorization::static_rows(members[k])` is the same list
+    /// (issue #268).
+    ///
     /// Layout is `[first_col..first_col+ncol, trailing rows sorted]`
     /// — identical to the build_row_indices output for a leaf (no
     /// children, no delayed columns).
@@ -107,6 +112,17 @@ pub fn find_small_leaf_groups(
     supernodes: &[Supernode],
     permuted_pattern: &CscPattern,
     params: &SmallLeafParams,
+) -> (Vec<SmallLeafGroup>, Vec<Option<usize>>) {
+    group_small_leaves(supernodes, permuted_pattern, params, true)
+}
+
+/// [`find_small_leaf_groups`], with `member_rows` left empty unless
+/// `keep_rows` (issue #268).
+pub(crate) fn group_small_leaves(
+    supernodes: &[Supernode],
+    permuted_pattern: &CscPattern,
+    params: &SmallLeafParams,
+    keep_rows: bool,
 ) -> (Vec<SmallLeafGroup>, Vec<Option<usize>>) {
     let mut groups: Vec<SmallLeafGroup> = Vec::new();
     let mut snode_group: Vec<Option<usize>> = vec![None; supernodes.len()];
@@ -167,7 +183,9 @@ pub fn find_small_leaf_groups(
             offsets: vec![0],
         });
         g.members.push(idx);
-        g.member_rows.push(rows);
+        if keep_rows {
+            g.member_rows.push(rows);
+        }
         g.arena_size += leaf_size;
         g.offsets.push(g.arena_size);
     }
@@ -242,7 +260,6 @@ mod tests {
             first_col,
             ncol,
             nrow,
-            row_indices: Vec::new(),
             children: Vec::new(),
             delayed_capacity: usize::MAX,
         }
@@ -253,7 +270,6 @@ mod tests {
             first_col,
             ncol,
             nrow,
-            row_indices: Vec::new(),
             children: vec![0],
             delayed_capacity: usize::MAX,
         }

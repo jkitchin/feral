@@ -50,7 +50,7 @@ fn measure(path: &Path, params: &SupernodeParams, reps: usize) -> Option<MatStat
     let n = csc.n;
 
     let sym = symbolic_factorize(&csc, params).ok()?;
-    let factor_nnz = sym.col_counts.iter().sum::<usize>();
+    let factor_nnz = sym.factor_nnz;
     let nsup = sym.supernodes.len();
     let sup_sizes: Vec<usize> = sym.supernodes.iter().map(|s| s.nrow).collect();
     let sup_med = median_usize(sup_sizes.clone());

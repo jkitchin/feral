@@ -140,8 +140,15 @@ fn main() {
                 continue;
             }
         };
-        let s = shape_of(&sym.etree);
-        let auto_pick = pick_amalgamation_strategy(&sym.etree);
+        let etree = match sym.column_structure(&csc) {
+            Ok(c) => c.etree,
+            Err(e) => {
+                eprintln!("FAIL {}: {}", label, e);
+                continue;
+            }
+        };
+        let s = shape_of(&etree);
+        let auto_pick = pick_amalgamation_strategy(&etree);
         let auto_str = format!("{:?}", auto_pick);
         let ok = if auto_str == best { "yes" } else { "NO" };
         println!(

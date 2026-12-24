@@ -28,3 +28,47 @@ ACTIVSg70k parallel looked slower: median 1.052 (4 pairs), 1.048 (14 pairs, 4
 wins). A 40-pair parallel-only run gave 0.985, minimum 0.988, 23/40 wins. Not a
 regression. On this 4-core container, medians of under about 25 pairs are off by
 5% on matrices this large.
+
+* 15:30 :memory:issue268:
+The input pattern is shared through an =Arc= and =member_rows= is no longer
+stored. Retained heap after refactoring: 1018.0 -> 950.1 MB (ACTIVSg70k KKT),
+223.5 -> 207.3 MB (13659pegase). Refactor time unchanged within noise.
+=member_rows= was redundant even with batching on: it equals =static_rows= for
+every small leaf in the parity corpus.
+
+* 15:35 :tests:small_leaf:surprise:
+=tests/small_leaf_parity.rs= skips its real-matrix cases when =data/matrices= is
+absent, so CI never compared batched and unbatched factors on real matrices.
+=tests/issue268_retained_memory.rs= does, on the checked-in parity corpus.
+
+* 15:40 :issue267:benchmark:
+Extend-add after #266 is 3.1-5.2% of serial factor time on real-grid KKTs and
+6.4% on the full lattice. Allocating and filling the contribution row lists is
+about 0.4%. Both are small; the child-to-parent maps are also part of #125.
+
+* 17:30 :memory:issue268:delayed_pivots:
+Removed the stored pattern, tree, counts and placeholder rows. Retained heap
+950.1 -> 803.6 MB (ACTIVSg70k KKT), 207.3 -> 174.0 MB (13659pegase). Before
+removal, recomputing gave the stored values in 301 analyses (118 Schur). Factors
+and row layouts are identical to the old code in 504 factorizations with 44,944
+fronts that delay pivots (parity corpus, 2869pegase and 13659pegase KKTs; default
+and 0.5 pivot threshold; both drivers).
+
+* 17:35 :pounce:issue268:
+A code search of pounce's default branch finds no use of the removed fields.
+
+* 19:00 :memory:issue268:benchmark:
+Per-front indices are =u32=. Retained heap 803.6 -> 768.2 MB (ACTIVSg70k KKT),
+174.0 -> 166.4 MB (13659pegase). Factors, row layouts and permutations match the
+=usize= code in the same 504 factorizations; solutions on both large KKTs are
+bit-identical. No slowdown in solve or refactor (numbers in
+=dev/plans/issue-268-retained-memory.md=).
+
+* 19:05 :tests:issue249:
+=issue249_memory_model= counted the index arrays at a fixed 8 bytes per entry. It
+now takes their real size; the check is still exact equality.
+
+* 19:10 :docs:delayed_pivots:
+The doc of =FrontalFactors::perm= said positions from =nelim= on are the identity.
+With delayed pivots they are not (a delayed column is swapped behind the pivots);
+only positions from =ncol= on are. Doc fixed, now covered by a test.

@@ -4,6 +4,52 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed - less memory held between factorizations (#268)
+
+- `Solver` and its permute cache each kept a copy of the input pattern
+  (`col_ptr`, `row_idx`). They now share one.
+- `SymbolicFactorization::small_leaf_groups[k].member_rows` is empty: it
+  repeated `static_rows` for every small leaf, whether or not batching was on.
+  Read `static_rows(members[i])` instead. The public `find_small_leaf_groups`
+  still fills it.
+
+- **Breaking:** `SymbolicFactorization::{permuted_pattern, etree, col_counts}`
+  and `Supernode::row_indices` are gone. The first three come from the new
+  `SymbolicFactorization::column_structure(&matrix)` or
+  `Solver::column_structure()`, which rebuild them on each call. The sum of
+  the column counts is the new field `factor_nnz`, and `pattern_nnz` is the
+  size of the full pattern. `row_indices` was only a placeholder range; use
+  `static_rows(i)`. Python's `etree_parent` and `col_counts` still work.
+- **Breaking:** `NodeFactors::row_indices` and `FrontalFactors::{perm,
+  perm_inv}` (and the matching `FactorOutputBufs` fields) are `Vec<u32>`. The
+  new `NodeFactors::pivot_row(i)` returns the global row at pivot position `i`
+  as a `usize`. A matrix of order 2^32 or more is an `InvalidInput` error.
+- `use_static_row_indices = false` rebuilds the pattern on every factorization.
+
+On an AC-OPF KKT with 1.5 million unknowns a `Solver` holds 768 MB instead of
+1018 MB after refactoring. `WorkEstimate::workspace_bytes`, `analysis_bytes`,
+`factor_index_bytes` and `peak_bytes` drop to match. Factors are bit-identical.
+
+### Fixed - `peak_bytes` bounds first and repeat factorizations (#268)
+
+- `WorkEstimate::peak_bytes` left out what the analysis holds while it runs and
+  the triplets the values are permuted from. On matrices with little fill
+  (tridiagonal, trees, narrow bands) those are the peak, and the first
+  `Solver::factor` used up to 1.7x the prediction (2.4x under `AutoRace`).
+- It also left out that a later call on the same `Solver` reuses the previous
+  factor's buffers, so the whole factor is live from the start. Repeat calls
+  exceeded the prediction on every matrix measured, by 20% on a 250 x 250 grid.
+- `peak_bytes` is now the largest of these stages. **`max_factor_bytes` can
+  refuse a matrix it used to admit**, also for callers that factor once.
+- Not covered: delayed pivots, which depend on the values, and the second
+  factorization of the MC64 retry on singular matrices.
+- **API addition:** `WorkEstimate::{analysis_peak_bytes,
+  first_permute_peak_bytes, repeat_peak_bytes}` and
+  `SymbolicFactorization::analysis_peak_bytes`. A struct literal of either type
+  needs the new fields.
+- `peak_bytes_parallel` also counts the thread pool (8 KB per thread) and the
+  buffers waiting to be reused.
+
 ### Changed - a child that adds no explicit zeros merges into a parent of any width (#266)
 
 Supernode amalgamation now also merges an adjacent child whose contribution

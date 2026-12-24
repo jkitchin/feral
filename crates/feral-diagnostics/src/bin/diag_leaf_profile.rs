@@ -142,7 +142,7 @@ fn profile_matrix(label: &str, mtx_path: &str, prof: &mut Profile) {
         for (i, &_snode_idx) in group.members.iter().enumerate() {
             let snode = &sym.supernodes[group.members[i]];
             let own_ncol = snode.ncol;
-            let row_indices = &group.member_rows[i];
+            let row_indices = sym.static_rows(group.members[i]);
             if row_indices.is_empty() || own_ncol == 0 {
                 continue;
             }
@@ -201,7 +201,7 @@ fn profile_matrix(label: &str, mtx_path: &str, prof: &mut Profile) {
                     let cdim = ff.contrib_dim;
                     let mut contrib_row_indices = Vec::with_capacity(cdim);
                     for cj in 0..cdim {
-                        contrib_row_indices.push(row_indices[ff.perm[ff.nelim + cj]]);
+                        contrib_row_indices.push(row_indices[ff.perm[ff.nelim + cj] as usize]);
                     }
                     let _contrib_copy = ff.contrib.clone();
                     let _ = contrib_row_indices;

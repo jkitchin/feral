@@ -23,8 +23,8 @@
 
 use feral::read_mtx;
 use feral::symbolic::{
-    pick_ordering_preprocess, symbolic_factorize_with_method, total_factor_nnz, OrderingMethod,
-    OrderingPreprocess, SupernodeParams,
+    pick_ordering_preprocess, symbolic_factorize_with_method, OrderingMethod, OrderingPreprocess,
+    SupernodeParams,
 };
 use std::path::Path;
 
@@ -69,8 +69,8 @@ fn qap15_auto_preprocess_does_not_inflate_fill() {
     let none = symbolic_factorize_with_method(&m, &none_params, OrderingMethod::Amd)
         .expect("symbolic factorize qap15 (None)");
 
-    let auto_nnz = total_factor_nnz(&auto.col_counts);
-    let none_nnz = total_factor_nnz(&none.col_counts);
+    let auto_nnz = auto.factor_nnz;
+    let none_nnz = none.factor_nnz;
 
     // Core invariant: the verified race can never do worse than None.
     assert!(

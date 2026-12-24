@@ -71,7 +71,7 @@ fn assert_same_symbolic(
         a.resolved_preprocess, b.resolved_preprocess,
         "{ctx}: resolved_preprocess differs"
     );
-    assert_eq!(a.col_counts, b.col_counts, "{ctx}: col_counts differs");
+    assert_eq!(a.factor_nnz, b.factor_nnz, "{ctx}: factor_nnz differs");
     assert_eq!(
         a.supernodes.len(),
         b.supernodes.len(),

@@ -61,6 +61,56 @@ pub struct CscPattern {
     pub row_idx: Vec<usize>,
 }
 
+/// [`CscMatrix::symmetric_pattern`] from the lower-triangle pattern alone.
+pub(crate) fn full_symmetric_pattern(n: usize, col_ptr: &[usize], row_idx: &[usize]) -> CscPattern {
+    // Count entries per column in the full pattern
+    let mut col_counts = vec![0usize; n];
+    for j in 0..n {
+        for &i in &row_idx[col_ptr[j]..col_ptr[j + 1]] {
+            col_counts[j] += 1; // lower triangle entry in column j
+            if i != j {
+                col_counts[i] += 1; // transpose entry in column i
+            }
+        }
+    }
+
+    // Build col_ptr
+    let mut pat_col_ptr = vec![0usize; n + 1];
+    for j in 0..n {
+        pat_col_ptr[j + 1] = pat_col_ptr[j] + col_counts[j];
+    }
+    let pat_nnz = pat_col_ptr[n];
+    let mut pat_row_idx = vec![0usize; pat_nnz];
+
+    // Place entries
+    let mut offsets = pat_col_ptr[..n].to_vec();
+    for j in 0..n {
+        for &i in &row_idx[col_ptr[j]..col_ptr[j + 1]] {
+            // (i, j) in lower triangle
+            pat_row_idx[offsets[j]] = i;
+            offsets[j] += 1;
+            if i != j {
+                // (j, i) — transpose
+                pat_row_idx[offsets[i]] = j;
+                offsets[i] += 1;
+            }
+        }
+    }
+
+    // Sort row indices within each column
+    for j in 0..n {
+        let start = pat_col_ptr[j];
+        let end = pat_col_ptr[j + 1];
+        pat_row_idx[start..end].sort_unstable();
+    }
+
+    CscPattern {
+        n,
+        col_ptr: pat_col_ptr,
+        row_idx: pat_row_idx,
+    }
+}
+
 impl CscMatrix {
     /// Number of stored nonzeros (lower triangle only).
     pub fn nnz(&self) -> usize {
@@ -271,52 +321,7 @@ impl CscMatrix {
     /// The result contains both (i,j) and (j,i) for every off-diagonal entry.
     /// Used for AMD ordering and elimination tree construction.
     pub fn symmetric_pattern(&self) -> CscPattern {
-        // Count entries per column in the full pattern
-        let mut col_counts = vec![0usize; self.n];
-        for j in 0..self.n {
-            for &i in &self.row_idx[self.col_ptr[j]..self.col_ptr[j + 1]] {
-                col_counts[j] += 1; // lower triangle entry in column j
-                if i != j {
-                    col_counts[i] += 1; // transpose entry in column i
-                }
-            }
-        }
-
-        // Build col_ptr
-        let mut pat_col_ptr = vec![0usize; self.n + 1];
-        for j in 0..self.n {
-            pat_col_ptr[j + 1] = pat_col_ptr[j] + col_counts[j];
-        }
-        let pat_nnz = pat_col_ptr[self.n];
-        let mut pat_row_idx = vec![0usize; pat_nnz];
-
-        // Place entries
-        let mut offsets = pat_col_ptr[..self.n].to_vec();
-        for j in 0..self.n {
-            for &i in &self.row_idx[self.col_ptr[j]..self.col_ptr[j + 1]] {
-                // (i, j) in lower triangle
-                pat_row_idx[offsets[j]] = i;
-                offsets[j] += 1;
-                if i != j {
-                    // (j, i) — transpose
-                    pat_row_idx[offsets[i]] = j;
-                    offsets[i] += 1;
-                }
-            }
-        }
-
-        // Sort row indices within each column
-        for j in 0..self.n {
-            let start = pat_col_ptr[j];
-            let end = pat_col_ptr[j + 1];
-            pat_row_idx[start..end].sort_unstable();
-        }
-
-        CscPattern {
-            n: self.n,
-            col_ptr: pat_col_ptr,
-            row_idx: pat_row_idx,
-        }
+        full_symmetric_pattern(self.n, &self.col_ptr, &self.row_idx)
     }
 
     /// Symmetric matrix-vector product: y = A * x.

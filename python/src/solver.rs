@@ -497,7 +497,10 @@ impl Solver {
     /// tree, supernodes, nnz prediction) as a :class:`SymbolicAnalysis`,
     /// or `None` if no analysis is cached.
     fn symbolic(&self) -> Option<SymbolicAnalysis> {
-        self.inner.symbolic().map(SymbolicAnalysis::snapshot)
+        let columns = self.inner.column_structure()?;
+        self.inner
+            .symbolic()
+            .map(|s| SymbolicAnalysis::snapshot(s, columns))
     }
 
     /// Summary statistics of the most recent factorization as a

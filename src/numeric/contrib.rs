@@ -126,7 +126,7 @@ impl BlockLayout for Packed {
 pub(crate) struct ContribBlock<L: BlockLayout> {
     /// Global row indices; first `n_delayed` delayed columns, then the
     /// trailing rows.
-    pub(crate) row_indices: Vec<usize>,
+    pub(crate) row_indices: Vec<u32>,
     /// The lower triangle in layout `L`. A remainder (a packed block
     /// whose non-delayed columns went into an accumulator) keeps only its
     /// first `n_delayed` columns.
@@ -151,7 +151,7 @@ impl<L: BlockLayout> ContribBlock<L> {
     /// contribution; an error if the block's length does not match `L`.
     pub(crate) fn from_factor(
         ff: &mut FrontalFactors,
-        front_rows: &[usize],
+        front_rows: &[u32],
         sub_sym_area: usize,
         chain_excess: usize,
     ) -> Result<Option<Self>, FeralError> {
@@ -168,7 +168,7 @@ impl<L: BlockLayout> ContribBlock<L> {
             )));
         }
         let row_indices = (0..dim)
-            .map(|cj| front_rows[ff.perm[ff.nelim + cj]])
+            .map(|cj| front_rows[ff.perm[ff.nelim + cj] as usize])
             .collect();
         Ok(Some(Self {
             row_indices,
@@ -481,12 +481,9 @@ fn absorb(
     let sn = &inputs.symbolic.supernodes[p];
     let rows = inputs.symbolic.static_rows(p);
     map.clear();
-    map.extend(
-        block
-            .row_indices
-            .iter()
-            .map(|&r| static_position(rows, sn.first_col, sn.ncol(), r).unwrap_or(usize::MAX)),
-    );
+    map.extend(block.row_indices.iter().map(|&r| {
+        static_position(rows, sn.first_col, sn.ncol(), r as usize).unwrap_or(usize::MAX)
+    }));
     if map[block.n_delayed..].contains(&usize::MAX) {
         return Err(FeralError::InvalidInput(format!(
             "early assembly: a trailing row of supernode {c} is not a static row of its parent {p}"
@@ -564,7 +561,7 @@ mod tests {
 
     /// A packed block over `rows`, the first `n_delayed` delayed, every
     /// cell `value`.
-    fn packed(rows: Vec<usize>, n_delayed: usize, value: f64) -> ContribBlock<Packed> {
+    fn packed(rows: Vec<u32>, n_delayed: usize, value: f64) -> ContribBlock<Packed> {
         let dim = rows.len();
         ContribBlock {
             row_indices: rows,
@@ -627,15 +624,22 @@ mod tests {
             self.symbolic.supernodes[self.root].children.len()
         }
 
+        fn root_rows(&self) -> impl Iterator<Item = u32> + '_ {
+            self.symbolic
+                .static_rows(self.root)
+                .iter()
+                .map(|&r| r as u32)
+        }
+
         /// A block over the root's static rows, every cell `value`.
         fn block(&self, value: f64) -> ContribBlock<Packed> {
-            packed(self.symbolic.static_rows(self.root).to_vec(), 0, value)
+            packed(self.root_rows().collect(), 0, value)
         }
 
         /// [`Self::block`] led by child `k`'s first column, delayed.
         fn delaying_block(&self, k: usize, value: f64) -> ContribBlock<Packed> {
-            let mut rows = vec![self.symbolic.supernodes[self.child(k)].first_col];
-            rows.extend_from_slice(self.symbolic.static_rows(self.root));
+            let mut rows = vec![self.symbolic.supernodes[self.child(k)].first_col as u32];
+            rows.extend(self.root_rows());
             packed(rows, 1, value)
         }
 
@@ -775,7 +779,7 @@ mod tests {
         let mut blocks = fixture.blocks();
         let bad = || {
             let mut bad = fixture.block(1.0);
-            bad.row_indices[0] = fixture.symbolic.supernodes[fixture.child(0)].first_col;
+            bad.row_indices[0] = fixture.symbolic.supernodes[fixture.child(0)].first_col as u32;
             Some(bad)
         };
         let deposited =
@@ -797,7 +801,7 @@ mod tests {
                 packed_data.push(value(i, j));
             }
         }
-        let rows: Vec<usize> = (0..dim).collect();
+        let rows: Vec<u32> = (0..dim as u32).collect();
         let sq = ContribBlock::<Square> {
             row_indices: rows.clone(),
             data: square,

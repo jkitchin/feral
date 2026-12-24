@@ -238,7 +238,8 @@ fn symbolic_accessor_after_factor() {
         seen[p] = true;
     }
     // etree parents point strictly upward (forest invariant).
-    for (j, &par) in sym.etree.parent.iter().enumerate() {
+    let columns = solver.column_structure().expect("after factor");
+    for (j, &par) in columns.etree.parent.iter().enumerate() {
         if let Some(p) = par {
             assert!(p > j && p < n, "etree parent {p} of {j} out of range");
         }

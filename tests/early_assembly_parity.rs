@@ -185,7 +185,7 @@ fn digest(f: &SparseFactors, i: &Inertia) -> u64 {
     let mut h = Fnv::new();
     h.word(factor_digest(f, i));
     for nf in &f.node_factors {
-        h.usizes(&nf.row_indices);
+        h.u32s(&nf.row_indices);
         h.word(nf.n_delayed_in as u64);
         h.word(u64::from(nf.cascade_break));
     }
