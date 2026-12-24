@@ -1,6 +1,6 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-24T15:22:14Z
+Generated: 2026-12-24T15:39:01Z
 
 ## Latest Session
 File: dev/sessions/2026-12-24-02.md
@@ -8,17 +8,22 @@ File: dev/sessions/2026-12-24-02.md
 # Session 2026-12-24-02
 
 ## Goal
-Implement the two cheap parts of issue #268.
+Implement issue #268 except 32-bit indices.
 
 ## Accomplished
 - One input pattern shared by `Solver` and the permute cache; `member_rows` no
   longer stored in the analysis; memory model updated.
-- Heap held by a `Solver`: 1018.0 -> 950.1 MB on a 1.5M-unknown AC-OPF KKT.
+- Stored pattern, elimination tree, column counts and placeholder supernode rows
+  removed (breaking); `column_structure()` rebuilds the first three on demand.
+- Heap held by a `Solver`: 1018.0 -> 803.6 MB on a 1.5M-unknown AC-OPF KKT.
   Refactor time within noise.
 - New tests: pattern sharing across refactor, analysis rebuild and pattern
-  change; batched and unbatched factors bit-identical on the parity corpus.
+  change; batched and unbatched factors bit-identical on the parity corpus;
+  delayed fronts against the pattern-built layout; `column_structure()` against
+  elimination by definition.
 - #266 (session 01) merged as PR #269.
-- `cargo test --workspace --release` and `cargo test` pass, 0 failed.
+- `cargo test --workspace --release` and `cargo test` pass, 0 failed. Python
+  tests: 72 passed, 1 skipped.
 
 ## Benchmark Results
 ```
@@ -27,25 +32,26 @@ container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
 ```
 
 ## Decisions Made
-- Shared `Arc<InputPattern>`; `member_rows` kept but empty (dev/decisions.md).
+- Shared `Arc<InputPattern>`; `member_rows` kept but empty; per-column arrays
+  removed (dev/decisions.md).
 
 ## Abandoned Approaches
 - None.
 
 ## Next Session Should
 - Run the full corpus bench before a release (#266 changes factors).
-- #268: build `permuted_pattern` lazily (80 MB on the same matrix). Sizes and
-  remaining readers are in `dev/plans/issue-268-retained-memory.md`.
+- #268: 32-bit indices are the part left (`dev/plans/issue-268-retained-memory.md`).
+- Bump the version as breaking at the next release.
 - #267: extend-add is 3-6% after #266; fold it into #125.
 ```
 
 ## Git Status
 ```
+82191ce docs: plan, decision and checkpoint for #268
+88688af perf(memory): hold the input pattern once, drop small-leaf rows (#268)
 bacee16 Merge pull request #269 from jkitchin/claude/adoring-fermat-ryutj6
 e8398a7 docs: research note, decision and checkpoint for #266
 9732c1c feat(symbolic): merge a child that adds no explicit zeros (#266)
-d51a805 Merge pull request #265 from jkitchin/claude/release-0.27.0
-f8a28e9 release: bump feral to 0.27.0
 ```
 
 ## Test Status
@@ -64,11 +70,11 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
+test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 525 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.29s
+test result: ok. 525 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.80s
 
 ```
 
@@ -82,17 +88,6 @@ container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
 ```
 
 ## Recent Decisions
-- The contribution block is not scanned: each of its rows is fully summed in
-  an ancestor. Kept rows of a Schur factorization are not, so the returned
-  complement is scanned.
-- `D A D` is scanned entry by entry only if its infinity norm, computed
-  anyway, is not finite.
-- Consequence: a first factorization that overflows returns its error before
-  the MC64 zero-pivot retry (#65) is considered.
-
-## 2026-12-24: merge a child that adds no explicit zeros, on by default (#266)
-
-- Third merge rule in `find_supernodes` (mirrored in `predict_merges`): merge
   when `nrow(child) - ncol(child) == nrow(parent)`, whatever the widths. The
   root cap and `merge_flop_budget` still apply.
 - On by default although AC-OPF KKTs on real grids showed no measurable gain:
@@ -112,6 +107,17 @@ container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
   `static_rows` is the same list. Removing the field would break callers.
 - Not done: `permuted_pattern`, `Supernode::row_indices`, `etree`, `col_counts`
   and 32-bit indices. See the plan for who still reads them.
+
+## 2026-12-24: the analysis drops its per-column arrays (#268, breaking)
+
+- Removed `permuted_pattern`, `etree`, `col_counts` and
+  `Supernode::row_indices`. No factorization or solve needs them; the first
+  three are rebuilt by `column_structure()`, for diagnostics and Python.
+- Fronts with delayed pivots take their rows from `static_rows` with the delayed
+  columns inserted, as the accumulator path already did. `build_row_indices`
+  stays as the independent reference behind `use_static_row_indices = false`,
+  which now rebuilds the pattern per call.
+- Supersedes the "Not done" line of the previous entry, except 32-bit indices.
 
 ## Recent Tried-and-Rejected
   key order, so live candidates are read in place instead of popped and

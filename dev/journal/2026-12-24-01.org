@@ -45,3 +45,14 @@ absent, so CI never compared batched and unbatched factors on real matrices.
 Extend-add after #266 is 3.1-5.2% of serial factor time on real-grid KKTs and
 6.4% on the full lattice. Allocating and filling the contribution row lists is
 about 0.4%. Both are small; the child-to-parent maps are also part of #125.
+
+* 17:30 :memory:issue268:delayed_pivots:
+Removed the stored pattern, tree, counts and placeholder rows. Retained heap
+950.1 -> 803.6 MB (ACTIVSg70k KKT), 207.3 -> 174.0 MB (13659pegase). Before
+removal, recomputing gave the stored values in 301 analyses (118 Schur). Factors
+and row layouts are identical to the old code in 504 factorizations with 44,944
+fronts that delay pivots (parity corpus, 2869pegase and 13659pegase KKTs; default
+and 0.5 pivot threshold; both drivers).
+
+* 17:35 :pounce:issue268:
+A code search of pounce's default branch finds no use of the removed fields.

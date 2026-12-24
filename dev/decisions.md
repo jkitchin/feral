@@ -8685,3 +8685,14 @@ in the two entries above means dev/journal/2026-12-20-03.org.
   `static_rows` is the same list. Removing the field would break callers.
 - Not done: `permuted_pattern`, `Supernode::row_indices`, `etree`, `col_counts`
   and 32-bit indices. See the plan for who still reads them.
+
+## 2026-12-24: the analysis drops its per-column arrays (#268, breaking)
+
+- Removed `permuted_pattern`, `etree`, `col_counts` and
+  `Supernode::row_indices`. No factorization or solve needs them; the first
+  three are rebuilt by `column_structure()`, for diagnostics and Python.
+- Fronts with delayed pivots take their rows from `static_rows` with the delayed
+  columns inserted, as the accumulator path already did. `build_row_indices`
+  stays as the independent reference behind `use_static_row_indices = false`,
+  which now rebuilds the pattern per call.
+- Supersedes the "Not done" line of the previous entry, except 32-bit indices.
