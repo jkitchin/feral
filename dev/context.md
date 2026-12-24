@@ -1,6 +1,6 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-24T16:38:40Z
+Generated: 2026-12-24T17:02:02Z
 
 ## Latest Session
 File: dev/sessions/2026-12-24-03.md
@@ -8,19 +8,23 @@ File: dev/sessions/2026-12-24-03.md
 # Session 2026-12-24-03
 
 ## Goal
-Make `WorkEstimate::peak_bytes` bound a first `Solver::factor` on low-fill
-matrices (review of #268).
+Make `WorkEstimate::peak_bytes` bound `Solver::factor`, first and repeat calls
+(review of #268).
 
 ## Accomplished
-- `peak_bytes` is the largest of three stages: the previous sum, the analysis's
-  own high-water, and the first value permutation, plus 4 KB.
+- `peak_bytes` is the largest of four stages: the previous sum, the analysis's
+  own high-water, the first value permutation, and a repeat call, plus 4 KB.
 - `peak_bytes_parallel` counts the thread pool.
 - `tests/issue249_memory_model.rs`: seven shapes, seven orderings, both drivers.
   Failed before the fix (down to 0.42x), passes after. No tolerance changed.
 - `peak_bytes_is_the_sum_of_its_documented_parts` in
   `tests/issue204_work_estimate.rs` now asserts the new definition and is renamed.
-- One-off sweep: 0 of 700 cases below the measured heap, worst ratio 1.63x.
-- `cargo test --workspace --release`: 2000 passed, 0 failed. The debug suite
+- One-off sweep: 0 of 728 cases below the measured heap, loosest 1.41x. With
+  values changing between calls, 6 of 216 are short by up to 9.4%, all with
+  800-1000 delayed pivots, which the model excludes.
+- The first push failed CI: the measurement raced a rayon pool's teardown. Fixed
+  in the test.
+- `cargo test --workspace --release`: 1469 passed, 0 failed. The debug suite
   passes too.
 
 ## Benchmark Results
@@ -36,19 +40,18 @@ container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
 - None.
 
 ## Next Session Should
-- Decide whether `peak_bytes` should also cover refactorization: a later
-  `Solver::factor` holds the previous factor too and exceeds it, as before.
-- Consider lowering the peaks themselves: the first permute holds the values
+- Decide whether an allowance for delayed pivots is worth having.
+- Consider lowering the peaks themselves: the first two permutes hold the values
   about five times over (triplets, three arrays, two CSC copies).
 ```
 
 ## Git Status
 ```
+43fde29 docs: decision, journal and checkpoint for the peak_bytes fix (#268)
+dd2472c fix(memory): peak_bytes bounds a first factorization on low-fill inputs (#268)
 95b337f docs: decision, timing and checkpoint for u32 front indices (#268)
 59311b1 perf(memory)!: store per-front indices as u32 (#268)
 cd578c5 docs: decision, plan and checkpoint for the rest of #268
-a293938 perf(memory)!: drop per-column arrays from the analysis (#268)
-82191ce docs: plan, decision and checkpoint for #268
 ```
 
 ## Test Status
@@ -68,10 +71,10 @@ test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
-test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
+test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 
-test result: ok. 526 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 6.84s
+test result: ok. 526 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 7.55s
 
 ```
 
@@ -85,20 +88,6 @@ container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
 ```
 
 ## Recent Decisions
-  stays as the independent reference behind `use_static_row_indices = false`,
-  which now rebuilds the pattern per call.
-- Supersedes the "Not done" line of the previous entry, except 32-bit indices.
-
-## 2026-12-24: fronts store 32-bit indices (#268, breaking)
-
-- `NodeFactors::row_indices` and `FrontalFactors::{perm, perm_inv}` are
-  `Vec<u32>`. The multifrontal drivers reject n >= 2^32 up front
-  (`check_index_width`), so narrowing never truncates. The orderings already
-  stop at `i32::MAX`.
-- The dense `Factors` and `SparseFactors::perm` stay `usize`: one array per
-  factorization, and callers index with them.
-- Completes the list in #268. Supersedes "except 32-bit indices" above.
-
 ## 2026-12-24: `peak_bytes` is the largest of three stages (#268 review)
 
 - `peak_bytes` is the maximum of the old sum (analysis + workspace + numeric
@@ -115,6 +104,20 @@ container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
   factor and can exceed `peak_bytes`; delayed pivots are not modelled. Both
   predate this change.
 - Extends the 2026-11-24 entry on #249.
+
+## 2026-12-24: `peak_bytes` also covers repeat calls (#268 review)
+
+- Adds `repeat_peak_bytes` to the maximum. Supersedes the "refactorization can
+  exceed `peak_bytes`" limit in the previous entry.
+- A repeat call reuses the previous factor's buffers node by node (#153), so the
+  stored factor is live throughout. Its peak is either the numeric walk over the
+  full factor, or the second call's triplet permute: the first call does not
+  build the permute cache (N7), so the second one permutes from scratch.
+- Consequence, accepted by the maintainer: `max_factor_bytes` is stricter for
+  callers that factor once.
+- Remaining limits: delayed pivots (a KKT with about 1,000 delays ran 9% over),
+  the MC64 retry on singular input (two factors live), and a pattern change,
+  which keeps the old pattern's workspace buffers.
 
 ## Recent Tried-and-Rejected
   key order, so live candidates are read in place instead of popped and

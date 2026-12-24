@@ -22,3 +22,22 @@ pool: 9 KB for 1 thread, 24 KB for 4, 397 KB for 64. After the fixes 0 of 700
 cases are short; the loosest sequential one is 1.63x (ScotchND, dense). The
 sweep was a throwaway; its shapes are bands of half-width 0-599, random graphs,
 grids, dense, arrow, and KKTs with and without MC64 compression.
+
+* 18:40 :memory:issue268:ci:testing:
+CI failed on the new cases: dense/Amd measured 112 bytes above the prediction.
+Dropping a rayon pool does not join its workers, so the previous =Solver='s pool
+was torn down during the next measurement and shifted it by up to 18 KB either
+way. =measure()= now waits for the heap to settle; the dense first call then
+reads within 64 bytes of the model. The arrow cases took 11 s each in CI's debug
+build, so the matrices are smaller.
+
+* 19:00 :memory:issue268:finding:
+A repeat call exceeds =peak_bytes= on every shape. Not two factors, as first
+assumed: the old buffers are reused node by node, so the factor is live from the
+start. On dense input the excess is 10 words per entry: the second call permutes
+from triplets again, since the first does not build the cache.
+
+* 19:30 :memory:issue268:result:
+With =repeat_peak_bytes= in the maximum: 0 of 728 cases short, loosest 1.41x. With
+values that change between calls, 6 of 216 are short, all one KKT with 800-1000
+delayed pivots, by up to 9.4%. A cached MC64 scaling is held in three copies, not two.

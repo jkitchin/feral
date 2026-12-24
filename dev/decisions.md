@@ -8723,3 +8723,17 @@ in the two entries above means dev/journal/2026-12-20-03.org.
   factor and can exceed `peak_bytes`; delayed pivots are not modelled. Both
   predate this change.
 - Extends the 2026-11-24 entry on #249.
+
+## 2026-12-24: `peak_bytes` also covers repeat calls (#268 review)
+
+- Adds `repeat_peak_bytes` to the maximum. Supersedes the "refactorization can
+  exceed `peak_bytes`" limit in the previous entry.
+- A repeat call reuses the previous factor's buffers node by node (#153), so the
+  stored factor is live throughout. Its peak is either the numeric walk over the
+  full factor, or the second call's triplet permute: the first call does not
+  build the permute cache (N7), so the second one permutes from scratch.
+- Consequence, accepted by the maintainer: `max_factor_bytes` is stricter for
+  callers that factor once.
+- Remaining limits: delayed pivots (a KKT with about 1,000 delays ran 9% over),
+  the MC64 retry on singular input (two factors live), and a pattern change,
+  which keeps the old pattern's workspace buffers.
