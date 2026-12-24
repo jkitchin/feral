@@ -4,6 +4,21 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed - a child that adds no explicit zeros merges into a parent of any width (#266)
+
+Supernode amalgamation now also merges an adjacent child whose contribution
+rows are exactly its parent's rows. Before, that happened only when the parent
+had one column or both were narrower than `nemin`. The merge adds no fill and
+no flops and saves copying the child's contribution block. Factor time on
+2D-lattice KKTs drops by 6-28%; on AC-OPF KKTs built from four MATPOWER grids
+(up to 1.5 million unknowns) the change is within timing noise.
+
+- Pivot sequences change, so factors are not bit-identical to 0.27.0. Set the
+  new `SupernodeParams::merge_zero_fill` to `false` for the old rule, bit for
+  bit.
+- **API addition:** `SupernodeParams` has a new public field, so a struct
+  literal without `..Default::default()` needs it.
+
 ## [0.27.0] - 2026-12-20
 
 A minor release, because of one API addition that can break downstream code:

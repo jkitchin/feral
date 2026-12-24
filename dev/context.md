@@ -1,116 +1,94 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-20T20:05:21Z
+Generated: 2026-12-24T14:43:28Z
 
 ## Latest Session
-File: dev/sessions/2026-12-20-08.md
+File: dev/sessions/2026-12-24-01.md
 ```
-# Session 2026-12-20-08
+# Session 2026-12-24-01
 
 ## Goal
-Review PR #264 (issue #262), fix what the review found, and remove the
-factor-time cost its overflow checks added.
+Review issues #266, #267 and #268; implement #266.
 
 ## Accomplished
-- Review fixes (pushed earlier): refinement and condition estimates survive an
-  overflowing residual; a failed LU refactor leaves the previous factor usable.
-- The #262 checks as first written cost 3-17% of factor time against main
-  (minimum of 7 rounds; lap2_300 +17.0% and kkt_150000 +17.5% at 10 threads).
-  Now folded into the growth scan the kernels already made, plus a check where
-  a pivot column is zeroed (`erase_finite`). Instructions retired against main:
-  -0.3% to -1.3% on eight Laplacian/KKT problems, n = 60 to 150,000.
-- Found while removing the per-front entry scan: a column whose only nonzero
-  entries are NaN was erased by the zero-column branch (2356 of 400,000 random
-  corrupted fronts). Fixed by `erase_finite`; 0 of 4,000,000 after. New test
-  `non_finite_value_is_never_silently_dropped`.
-- Overflow planted in 20 full-solver runs (n up to 90,000, 1 and 10 threads):
-  main reports Success on 10; this branch refuses all 20, no hang, no slower.
-- `cargo test --workspace`: 1457 passed, 0 failed, 27 ignored, release and debug.
+- #266: `SupernodeParams::merge_zero_fill` (default on) merges an adjacent child
+  whose contribution rows are exactly its parent's rows. Five new tests in
+  `tests/issue266_zero_fill_merge.rs`, three of which failed before the rule.
+- Factor time: 0.72-0.94x on two lattice KKTs. **No measurable change on AC-OPF
+  KKTs built from four MATPOWER grids**, which is the family the issue is about.
+- Inertia the same on all 61 parity matrices and all six large KKTs.
+- `cargo test --workspace --release`: 1460 passed, 0 failed, 27 ignored.
+- New `diag_zero_fill_merge` in feral-diagnostics.
 
 ## Benchmark Results
-Full corpus, 154,590 matrices, run twice each against main:
 ```
-Inertia match vs MUMPS: 154531/154590 (both)
-Dense failures 320, sparse failures 387 (both, same matrices)
-Failure analysis identical once timing columns are ignored
-Sparse p90 factor ratio vs MUMPS: 1.66-1.71 (main 1.68)
-Dense  p90 factor ratio vs MUMPS: 1.48-2.04 (main 1.71-2.50)
+cargo run --bin bench --release: the KKT corpus is not in this container, so
+only 2 matrices ran. Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16.
+No oracle timings. Not comparable with the previous session.
 ```
-Timings were taken on a loaded machine; read them as no regression, not a gain.
 
 ## Decisions Made
-- Front overflow is checked where a value could be lost, not on entry
-  (dev/decisions.md, 2026-12-20).
+- The new rule is on by default (dev/decisions.md, 2026-12-24).
 
 ## Abandoned Approaches
 - None.
 
 ## Next Session Should
-- Merge #264 once CI is green.
-- Pre-existing on main: 9 of 153,712 accepted LU updates gave solves with
-  backward error above 1e-2 without an error.
+- Run the full corpus bench against 0.27.0 before a release; it was not possible
+  here.
+- Time #266 on POUNCE dumps of 30000_goc and 78484_epigrids, where the issue
+  counts 28-31% of contribution entries in zero-fill pairs.
+- #268: share one copy of the input pattern between `Solver` and the permute
+  cache; build `member_rows` only when small-leaf batching is on. `col_counts`
+  and `permuted_pattern` still have readers after analysis (`work_estimate`,
+  the memory model).
+- #267: re-measure extend-add after #266.
 ```
 
 ## Git Status
 ```
+d51a805 Merge pull request #265 from jkitchin/claude/release-0.27.0
+f8a28e9 release: bump feral to 0.27.0
+a218d98 Merge pull request #264 from jkitchin/claude/modest-sagan-k7kqh8
+fea6006 session: 2026-12-20-08 checkpoint (#264 review, overflow-check cost)
 3cfcb78 docs: record where overflow is checked now and what it costs (#262)
-e0e10bc perf: fold the overflow checks into passes the solver already makes (#262)
-ff89b4d docs: changelog, decisions and journal for the #264 review fixes (#262)
-57f0523 docs: put the #262 doc comments on the items they describe
-df9403e fix: an LU refactor that overflows leaves the previous factor intact (#262)
 ```
 
 ## Test Status
 ```
+test symbolic::tests::schur_symbolic_tail_invariant_reversed_user_order ... ok
+test symbolic::tests::schur_symbolic_tail_invariant_user_order ... ok
+test symbolic::tests::symbolic_factorize_amf_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_auto_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_default_uses_amf_for_small_matrices ... ok
+test symbolic::tests::symbolic_factorize_external_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_kahip_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_metis_produces_valid_perm ... ok
+test symbolic::tests::symbolic_factorize_scotch_produces_valid_perm ... ok
+test symbolic::tests::test_contrib_sizes_nonnegative ... ok
 test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
 test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
-test symbolic::tests::autorace_shared_mc64_selection_matches_independent_arms ... ok
-test numeric::solve::tests::cb_run_parallel_matches_serial_across_plans_and_workers ... ok
-test dense::factor::contrib_layout_tests::packed_contribution_is_the_square_lower_triangle ... ok
-test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
-test scaling::infnorm::tests::compute_infnorm_on_worker_matches_serial_issue_237 ... ok
-test numeric::solver::tests::max_factor_bytes_between_the_predictions_runs_sequential_issue_249 ... ok
-test scaling::infnorm::tests::chunked_sweep_matches_serial_bitwise_issue_237 ... ok
-test dense::factor::non_finite_front_tests::non_finite_value_is_never_silently_dropped ... ok
-test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
-test numeric::solve::tests::cb_core_profitable_matches_the_plan_gate ... ok
-test numeric::solver::tests::solver_num_threads_sizes_its_own_pool ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
+test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 
-test result: ok. 526 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 3.73s
+test result: ok. 524 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.20s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-20-08.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-24-01.md)
 
-Full corpus, 154,590 matrices, run twice each against main:
-Inertia match vs MUMPS: 154531/154590 (both)
-Dense failures 320, sparse failures 387 (both, same matrices)
-Failure analysis identical once timing columns are ignored
-Sparse p90 factor ratio vs MUMPS: 1.66-1.71 (main 1.68)
-Dense  p90 factor ratio vs MUMPS: 1.48-2.04 (main 1.71-2.50)
-Timings were taken on a loaded machine; read them as no regression, not a gain.
+cargo run --bin bench --release: the KKT corpus is not in this container, so
+only 2 matrices ran. Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16.
+No oracle timings. Not comparable with the previous session.
 
 ```
 
 ## Recent Decisions
-- Refinement's residual. `A·x` can overflow in its partial sums although `A`,
-  `b` and `x` are finite. The correction solves inside the refinement loops
-  are therefore unchecked; the loops return the best finite iterate and the
-  public entry point checks that. Layer 3 of the entry above applies to the
-  caller's right-hand side and the returned solution, not to solves feral
-  makes on the way.
-- Condition estimates. A probe solve that overflows means the inverse norm is
-  at or beyond the double range, so the estimate is `inf`.
-- A failed LU refactor, whatever the error, leaves `self` unchanged. A new
-  check in a refactor path goes before the first write to `self`.
-- Numbering: this branch's session and journal 2026-12-20-03 became -07 when
-  main was merged, because main's #232 sessions had taken the number.
 
 ## 2026-12-20: front overflow is checked where a value could be lost, not on entry (#262)
 
@@ -129,6 +107,18 @@ Timings were taken on a loaded machine; read them as no regression, not a gain.
   anyway, is not finite.
 - Consequence: a first factorization that overflows returns its error before
   the MC64 zero-pivot retry (#65) is considered.
+
+## 2026-12-24: merge a child that adds no explicit zeros, on by default (#266)
+
+- Third merge rule in `find_supernodes` (mirrored in `predict_merges`): merge
+  when `nrow(child) - ncol(child) == nrow(parent)`, whatever the widths. The
+  root cap and `merge_flop_budget` still apply.
+- On by default although AC-OPF KKTs on real grids showed no measurable gain:
+  it adds no fill or flops, was not measurably slower on any matrix tried, and gave 6-28% on
+  lattice KKTs. Evidence: `dev/research/issue-266-zero-fill-merge.md`.
+- `SupernodeParams::merge_zero_fill = false` keeps the 0.27.0 rule bit for bit.
+  Tests pinned to digests of older releases use it, so those digests did not
+  change. No digest is pinned for the new default.
 
 ## Recent Tried-and-Rejected
   key order, so live candidates are read in place instead of popped and
@@ -180,8 +170,8 @@ src/lu/dense_factor.rs
 src/lu/dense_matrix.rs
 src/lu/dense_solve.rs
 src/lu/dense_update.rs
-src/lu/markowitz_suhl.rs
 src/lu/markowitz.rs
+src/lu/markowitz_suhl.rs
 src/lu/mod.rs
 src/lu/row_store.rs
 src/lu/scaling.rs
@@ -228,8 +218,8 @@ tests/blocked_ldlt.rs
 tests/build_row_indices_trailing_invariant.rs
 tests/cb_core_choice_ignores_env.rs
 tests/cb_solve_parity.rs
-tests/column_renumbering_parity.rs
 tests/column_renumbering.rs
+tests/column_renumbering_parity.rs
 tests/common227/mod.rs
 tests/d4_solve_2x2_gate.rs
 tests/d6_contrib_uninit.rs
@@ -248,20 +238,6 @@ tests/fine_grained_delay.rs
 tests/fma_opt_in_roundtrip.rs
 tests/golden_bits.rs
 tests/growth_flag.rs
-tests/issue_15_cascade_arm_gate.rs
-tests/issue_17_robot_1600_cascade_off.rs
-tests/issue_18_narx_cfy_cascade_off.rs
-tests/issue_2_kkt_ls_init.rs
-tests/issue_215_delay_growth_cap.rs
-tests/issue_221_delay_chain_backstop.rs
-tests/issue_221_forced_front_parity.rs
-tests/issue_221_fully_summed_2x2_partner.rs
-tests/issue_221_quality_rung.rs
-tests/issue_221_tpp_tail.rs
-tests/issue_38_static_pivot.rs
-tests/issue_46_saddle_kkt_cascade.rs
-tests/issue_55_delay_budget.rs
-tests/issue_55_n_tiny_counter.rs
 tests/issue102_intrafront_deadlock.rs
 tests/issue102_ordering_escalation.rs
 tests/issue107_external_ordering.rs
@@ -279,8 +255,8 @@ tests/issue227_never_golden.rs
 tests/issue227_reanalysis.rs
 tests/issue237_infnorm_reuse.rs
 tests/issue246_amf_quantization.rs
-tests/issue246_interrupt_threads.rs
 tests/issue246_interrupt.rs
+tests/issue246_interrupt_threads.rs
 tests/issue249_memory_model.rs
 tests/issue257_interrupt_during_mc64_retry.rs
 tests/issue257_numeric_interrupt.rs
@@ -289,31 +265,46 @@ tests/issue262_mc64_reuse_overflow.rs
 tests/issue262_nonfinite_factor_solve.rs
 tests/issue262_overflow_regressions.rs
 tests/issue262_scaled_matrix_finite.rs
+tests/issue266_zero_fill_merge.rs
 tests/issue52_stats.rs
 tests/issue64_arrow_ordering.rs
 tests/issue65_mc64_fallback.rs
 tests/issue67_thin_ordering.rs
 tests/issue91_preprocess_misfire.rs
 tests/issue99_fma_front_gate.rs
+tests/issue_15_cascade_arm_gate.rs
+tests/issue_17_robot_1600_cascade_off.rs
+tests/issue_18_narx_cfy_cascade_off.rs
+tests/issue_215_delay_growth_cap.rs
+tests/issue_221_delay_chain_backstop.rs
+tests/issue_221_forced_front_parity.rs
+tests/issue_221_fully_summed_2x2_partner.rs
+tests/issue_221_quality_rung.rs
+tests/issue_221_tpp_tail.rs
+tests/issue_2_kkt_ls_init.rs
+tests/issue_38_static_pivot.rs
+tests/issue_46_saddle_kkt_cascade.rs
+tests/issue_55_delay_budget.rs
+tests/issue_55_n_tiny_counter.rs
 tests/kkt_hardening.rs
 tests/kkt_matrices.rs
 tests/large_matrix_smoke.rs
 tests/ldlt_compress.rs
 tests/lu_adversarial_inputs.rs
 tests/lu_default_ordering.rs
+tests/lu_dense.rs
 tests/lu_dense_bump.rs
 tests/lu_dense_update_bg.rs
-tests/lu_dense.rs
 tests/lu_ft_widebump.rs
 tests/lu_hyper_sparse.rs
+tests/lu_markowitz.rs
 tests/lu_markowitz_golden.rs
 tests/lu_markowitz_suhl.rs
-tests/lu_markowitz.rs
 tests/lu_real_bases.rs
 tests/lu_refactor_inplace.rs
 tests/lu_scaling.rs
-tests/lu_sparse_rhs.rs
 tests/lu_sparse.rs
+tests/lu_sparse_rhs.rs
 tests/lu_update_alloc_probe.rs
 tests/lu_update_casctanks.rs
 tests/maxfromm_parity.rs
@@ -326,13 +317,13 @@ tests/n4_mc64_retry_latch.rs
 tests/parallel_parity.rs
 tests/parity.rs
 tests/pivot_rejection.rs
-tests/pounce_interface.rs
 tests/pounce710_refine_cap_nrhs2.rs
+tests/pounce_interface.rs
 tests/profiler_smoke.rs
 tests/property_tests.rs
 tests/refined_solve_core_stability.rs
-tests/rook_rescue_kkt.rs
 tests/rook_rescue.rs
+tests/rook_rescue_kkt.rs
 tests/small_leaf_parity.rs
 tests/solver_with_ordering.rs
 tests/sparse_postorder.rs

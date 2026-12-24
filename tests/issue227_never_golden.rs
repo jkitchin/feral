@@ -12,7 +12,8 @@
 mod common227;
 
 use common227::{factor_digest, synthetic_inertia, synthetic_kkt, Fnv, N_ITER};
-use feral::{read_mtx, CscMatrix, FactorStatus, Solver};
+use feral::symbolic::SupernodeParams;
+use feral::{read_mtx, CscMatrix, FactorStatus, NumericParams, Solver};
 use std::path::{Path, PathBuf};
 
 const SYNTHETIC_DIGESTS: [u64; N_ITER] = [
@@ -38,12 +39,25 @@ const PARITY_DIGEST: Option<u64> = Some(0xb3e9485f1cfbb3fd);
 const PARITY_DIGEST: Option<u64> = None;
 const PARITY_COUNT: usize = 122;
 
+/// The default solver with the merge rule the digests were computed under.
+/// Issue #266 changed the default supernode partition, and with it the
+/// bits; `merge_zero_fill: false` is the partition of the pinned commit.
+fn pinned_solver() -> Solver {
+    Solver::with_params(
+        NumericParams::default(),
+        SupernodeParams {
+            merge_zero_fill: false,
+            ..SupernodeParams::default()
+        },
+    )
+}
+
 fn printing() -> bool {
     std::env::var("FERAL_227_PRINT").is_ok()
 }
 
 fn synthetic_digests(parallel: bool) -> Vec<u64> {
-    let mut s = Solver::new().with_parallel(parallel);
+    let mut s = pinned_solver().with_parallel(parallel);
     let mut out = Vec::new();
     for k in 0..N_ITER {
         let a = synthetic_kkt(k);
@@ -98,7 +112,7 @@ fn parity_digest(parallel: bool) -> (u64, usize) {
     let mut count = 0;
     for p in parity_files() {
         let a = load(&p);
-        let mut s = Solver::new().with_parallel(parallel);
+        let mut s = pinned_solver().with_parallel(parallel);
         for rep in 0..2 {
             let _ = s.factor(&a, None);
             match (s.factors(), s.inertia()) {

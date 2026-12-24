@@ -8662,3 +8662,15 @@ in the two entries above means dev/journal/2026-12-20-03.org.
   anyway, is not finite.
 - Consequence: a first factorization that overflows returns its error before
   the MC64 zero-pivot retry (#65) is considered.
+
+## 2026-12-24: merge a child that adds no explicit zeros, on by default (#266)
+
+- Third merge rule in `find_supernodes` (mirrored in `predict_merges`): merge
+  when `nrow(child) - ncol(child) == nrow(parent)`, whatever the widths. The
+  root cap and `merge_flop_budget` still apply.
+- On by default although AC-OPF KKTs on real grids showed no measurable gain:
+  it adds no fill or flops, was not measurably slower on any matrix tried, and gave 6-28% on
+  lattice KKTs. Evidence: `dev/research/issue-266-zero-fill-merge.md`.
+- `SupernodeParams::merge_zero_fill = false` keeps the 0.27.0 rule bit for bit.
+  Tests pinned to digests of older releases use it, so those digests did not
+  change. No digest is pinned for the new default.
