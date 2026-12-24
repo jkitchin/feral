@@ -1,57 +1,51 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-24T14:43:28Z
+Generated: 2026-12-24T15:22:14Z
 
 ## Latest Session
-File: dev/sessions/2026-12-24-01.md
+File: dev/sessions/2026-12-24-02.md
 ```
-# Session 2026-12-24-01
+# Session 2026-12-24-02
 
 ## Goal
-Review issues #266, #267 and #268; implement #266.
+Implement the two cheap parts of issue #268.
 
 ## Accomplished
-- #266: `SupernodeParams::merge_zero_fill` (default on) merges an adjacent child
-  whose contribution rows are exactly its parent's rows. Five new tests in
-  `tests/issue266_zero_fill_merge.rs`, three of which failed before the rule.
-- Factor time: 0.72-0.94x on two lattice KKTs. **No measurable change on AC-OPF
-  KKTs built from four MATPOWER grids**, which is the family the issue is about.
-- Inertia the same on all 61 parity matrices and all six large KKTs.
-- `cargo test --workspace --release`: 1460 passed, 0 failed, 27 ignored.
-- New `diag_zero_fill_merge` in feral-diagnostics.
+- One input pattern shared by `Solver` and the permute cache; `member_rows` no
+  longer stored in the analysis; memory model updated.
+- Heap held by a `Solver`: 1018.0 -> 950.1 MB on a 1.5M-unknown AC-OPF KKT.
+  Refactor time within noise.
+- New tests: pattern sharing across refactor, analysis rebuild and pattern
+  change; batched and unbatched factors bit-identical on the parity corpus.
+- #266 (session 01) merged as PR #269.
+- `cargo test --workspace --release` and `cargo test` pass, 0 failed.
 
 ## Benchmark Results
 ```
-cargo run --bin bench --release: the KKT corpus is not in this container, so
-only 2 matrices ran. Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16.
-No oracle timings. Not comparable with the previous session.
+cargo run --bin bench --release: 2 matrices only (the corpus is not in this
+container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
 ```
 
 ## Decisions Made
-- The new rule is on by default (dev/decisions.md, 2026-12-24).
+- Shared `Arc<InputPattern>`; `member_rows` kept but empty (dev/decisions.md).
 
 ## Abandoned Approaches
 - None.
 
 ## Next Session Should
-- Run the full corpus bench against 0.27.0 before a release; it was not possible
-  here.
-- Time #266 on POUNCE dumps of 30000_goc and 78484_epigrids, where the issue
-  counts 28-31% of contribution entries in zero-fill pairs.
-- #268: share one copy of the input pattern between `Solver` and the permute
-  cache; build `member_rows` only when small-leaf batching is on. `col_counts`
-  and `permuted_pattern` still have readers after analysis (`work_estimate`,
-  the memory model).
-- #267: re-measure extend-add after #266.
+- Run the full corpus bench before a release (#266 changes factors).
+- #268: build `permuted_pattern` lazily (80 MB on the same matrix). Sizes and
+  remaining readers are in `dev/plans/issue-268-retained-memory.md`.
+- #267: extend-add is 3-6% after #266; fold it into #125.
 ```
 
 ## Git Status
 ```
+bacee16 Merge pull request #269 from jkitchin/claude/adoring-fermat-ryutj6
+e8398a7 docs: research note, decision and checkpoint for #266
+9732c1c feat(symbolic): merge a child that adds no explicit zeros (#266)
 d51a805 Merge pull request #265 from jkitchin/claude/release-0.27.0
 f8a28e9 release: bump feral to 0.27.0
-a218d98 Merge pull request #264 from jkitchin/claude/modest-sagan-k7kqh8
-fea6006 session: 2026-12-20-08 checkpoint (#264 review, overflow-check cost)
-3cfcb78 docs: record where overflow is checked now and what it costs (#262)
 ```
 
 ## Test Status
@@ -70,36 +64,24 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
-test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
+test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
+test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 524 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.20s
+test result: ok. 525 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.29s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-24-01.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-24-02.md)
 
-cargo run --bin bench --release: the KKT corpus is not in this container, so
-only 2 matrices ran. Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16.
-No oracle timings. Not comparable with the previous session.
+cargo run --bin bench --release: 2 matrices only (the corpus is not in this
+container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
 
 ```
 
 ## Recent Decisions
-
-## 2026-12-20: front overflow is checked where a value could be lost, not on entry (#262)
-
-- Supersedes layers 1 and 2 of "overflow during factorization or solve is a
-  `NumericalOverflow` error" above. Those were separate passes over every
-  front and over the stored factor, and cost 3-17% of factor time.
-- Now: (1) the growth scan each kernel already made over `L` at exit also
-  finds non-finite values, in the same pass; (2) a pivot column is checked
-  when it is about to be zeroed (`erase_finite`). Everywhere else a
-  non-finite value carries into `L`, `D` or the contribution block; a column
-  maximum ignores NaN, so zeroing is the one place it could vanish.
 - The contribution block is not scanned: each of its rows is fully summed in
   an ancestor. Kept rows of a Schur factorization are not, so the returned
   complement is scanned.
@@ -119,6 +101,17 @@ No oracle timings. Not comparable with the previous session.
 - `SupernodeParams::merge_zero_fill = false` keeps the 0.27.0 rule bit for bit.
   Tests pinned to digests of older releases use it, so those digests did not
   change. No digest is pinned for the new default.
+
+## 2026-12-24: one shared input pattern, no stored small-leaf rows (#268)
+
+- `Solver::last_pattern` is an `Arc<InputPattern>` and the permute cache holds
+  the same `Arc`. It replaces the `pattern_verified` flag of #237: the warm path
+  skips its comparison only when the cache was built from that very allocation,
+  otherwise it compares in full and adopts the `Solver`'s copy.
+- `member_rows` stays as a public field but is left empty in an analysis;
+  `static_rows` is the same list. Removing the field would break callers.
+- Not done: `permuted_pattern`, `Supernode::row_indices`, `etree`, `col_counts`
+  and 32-bit indices. See the plan for who still reads them.
 
 ## Recent Tried-and-Rejected
   key order, so live candidates are read in place instead of popped and
@@ -266,6 +259,7 @@ tests/issue262_nonfinite_factor_solve.rs
 tests/issue262_overflow_regressions.rs
 tests/issue262_scaled_matrix_finite.rs
 tests/issue266_zero_fill_merge.rs
+tests/issue268_retained_memory.rs
 tests/issue52_stats.rs
 tests/issue64_arrow_ordering.rs
 tests/issue65_mc64_fallback.rs

@@ -8674,3 +8674,14 @@ in the two entries above means dev/journal/2026-12-20-03.org.
 - `SupernodeParams::merge_zero_fill = false` keeps the 0.27.0 rule bit for bit.
   Tests pinned to digests of older releases use it, so those digests did not
   change. No digest is pinned for the new default.
+
+## 2026-12-24: one shared input pattern, no stored small-leaf rows (#268)
+
+- `Solver::last_pattern` is an `Arc<InputPattern>` and the permute cache holds
+  the same `Arc`. It replaces the `pattern_verified` flag of #237: the warm path
+  skips its comparison only when the cache was built from that very allocation,
+  otherwise it compares in full and adopts the `Solver`'s copy.
+- `member_rows` stays as a public field but is left empty in an analysis;
+  `static_rows` is the same list. Removing the field would break callers.
+- Not done: `permuted_pattern`, `Supernode::row_indices`, `etree`, `col_counts`
+  and 32-bit indices. See the plan for who still reads them.
