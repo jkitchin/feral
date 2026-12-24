@@ -98,6 +98,18 @@ pub struct SupernodeParams {
     /// `dev/research/amalgamation-cost-model-2026-08-09.md`.
     pub merge_flop_budget: Option<u128>,
 
+    /// Also merge an adjacent child whose contribution rows are exactly
+    /// its parent's rows, whatever the widths (issue #266). Default `true`.
+    ///
+    /// Such a merge adds no explicit zero and no flops, and saves copying
+    /// the child's contribution block out and adding it back in. The pairs
+    /// it affects are few but are the large fronts near the root. The root
+    /// width cap and [`Self::merge_flop_budget`] still apply.
+    ///
+    /// `false` gives the merge rule of 0.27.0 and earlier, bit for bit.
+    /// See `dev/research/issue-266-zero-fill-merge.md`.
+    pub merge_zero_fill: bool,
+
     /// Phase 2.13b per-stage symbolic profiler. When `Some`, the
     /// `symbolic_factorize_with_method` driver records elapsed time
     /// per stage (ordering, etree, postorder, col_counts, renumber,
@@ -201,6 +213,7 @@ impl Default for SupernodeParams {
             nemin: 16,
             preprocess: OrderingPreprocess::Auto,
             merge_flop_budget: None,
+            merge_zero_fill: true,
             small_leaf: SmallLeafParams::default(),
             amalgamation_strategy: AmalgamationStrategy::default(),
             symbolic_profiler: None,
@@ -322,6 +335,10 @@ pub fn pick_amalgamation_strategy(etree: &EliminationTree) -> AmalgamationStrate
 /// 1. Trivial chain: parent has exactly 1 column AND parent nrow == child nrow - child ncol + parent ncol.
 ///    (i.e., same row structure minus the eliminated columns)
 /// 2. Size-based: both parent AND child have < nemin columns.
+///
+/// FERAL adds a third (issue #266, `SupernodeParams::merge_zero_fill`):
+/// 3. Zero fill: the child's contribution rows are exactly the parent's
+///    rows, whatever the widths.
 ///
 /// `col_row_indices` provides the actual row indices for each column of L
 /// (used to build correct frontal row index sets).
@@ -455,6 +472,13 @@ pub fn find_supernodes(
             // 2. Size-based: both have < nemin columns
             let size_based = child_ncol < params.nemin && parent_ncol < params.nemin;
 
+            // 3. Zero fill (issue #266): the child's rows past its own
+            //    columns are always a subset of the parent group's rows,
+            //    so equal counts mean equal sets, and the merged front
+            //    holds no explicit zero.
+            let zero_fill =
+                params.merge_zero_fill && snode_nrow[root_s] - child_ncol == snode_nrow[root_p];
+
             // Phase B4 (issue #55): defensive root-supernode width cap.
             // On IPM-KKT matrices with a wide top-level Schur complement
             // (e.g. nql180, pinene_3200), unrestricted amalgamation can
@@ -505,7 +529,7 @@ pub fn find_supernodes(
                 }
             };
 
-            if (trivial_chain || size_based) && budget_ok && !root_cap_exceeded {
+            if (trivial_chain || size_based || zero_fill) && budget_ok && !root_cap_exceeded {
                 merged_into[root_s] = Some(root_p);
                 // Transfer columns to parent and update first column.
                 // Adjacency invariant guarantees s_first < p_first,
@@ -821,6 +845,11 @@ pub(crate) fn predict_merges(
         // 2. Size-based: both < nemin
         let size_based = child_ncol < params.nemin && parent_ncol < params.nemin;
 
+        // 3. Zero fill, as in `find_supernodes` (issue #266).
+        let zero_fill = params.merge_zero_fill
+            && col_counts[s_first].max(child_ncol) - child_ncol
+                == col_counts[p_first].max(parent_ncol);
+
         // Same cost-model guard as `find_supernodes`. It has to be
         // mirrored here or the `Renumber` strategy would bias the
         // postorder towards merges that the guard then rejects,
@@ -844,7 +873,7 @@ pub(crate) fn predict_merges(
             }
         };
 
-        if (trivial_chain || size_based) && budget_ok {
+        if (trivial_chain || size_based || zero_fill) && budget_ok {
             // Mark every column of this child supernode as "biased
             // late" — its subtree should be emitted adjacent to its
             // parent in the merge-biased postorder.

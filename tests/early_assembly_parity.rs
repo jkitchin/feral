@@ -377,6 +377,12 @@ fn golden_digests(base: &NumericParams) -> Vec<(String, u64)> {
         zero_local_diagonal: true,
         ..strong
     };
+    // The pinned release's merge rule: issue #266 changed the default
+    // partition, and with it the bits.
+    let pinned = SupernodeParams {
+        merge_zero_fill: false,
+        ..SupernodeParams::default()
+    };
     let mut out = Vec::new();
     for (name, a) in [
         (format!("{strong:?}"), star_kkt(strong)),
@@ -386,7 +392,7 @@ fn golden_digests(base: &NumericParams) -> Vec<(String, u64)> {
             dense_star(64, 120, 60),
         ),
     ] {
-        let symbolic = symbolic_factorize(&a, &SupernodeParams::default()).expect("symbolic");
+        let symbolic = symbolic_factorize(&a, &pinned).expect("symbolic");
         let mut p = base.clone();
         let seq = factorize_multifrontal_supernodal(&a, &symbolic, &p).expect("sequential");
         p.min_parallel_flops = Some(0);
@@ -397,7 +403,7 @@ fn golden_digests(base: &NumericParams) -> Vec<(String, u64)> {
     let a = delay_chain_star();
     let supernodes = SupernodeParams {
         nemin: 1,
-        ..SupernodeParams::default()
+        ..pinned.clone()
     };
     for parallel in [false, true] {
         let numeric = NumericParams {
