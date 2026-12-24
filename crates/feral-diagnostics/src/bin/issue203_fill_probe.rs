@@ -21,15 +21,17 @@
 //! `ext:<file stem>`.
 
 use feral::read_mtx;
-use feral::symbolic::{symbolic_factorize_with_method, OrderingMethod, SupernodeParams};
+use feral::symbolic::{
+    symbolic_factorize_with_method, OrderingMethod, SupernodeParams, SymbolicFactorization,
+};
 use std::time::Instant;
 
-fn stats(sym: &feral::symbolic::SymbolicFactorization) -> (u64, f64, u64) {
+fn stats(sym: &SymbolicFactorization, col_counts: &[usize]) -> (u64, f64, u64) {
     // `col_counts[j]` includes the diagonal, so the below-diagonal
     // count is `c - 1`.
     let mut flops = 0.0f64;
     let mut wide = 0u64;
-    for &c in &sym.col_counts {
+    for &c in col_counts {
         let below = c.saturating_sub(1) as f64;
         flops += below * below;
         wide = wide.max(c as u64);
@@ -42,11 +44,11 @@ fn stats(sym: &feral::symbolic::SymbolicFactorization) -> (u64, f64, u64) {
 /// the buckets separates "a few enormous fronts" from "everything is
 /// uniformly denser", which is the question that decides whether an
 /// ordering gap is at the top of the elimination tree or throughout.
-fn hist(sym: &feral::symbolic::SymbolicFactorization) {
+fn hist(col_counts: &[usize]) {
     const EDGES: [usize; 8] = [32, 64, 128, 256, 512, 1024, 2048, usize::MAX];
     let mut cols = [0u64; 8];
     let mut flops = [0f64; 8];
-    for &c in &sym.col_counts {
+    for &c in col_counts {
         let below = c.saturating_sub(1);
         let b = EDGES.iter().position(|&e| below < e).unwrap_or(7);
         cols[b] += 1;
@@ -145,13 +147,20 @@ fn main() {
         match symbolic_factorize_with_method(&matrix, &params, method) {
             Ok(sym) => {
                 let ms = t.elapsed().as_secs_f64() * 1e3;
-                let (nnz, flops, wide) = stats(&sym);
+                let col_counts = match sym.column_structure(&matrix) {
+                    Ok(c) => c.col_counts,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        continue;
+                    }
+                };
+                let (nnz, flops, wide) = stats(&sym, &col_counts);
                 println!(
                     "{label:<20} {nnz:>14} {flops:>16.4e} {wide:>10} {ms:>10.1}  {:?}/{:?}",
                     sym.resolved_method, sym.resolved_preprocess
                 );
                 if std::env::var("FILL_PROBE_HIST").is_ok() {
-                    hist(&sym);
+                    hist(&col_counts);
                 }
             }
             Err(e) => println!("{label:<20} FAILED: {e}"),

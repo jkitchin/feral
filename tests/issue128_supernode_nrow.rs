@@ -216,12 +216,6 @@ fn supernode_nrow_never_below_ncol() {
                     s.nrow,
                     s.ncol()
                 );
-                assert_eq!(
-                    s.row_indices.len(),
-                    s.nrow,
-                    "{name} (nemin={nemin}) supernode {i}: row_indices length \
-                     must track nrow (the F3.2b split asserts this)"
-                );
             }
         }
     }

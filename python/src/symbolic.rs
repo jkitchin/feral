@@ -8,7 +8,9 @@
 //! returns a borrow into the solver, so we copy the relevant vectors
 //! out into an owned, frozen pyclass.
 
-use feral::symbolic::{symbolic_factorize_with_method, SupernodeParams, SymbolicFactorization};
+use feral::symbolic::{
+    symbolic_factorize_with_method, ColumnStructure, SupernodeParams, SymbolicFactorization,
+};
 
 use numpy::IntoPyArray;
 use pyo3::prelude::*;
@@ -38,8 +40,8 @@ pub struct SymbolicAnalysis {
 }
 
 impl SymbolicAnalysis {
-    pub(crate) fn snapshot(s: &SymbolicFactorization) -> Self {
-        let etree_parent = s
+    pub(crate) fn snapshot(s: &SymbolicFactorization, columns: ColumnStructure) -> Self {
+        let etree_parent = columns
             .etree
             .parent
             .iter()
@@ -56,7 +58,7 @@ impl SymbolicAnalysis {
             factor_nnz_estimate: s.factor_nnz_estimate,
             factor_slack: s.factor_slack,
             peak_contrib_bytes: s.peak_contrib_bytes,
-            col_counts: s.col_counts.clone(),
+            col_counts: columns.col_counts,
             etree_parent,
             ordering: ordering_to_str(&s.resolved_method),
         }
@@ -164,8 +166,12 @@ impl SymbolicAnalysis {
 pub fn analyze(py: Python<'_>, a: &CscMatrix, ordering: &str) -> PyResult<SymbolicAnalysis> {
     let method = ordering_from_str(ordering)?;
     let params = SupernodeParams::default();
-    let sym = py
-        .allow_threads(|| symbolic_factorize_with_method(a.inner(), &params, method))
+    let (sym, columns) = py
+        .allow_threads(|| {
+            let sym = symbolic_factorize_with_method(a.inner(), &params, method)?;
+            let columns = sym.column_structure(a.inner())?;
+            Ok((sym, columns))
+        })
         .map_err(map_feral_err)?;
-    Ok(SymbolicAnalysis::snapshot(&sym))
+    Ok(SymbolicAnalysis::snapshot(&sym, columns))
 }

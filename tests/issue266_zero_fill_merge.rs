@@ -159,11 +159,7 @@ fn no_explicit_zeros_and_same_inertia_on_the_parity_corpus() {
             symbolic_factorize(&a, &params(1, AmalgamationStrategy::Auto, on)).expect("symbolic")
         };
         let (off, on) = (sym(false), sym(true));
-        assert_eq!(
-            trapezoids(&on),
-            on.col_counts.iter().sum::<usize>(),
-            "{f:?}"
-        );
+        assert_eq!(trapezoids(&on), on.factor_nnz, "{f:?}");
         assert!(on.supernodes.len() <= off.supernodes.len(), "{f:?}");
         fewer += usize::from(on.supernodes.len() < off.supernodes.len());
     }

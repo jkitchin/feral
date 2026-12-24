@@ -312,16 +312,13 @@ pub struct NumericParams {
     /// in `dev/decisions.md`.
     pub pattern_reused_hint: bool,
 
-    /// Issue #125: when `true` (default), `factor_one_supernode` reads
-    /// each front's row layout from the symbolic-time
-    /// `SymbolicFactorization::static_rows` on the no-delay fast path
-    /// (`n_delayed_in == 0`) instead of recomputing it with
-    /// `build_row_indices`. The static layout is bit-for-bit identical
-    /// to `build_row_indices`' output in that case, so factors are
-    /// unchanged. Setting `false` forces the `build_row_indices` path
-    /// unconditionally — used only for A/B benchmarking of the prologue
-    /// win and by the equivalence test in
-    /// `tests/static_assembly_maps.rs`. Default `true`.
+    /// Issue #125: when `true` (default), each front's row layout comes
+    /// from the symbolic-time `SymbolicFactorization::static_rows`, with
+    /// any delayed columns inserted. `false` rebuilds the full pattern on
+    /// every call and scans it in `build_row_indices` instead (issue
+    /// #268). The layouts are identical, so the factors are too: `false`
+    /// is the independent reference `tests/static_assembly_maps.rs`
+    /// compares against, and slower.
     pub use_static_row_indices: bool,
 
     /// How children's contribution blocks reach their parent front in the
@@ -2335,11 +2332,8 @@ fn factorize_multifrontal_with_schur_inner(
         input_pattern,
         &mut ws.permute_cache,
     )?;
-    // Issue #56 Lever A.1: `symbolic.permuted_pattern` is the full
-    // symmetric pattern of P·A·Pᵀ — identical (up to sort, which
-    // `permute_pattern` enforces) to what `permuted.symmetric_pattern()`
-    // returns. Use it directly instead of recomputing every numeric call.
-    let full_pattern = &symbolic.permuted_pattern;
+    let full_pattern = pattern_without_static_rows(symbolic, params, &permuted);
+    let full_pattern = full_pattern.as_ref();
 
     let mut is_root = vec![true; n_snodes];
     for snode in &symbolic.supernodes {
@@ -2604,13 +2598,9 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
     let params: &NumericParams = local_params.as_ref().unwrap_or(params);
     bd.infnorm_tol_us = toc(t_phase);
 
-    // Issue #56 Lever A.1: reuse `symbolic.permuted_pattern` (which is
-    // `permute_pattern(&matrix.symmetric_pattern(), &perm)`) instead of
-    // recomputing `permuted.symmetric_pattern()` here. Both produce the
-    // full symmetric pattern of P·A·Pᵀ with sorted columns. The recompute
-    // was ~5% of total factor wall on Thomson n=100 and ~4% at n=200.
     let t_phase = tic();
-    let full_pattern = &symbolic.permuted_pattern;
+    let full_pattern = pattern_without_static_rows(symbolic, params, &permuted);
+    let full_pattern = full_pattern.as_ref();
     bd.symmetric_pattern_us = toc(t_phase);
 
     // Phase 2.3 Step 5: identify root supernodes (no parent in the etree
@@ -2889,7 +2879,7 @@ fn factor_one_supernode<L: BlockLayout>(
     snode_idx: usize,
     symbolic: &SymbolicFactorization,
     permuted: &CscMatrix,
-    full_pattern: &crate::sparse::csc::CscPattern,
+    full_pattern: Option<&crate::sparse::csc::CscPattern>,
     scaling_pivot_order: &[f64],
     is_root: &[bool],
     params: &NumericParams,
@@ -3004,30 +2994,28 @@ fn factor_one_supernode<L: BlockLayout>(
         });
     }
 
-    // Build the row indices for this frontal. The default layout is
-    // [own native cols (own_ncol) | delayed cols from children (n_delayed_in) | trailing rows].
-    //
-    // Issue #125: on the no-delay fast path (`n_delayed_in == 0`, the
-    // common case) the layout is `[own cols | sorted trailing]` with no
-    // delayed block, which the symbolic phase already materialized in
-    // `symbolic.static_rows(snode_idx)` — bit-for-bit what
-    // `build_row_indices` would produce here (its trailing set is a
-    // sorted seen-dedup independent of numeric pivot order). Copy it
-    // directly and skip the pattern re-scan + sort. Delayed-pivot fronts
-    // (`n_delayed_in > 0`) still go through `build_row_indices`, which
-    // interleaves the child-order delayed columns. The static map may be
-    // absent for ad-hoc/stub `SymbolicFactorization`s (empty offsets);
-    // fall back to `build_row_indices` then.
+    // Row indices of this frontal: [own cols | delayed cols from children,
+    // in `children` order | sorted trailing rows]. The analysis stores own
+    // and trailing rows (`static_rows`, issue #125), and the trailing set
+    // does not depend on delays (module docs of `numeric::contrib`), so
+    // only the delayed columns are inserted here. `full_pattern` is set
+    // when the static rows are switched off or absent; the layout is then
+    // built from the pattern, with the same result.
     let _pt_asm = phase_timing::start();
     let _pt_br = phase_timing::start();
-    //
-    // With an accumulator the absorbed children's rows are gone, so the
-    // layout comes from the static rows, with the remainders' delayed
-    // columns inserted after the own columns — the same layout
-    // `build_row_indices` produces, since the trailing set does not
-    // depend on delays (module docs of `numeric::contrib`).
     let static_rows = symbolic.static_rows(snode_idx);
-    let mut row_indices = if accumulator.is_some() && n_delayed_in > 0 {
+    let mut row_indices = if let Some(full_pattern) = full_pattern {
+        build_row_indices(
+            snode,
+            full_pattern,
+            contrib_blocks,
+            &mut ws.build_delayed,
+            &mut ws.build_trailing,
+            &mut ws.build_seen,
+        )
+    } else if n_delayed_in == 0 {
+        refill_rows(recycled_rows, static_rows)
+    } else {
         let mut rows = Vec::with_capacity(static_rows.len() + n_delayed_in);
         rows.extend_from_slice(&static_rows[..own_ncol]);
         for &c in &snode.children {
@@ -3037,17 +3025,6 @@ fn factor_one_supernode<L: BlockLayout>(
         }
         rows.extend_from_slice(&static_rows[own_ncol..]);
         rows
-    } else if params.use_static_row_indices && n_delayed_in == 0 && !static_rows.is_empty() {
-        refill_rows(recycled_rows, static_rows)
-    } else {
-        build_row_indices(
-            snode,
-            full_pattern,
-            contrib_blocks,
-            &mut ws.build_delayed,
-            &mut ws.build_trailing,
-            &mut ws.build_seen,
-        )
     };
     phase_timing::stop(&phase_timing::BUILDROW_NS, _pt_br);
     let actual_nrow = row_indices.len();
@@ -3848,10 +3825,9 @@ pub fn factorize_multifrontal_supernodal_parallel_with_workspace(
     let local_params = apply_post_scaling_overrides(params, scaled_norm, n);
     let params: &NumericParams = local_params.as_ref().unwrap_or(params);
 
-    // Issue #56 Lever A.1: reuse `symbolic.permuted_pattern` — see the
-    // sequential driver above for the rationale.
     let t_phase = telemetry.map(|_| std::time::Instant::now());
-    let full_pattern = &symbolic.permuted_pattern;
+    let full_pattern = pattern_without_static_rows(symbolic, params, &permuted);
+    let full_pattern = full_pattern.as_ref();
     if let (Some(t), Some(start)) = (telemetry, t_phase) {
         t.phase_symmetric_pattern_ns
             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -4331,7 +4307,7 @@ fn run_parallel_task<'a>(
     task_idx: usize,
     symbolic: &'a SymbolicFactorization,
     permuted: &'a CscMatrix,
-    full_pattern: &'a crate::sparse::csc::CscPattern,
+    full_pattern: Option<&'a crate::sparse::csc::CscPattern>,
     scaling_pivot_order: &'a [f64],
     is_root: &'a [bool],
     params: &'a NumericParams,
@@ -5096,6 +5072,19 @@ fn build_node_parents(symbolic: &SymbolicFactorization) -> Vec<Option<usize>> {
         }
     }
     parents
+}
+
+/// The full symmetric pattern of `permuted`, only when this call cannot
+/// use the analysis's static rows (`use_static_row_indices` off, or a stub
+/// analysis without them): what [`build_row_indices`] scans. Nothing else
+/// needs it, so the analysis does not keep it (issue #268).
+fn pattern_without_static_rows(
+    symbolic: &SymbolicFactorization,
+    params: &NumericParams,
+    permuted: &CscMatrix,
+) -> Option<crate::sparse::csc::CscPattern> {
+    (!params.use_static_row_indices || symbolic.static_row_offsets.is_empty())
+        .then(|| permuted.symmetric_pattern())
 }
 
 fn build_row_indices<L: BlockLayout>(
@@ -6269,7 +6258,6 @@ mod tests {
                 first_col: 0,
                 ncol,
                 nrow,
-                row_indices: Vec::new(),
                 children: vec![0; n_children],
                 delayed_capacity: usize::MAX,
             })
@@ -6291,16 +6279,8 @@ mod tests {
             factor_slack: 1.2,
             contrib_sizes: Vec::new(),
             peak_contrib_bytes: 0,
-            etree: crate::ordering::elimination_tree::EliminationTree {
-                parent: Vec::new(),
-                n: 0,
-            },
-            permuted_pattern: crate::sparse::csc::CscPattern {
-                n: 0,
-                col_ptr: vec![0],
-                row_idx: Vec::new(),
-            },
-            col_counts: Vec::new(),
+            factor_nnz: 0,
+            pattern_nnz: 0,
             small_leaf_groups: Vec::new(),
             snode_group: Vec::new(),
             static_row_offsets: Vec::new(),

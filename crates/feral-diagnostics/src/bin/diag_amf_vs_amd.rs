@@ -142,8 +142,8 @@ fn main() {
             // Use sum of column counts (true nnz_L of the symbolic
             // factorization, before slack) for the ratio so the
             // 1.2 factor_slack cancels.
-            let amd_nnz_l: usize = sym_amd.col_counts.iter().sum();
-            let amf_nnz_l: usize = sym_amf.col_counts.iter().sum();
+            let amd_nnz_l: usize = sym_amd.factor_nnz;
+            let amf_nnz_l: usize = sym_amf.factor_nnz;
             if amd_nnz_l == 0 {
                 continue;
             }

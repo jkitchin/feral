@@ -8,8 +8,8 @@
 //!     **byte-identical** factor to factoring with it disabled (which
 //!     forces the `build_row_indices` path). This is the real
 //!     correctness contract: the static layout must reproduce
-//!     `build_row_indices`' output bit-for-bit on the no-delay fast
-//!     path, and fall back cleanly on delayed-pivot fronts. Covers SPD,
+//!     `build_row_indices`' output bit-for-bit, also on delayed-pivot
+//!     fronts, where the delayed columns are inserted into it. Covers SPD,
 //!     KKT-indefinite (delayed pivots), and disjoint-forest patterns.
 //!
 //!  2. **Independent structural oracle** — the static layout equals a
@@ -218,8 +218,8 @@ fn static_ab_identical_poisson_2d_8x8() {
 #[test]
 fn static_ab_identical_kkt_saddle_with_delays() {
     // KKT with a negative (2,2) block: delayed pivots occur, so this
-    // exercises both the static fast path (no-delay fronts) and the
-    // build_row_indices fallback (delayed fronts) in one factor.
+    // exercises static rows both as they are (no-delay fronts) and with
+    // delayed columns inserted (issue #268) in one factor.
     assert_static_ab_identical(&small_kkt_saddle(40, 10), "kkt_saddle_50");
 }
 
@@ -233,8 +233,8 @@ fn static_ab_identical_disjoint_tridiag() {
 /// Recompute each supernode's static row layout from scratch over the
 /// public symbolic data with a BTreeSet — a different implementation of
 /// the same spec than `compute_static_row_indices`.
-fn reference_static_rows(sym: &SymbolicFactorization) -> Vec<Vec<usize>> {
-    let pat = &sym.permuted_pattern;
+fn reference_static_rows(matrix: &CscMatrix, sym: &SymbolicFactorization) -> Vec<Vec<usize>> {
+    let pat = sym.column_structure(matrix).unwrap().permuted_pattern;
     let n_snodes = sym.supernodes.len();
     // Per-node separator (trailing slice) once computed.
     let mut sep: Vec<Vec<usize>> = vec![Vec::new(); n_snodes];
@@ -274,7 +274,7 @@ fn reference_static_rows(sym: &SymbolicFactorization) -> Vec<Vec<usize>> {
 
 fn assert_static_matches_reference(matrix: &CscMatrix, label: &str) {
     let sym = symbolic_factorize(matrix, &SupernodeParams::default()).unwrap();
-    let reference = reference_static_rows(&sym);
+    let reference = reference_static_rows(matrix, &sym);
     assert_eq!(
         reference.len(),
         sym.supernodes.len(),

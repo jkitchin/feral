@@ -3436,12 +3436,20 @@ impl Solver {
     /// Populated on the first `factor()` (or `refactor()`) call for a
     /// given sparsity pattern and reused across subsequent calls on
     /// structurally identical matrices. Exposes the fill-reducing
-    /// ordering, elimination tree, supernode partition, and predicted
+    /// ordering, supernode partition, and predicted
     /// L nonzero count without a back-pointer through `factors()`.
     /// Returns `None` before the first factorization or after
     /// `invalidate_symbolic_cache()`.
     pub fn symbolic(&self) -> Option<&SymbolicFactorization> {
         self.last_symbolic.as_ref()
+    }
+
+    /// Permuted pattern, elimination tree and column counts behind
+    /// [`Self::symbolic`], rebuilt on each call (issue #268). `None`
+    /// whenever `symbolic()` is.
+    pub fn column_structure(&self) -> Option<crate::symbolic::ColumnStructure> {
+        let (sym, p) = (self.last_symbolic.as_ref()?, self.last_pattern.as_ref()?);
+        sym.column_structure_of(sym.n, &p.col_ptr, &p.row_idx).ok()
     }
 
     /// Current quality-escalation level.

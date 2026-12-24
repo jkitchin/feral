@@ -13,7 +13,16 @@ All notable changes to FERAL will be documented in this file.
   Read `static_rows(members[i])` instead. The public `find_small_leaf_groups`
   still fills it.
 
-On an AC-OPF KKT with 1.5 million unknowns a `Solver` holds 950 MB instead of
+- **Breaking:** `SymbolicFactorization::{permuted_pattern, etree, col_counts}`
+  and `Supernode::row_indices` are gone. The first three come from the new
+  `SymbolicFactorization::column_structure(&matrix)` or
+  `Solver::column_structure()`, which rebuild them on each call. The sum of
+  the column counts is the new field `factor_nnz`, and `pattern_nnz` is the
+  size of the full pattern. `row_indices` was only a placeholder range; use
+  `static_rows(i)`. Python's `etree_parent` and `col_counts` still work.
+- `use_static_row_indices = false` rebuilds the pattern on every factorization.
+
+On an AC-OPF KKT with 1.5 million unknowns a `Solver` holds 804 MB instead of
 1018 MB after refactoring. `WorkEstimate::workspace_bytes`, `analysis_bytes`
 and `peak_bytes` drop to match. Factors are bit-identical.
 

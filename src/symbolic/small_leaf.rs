@@ -260,7 +260,6 @@ mod tests {
             first_col,
             ncol,
             nrow,
-            row_indices: Vec::new(),
             children: Vec::new(),
             delayed_capacity: usize::MAX,
         }
@@ -271,7 +270,6 @@ mod tests {
             first_col,
             ncol,
             nrow,
-            row_indices: Vec::new(),
             children: vec![0],
             delayed_capacity: usize::MAX,
         }

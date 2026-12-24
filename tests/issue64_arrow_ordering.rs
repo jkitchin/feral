@@ -34,7 +34,7 @@ fn r05_kkt_default_ordering_avoids_metis_fill_blowup() {
     assert_eq!(m.n, 14842, "unexpected r05 KKT dimension");
 
     let sym = symbolic_factorize(&m, &SupernodeParams::default()).expect("symbolic factorize r05");
-    let nnz_l: usize = sym.col_counts.iter().sum();
+    let nnz_l: usize = sym.factor_nnz;
 
     assert_ne!(
         sym.resolved_method,

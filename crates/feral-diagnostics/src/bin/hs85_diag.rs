@@ -96,7 +96,12 @@ fn main() {
     // Symbolic structure.
     let sym = symbolic_factorize(&csc, &sn).expect("symbolic");
     let n_supernodes = sym.supernodes.len();
-    let etree_h = etree_height(&sym.etree.parent);
+    let etree_h = etree_height(
+        &sym.column_structure(&csc)
+            .expect("column structure")
+            .etree
+            .parent,
+    );
     let peak_contrib_kb = sym.peak_contrib_bytes as f64 / 1024.0;
     println!("Symbolic structure");
     println!("  supernodes        = {}", n_supernodes);

@@ -57,13 +57,9 @@ pub(crate) fn node_index_bytes(sn: &Supernode) -> usize {
 pub(crate) fn analysis_heap_bytes(sym: &SymbolicFactorization) -> usize {
     let mut b = vec_bytes(&sym.perm) + vec_bytes(&sym.perm_inv) + vec_bytes(&sym.supernodes);
     for sn in &sym.supernodes {
-        b += vec_bytes(&sn.row_indices) + vec_bytes(&sn.children);
+        b += vec_bytes(&sn.children);
     }
     b += vec_bytes(&sym.contrib_sizes)
-        + vec_bytes(&sym.etree.parent)
-        + vec_bytes(&sym.permuted_pattern.col_ptr)
-        + vec_bytes(&sym.permuted_pattern.row_idx)
-        + vec_bytes(&sym.col_counts)
         + vec_bytes(&sym.small_leaf_groups)
         + vec_bytes(&sym.snode_group)
         + vec_bytes(&sym.static_row_offsets)
@@ -83,11 +79,11 @@ pub(crate) fn analysis_heap_bytes(sym: &SymbolicFactorization) -> usize {
     b
 }
 
-/// Stored entries of the input matrix, recovered from the analysis: the
-/// permuted pattern holds both triangles, so a lower-triangle input with
+/// Stored entries of the input matrix, recovered from the analysis:
+/// `pattern_nnz` counts both triangles, so a lower-triangle input with
 /// a full diagonal stores `(nnz_full + n) / 2`.
 fn input_stored_nnz(sym: &SymbolicFactorization) -> usize {
-    (sym.permuted_pattern.row_idx.len() + sym.n) / 2
+    (sym.pattern_nnz + sym.n) / 2
 }
 
 /// Numeric workspace and `Solver` caches of the sequential path, sized

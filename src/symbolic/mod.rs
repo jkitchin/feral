@@ -443,14 +443,14 @@ pub struct SymbolicFactorization {
     /// at the deepest point of the tree traversal).
     pub peak_contrib_bytes: usize,
 
-    /// Elimination tree of the permuted matrix.
-    pub etree: EliminationTree,
+    /// Nonzeros in `L`: the sum of its column counts, before
+    /// amalgamation and without slack. The counts themselves, the
+    /// elimination tree and the permuted pattern come from
+    /// [`Self::column_structure`] (issue #268).
+    pub factor_nnz: usize,
 
-    /// Full symmetric pattern of the permuted matrix.
-    pub permuted_pattern: CscPattern,
-
-    /// Column counts of L.
-    pub col_counts: Vec<usize>,
+    /// Entries in the full symmetric pattern (both triangles).
+    pub pattern_nnz: usize,
 
     /// Phase 2.9 small-leaf-subtree groups (`dev/plans/phase-2.9-
     /// small-leaf-subtree.md`). Populated unconditionally at
@@ -468,10 +468,10 @@ pub struct SymbolicFactorization {
     /// static_row_offsets[i + 1]]`. Each slice is `[own columns |
     /// sorted trailing rows]` — bit-for-bit the output of the numeric
     /// `build_row_indices` **when no pivots are delayed into this node**
-    /// (`n_delayed_in == 0`). The numeric phase reads these directly on
-    /// the no-delay fast path (the common case) instead of re-scanning
-    /// the pattern and re-sorting the trailing set every factorization;
-    /// delayed-pivot fronts fall back to `build_row_indices`. Computed
+    /// (`n_delayed_in == 0`). The numeric phase reads these directly
+    /// instead of re-scanning the pattern and re-sorting the trailing set
+    /// every factorization; for delayed-pivot fronts it inserts the
+    /// delayed columns after the own columns (issue #268). Computed
     /// in one postorder pass (supernodes are child-before-parent). See
     /// `dev/research/issue-131-parallelism-design-2026-07-10.md`.
     pub static_row_offsets: Vec<usize>,
@@ -1015,7 +1015,64 @@ pub struct WorkEstimate {
     pub factor_flops: f64,
 }
 
+/// Per-column structure behind an analysis, in its permuted order. An
+/// analysis does not keep these arrays (issue #268);
+/// [`SymbolicFactorization::column_structure`] rebuilds them.
+#[derive(Debug, Clone)]
+pub struct ColumnStructure {
+    /// Full symmetric pattern of the permuted matrix, columns sorted.
+    pub permuted_pattern: CscPattern,
+    /// Elimination tree of `permuted_pattern`.
+    pub etree: EliminationTree,
+    /// Nonzeros in each column of `L`, diagonal included, before
+    /// amalgamation. They sum to [`SymbolicFactorization::factor_nnz`].
+    pub col_counts: Vec<usize>,
+}
+
 impl SymbolicFactorization {
+    /// Rebuild the permuted pattern, elimination tree and column counts
+    /// of `matrix`, the matrix this analysis was computed from (only its
+    /// pattern is read). Close to linear in the number of nonzeros, and
+    /// no factorization or solve needs it. A `Solver` user without the
+    /// matrix at hand can call `Solver::column_structure`.
+    ///
+    /// Errors when `matrix` differs from the analysed one in order or
+    /// number of nonzeros. A different pattern of the same size is not
+    /// detected.
+    pub fn column_structure(&self, matrix: &CscMatrix) -> Result<ColumnStructure, FeralError> {
+        self.column_structure_of(matrix.n, &matrix.col_ptr, &matrix.row_idx)
+    }
+
+    pub(crate) fn column_structure_of(
+        &self,
+        n: usize,
+        col_ptr: &[usize],
+        row_idx: &[usize],
+    ) -> Result<ColumnStructure, FeralError> {
+        if n != self.n {
+            return Err(FeralError::InvalidInput(format!(
+                "column_structure: matrix has order {n}, the analysis {}",
+                self.n
+            )));
+        }
+        let full = crate::sparse::csc::full_symmetric_pattern(n, col_ptr, row_idx);
+        if full.row_idx.len() != self.pattern_nnz {
+            return Err(FeralError::InvalidInput(format!(
+                "column_structure: matrix pattern has {} entries, the analysed one {}",
+                full.row_idx.len(),
+                self.pattern_nnz
+            )));
+        }
+        let permuted_pattern = permute_pattern(&full, &self.perm);
+        let etree = EliminationTree::from_pattern(&permuted_pattern);
+        let col_counts = column_counts_gnp(&permuted_pattern, &etree);
+        Ok(ColumnStructure {
+            permuted_pattern,
+            etree,
+            col_counts,
+        })
+    }
+
     /// Read an a-priori [`WorkEstimate`] off this analysis (issue #204).
     ///
     /// `O(n_supernodes)`, allocation-free.
@@ -1028,7 +1085,6 @@ impl SymbolicFactorization {
             flops += sn.ncol as f64 * nrow * nrow;
             max_front_rows = max_front_rows.max(sn.nrow);
         }
-        let factor_nnz: usize = self.col_counts.iter().sum();
         let factor_bytes = self.factor_nnz_estimate * vb;
         use crate::numeric::memory_model as mm;
         let factor_stored_bytes = self.supernodes.iter().map(mm::node_value_bytes).sum();
@@ -1040,7 +1096,7 @@ impl SymbolicFactorization {
         WorkEstimate {
             n: self.n,
             n_supernodes: self.supernodes.len(),
-            factor_nnz,
+            factor_nnz: self.factor_nnz,
             factor_alloc_nnz: self.factor_nnz_estimate,
             factor_bytes,
             peak_contrib_bytes: self.peak_contrib_bytes,
@@ -1946,9 +2002,8 @@ fn symbolic_finish(prefix: SymbolicPrefix) -> SymbolicFactorization {
         factor_slack,
         contrib_sizes,
         peak_contrib_bytes,
-        etree,
-        permuted_pattern,
-        col_counts,
+        factor_nnz: total_factor_nnz(&col_counts),
+        pattern_nnz: permuted_pattern.row_idx.len(),
         small_leaf_groups,
         snode_group,
         static_row_offsets,
@@ -2228,9 +2283,8 @@ fn symbolic_factorize_with_schur_inner(
         factor_slack,
         contrib_sizes,
         peak_contrib_bytes,
-        etree,
-        permuted_pattern,
-        col_counts,
+        factor_nnz: total_factor_nnz(&col_counts),
+        pattern_nnz: permuted_pattern.row_idx.len(),
         small_leaf_groups,
         snode_group,
         static_row_offsets,
@@ -2397,8 +2451,6 @@ fn merge_schur_tail_supernodes(
     if merged_nrow < merged_ncol {
         merged_nrow = merged_ncol;
     }
-    let merged_row_indices: Vec<usize> =
-        (merged_first_col..merged_first_col + merged_nrow).collect();
 
     // Replace supernodes[start] with the merged supernode and drop the
     // rest. Children indices in the surviving supernodes don't shift —
@@ -2408,7 +2460,6 @@ fn merge_schur_tail_supernodes(
         first_col: merged_first_col,
         ncol: merged_ncol,
         nrow: merged_nrow,
-        row_indices: merged_row_indices,
         children: merged_children,
         // B1: merged supernode inherits the unbounded sentinel; the
         // B2 capacity-estimate pass runs after all merges complete
@@ -2462,14 +2513,6 @@ fn split_straddling_supernode(
     let ncol_ns = schur_lo - original.first_col;
     let ncol_sc = original.ncol - ncol_ns;
     let nrow_total = original.nrow;
-    if original.row_indices.len() != nrow_total {
-        return Err(FeralError::InvalidInput(format!(
-            "F3.2b split: supernode {} has nrow={} but row_indices len={}",
-            b,
-            nrow_total,
-            original.row_indices.len()
-        )));
-    }
 
     // Rewrite all child references before insertion. Indices > b shift
     // up by one; index == b (the original) remaps to b + 1 (the Schur
@@ -2495,7 +2538,6 @@ fn split_straddling_supernode(
         first_col: original.first_col,
         ncol: ncol_ns,
         nrow: nrow_total,
-        row_indices: original.row_indices.clone(),
         children: original.children,
         // B1: inherit the unbounded sentinel. The split happens
         // before the B2 capacity-estimate pass, so the post-split
@@ -2506,7 +2548,6 @@ fn split_straddling_supernode(
         first_col: schur_lo,
         ncol: ncol_sc,
         nrow: nrow_total - ncol_ns,
-        row_indices: original.row_indices[ncol_ns..].to_vec(),
         children: vec![b],
         delayed_capacity: usize::MAX,
     };
@@ -3072,7 +3113,6 @@ mod tests {
             first_col,
             ncol,
             nrow: 0,
-            row_indices: Vec::new(),
             children,
             delayed_capacity: usize::MAX,
         };
