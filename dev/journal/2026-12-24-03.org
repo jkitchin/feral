@@ -1,0 +1,24 @@
+#+TITLE: Session 2026-12-24-03
+#+DATE: 2026-12-24
+
+* 17:00 :memory:issue268:review:
+Review of #268: =peak_bytes= is below the heap high-water of a first
+=Solver::factor= on low-fill matrices. New cases in
+=tests/issue249_memory_model.rs= failed as expected before the fix, predicted /
+measured 0.85 (diagonal), 0.83 (tridiagonal), 0.77 (band 6), 0.58 (band 20) and
+0.42 (band 20, AutoRace).
+
+* 17:20 :memory:issue268:finding:
+Peak sites, by backtrace at the high-water: =column_counts_gnp= (tridiagonal,
+tree), =CscMatrix::from_triplets= in the first permute (bands), the numeric phase
+(diagonal, arrow). =peak_bytes= is now the largest of the three stages.
+
+* 17:45 :memory:issue268:surprise:
+A sweep of 616 cases still found 9 short. Causes: 2-3 KB of fixed allocations, a
+nested-dissection scratch allowance of 7 words per entry (dense patterns need
+just under 8), and the per-column sort buffer in =sort_and_sum_duplicates= (16
+bytes per entry of the widest column). The parallel figure also missed the rayon
+pool: 9 KB for 1 thread, 24 KB for 4, 397 KB for 64. After the fixes 0 of 700
+cases are short; the loosest sequential one is 1.63x (ScotchND, dense). The
+sweep was a throwaway; its shapes are bands of half-width 0-599, random graphs,
+grids, dense, arrow, and KKTs with and without MC64 compression.

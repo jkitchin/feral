@@ -1,30 +1,27 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-24T15:54:11Z
+Generated: 2026-12-24T16:38:40Z
 
 ## Latest Session
-File: dev/sessions/2026-12-24-02.md
+File: dev/sessions/2026-12-24-03.md
 ```
-# Session 2026-12-24-02
+# Session 2026-12-24-03
 
 ## Goal
-Implement issue #268.
+Make `WorkEstimate::peak_bytes` bound a first `Solver::factor` on low-fill
+matrices (review of #268).
 
 ## Accomplished
-- One input pattern shared by `Solver` and the permute cache; `member_rows` no
-  longer stored in the analysis; memory model updated.
-- Stored pattern, elimination tree, column counts and placeholder supernode rows
-  removed (breaking); `column_structure()` rebuilds the first three on demand.
-- Heap held by a `Solver`: 1018.0 -> 768.2 MB on a 1.5M-unknown AC-OPF KKT.
-  Refactor time within noise.
-- Per-front indices are `u32` (breaking); no slowdown in solve or refactor.
-- New tests: pattern sharing across refactor, analysis rebuild and pattern
-  change; batched and unbatched factors bit-identical on the parity corpus;
-  delayed fronts against the pattern-built layout; `column_structure()` against
-  elimination by definition.
-- #266 (session 01) merged as PR #269.
-- `cargo test --workspace --release` and `cargo test` pass, 0 failed. Python
-  tests: 72 passed, 1 skipped.
+- `peak_bytes` is the largest of three stages: the previous sum, the analysis's
+  own high-water, and the first value permutation, plus 4 KB.
+- `peak_bytes_parallel` counts the thread pool.
+- `tests/issue249_memory_model.rs`: seven shapes, seven orderings, both drivers.
+  Failed before the fix (down to 0.42x), passes after. No tolerance changed.
+- `peak_bytes_is_the_sum_of_its_documented_parts` in
+  `tests/issue204_work_estimate.rs` now asserts the new definition and is renamed.
+- One-off sweep: 0 of 700 cases below the measured heap, worst ratio 1.63x.
+- `cargo test --workspace --release`: 2000 passed, 0 failed. The debug suite
+  passes too.
 
 ## Benchmark Results
 ```
@@ -33,27 +30,25 @@ container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
 ```
 
 ## Decisions Made
-- Shared `Arc<InputPattern>`; `member_rows` kept but empty; per-column arrays
-  removed; `u32` indices in fronts (dev/decisions.md).
+- `peak_bytes` is a maximum over stages (dev/decisions.md).
 
 ## Abandoned Approaches
 - None.
 
 ## Next Session Should
-- Run the full corpus bench before a release (#266 changes factors).
-- POUNCE needs a small fix in `crates/pounce-feral/src/lib.rs` when it takes the
-  next release (`dev/plans/issue-268-retained-memory.md`).
-- Bump the version as breaking at the next release.
-- #267: extend-add is 3-6% after #266; fold it into #125.
+- Decide whether `peak_bytes` should also cover refactorization: a later
+  `Solver::factor` holds the previous factor too and exceeds it, as before.
+- Consider lowering the peaks themselves: the first permute holds the values
+  about five times over (triplets, three arrays, two CSC copies).
 ```
 
 ## Git Status
 ```
+95b337f docs: decision, timing and checkpoint for u32 front indices (#268)
+59311b1 perf(memory)!: store per-front indices as u32 (#268)
 cd578c5 docs: decision, plan and checkpoint for the rest of #268
 a293938 perf(memory)!: drop per-column arrays from the analysis (#268)
 82191ce docs: plan, decision and checkpoint for #268
-88688af perf(memory): hold the input pattern once, drop small-leaf rows (#268)
-bacee16 Merge pull request #269 from jkitchin/claude/adoring-fermat-ryutj6
 ```
 
 ## Test Status
@@ -72,17 +67,17 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
+test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 526 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.00s
+test result: ok. 526 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 6.84s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-24-02.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-24-03.md)
 
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
 container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
@@ -90,23 +85,6 @@ container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
 ```
 
 ## Recent Decisions
-
-- `Solver::last_pattern` is an `Arc<InputPattern>` and the permute cache holds
-  the same `Arc`. It replaces the `pattern_verified` flag of #237: the warm path
-  skips its comparison only when the cache was built from that very allocation,
-  otherwise it compares in full and adopts the `Solver`'s copy.
-- `member_rows` stays as a public field but is left empty in an analysis;
-  `static_rows` is the same list. Removing the field would break callers.
-- Not done: `permuted_pattern`, `Supernode::row_indices`, `etree`, `col_counts`
-  and 32-bit indices. See the plan for who still reads them.
-
-## 2026-12-24: the analysis drops its per-column arrays (#268, breaking)
-
-- Removed `permuted_pattern`, `etree`, `col_counts` and
-  `Supernode::row_indices`. No factorization or solve needs them; the first
-  three are rebuilt by `column_structure()`, for diagnostics and Python.
-- Fronts with delayed pivots take their rows from `static_rows` with the delayed
-  columns inserted, as the accumulator path already did. `build_row_indices`
   stays as the independent reference behind `use_static_row_indices = false`,
   which now rebuilds the pattern per call.
 - Supersedes the "Not done" line of the previous entry, except 32-bit indices.
@@ -120,6 +98,23 @@ container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
 - The dense `Factors` and `SparseFactors::perm` stay `usize`: one array per
   factorization, and callers index with them.
 - Completes the list in #268. Supersedes "except 32-bit indices" above.
+
+## 2026-12-24: `peak_bytes` is the largest of three stages (#268 review)
+
+- `peak_bytes` is the maximum of the old sum (analysis + workspace + numeric
+  peak), the analysis's own high-water (`analysis_peak_bytes`) and the first
+  value permutation (`first_permute_peak_bytes`), plus 4 KB. The old sum missed
+  the last two, which decide on low-fill matrices. The arrays #268 stopped
+  keeping had hidden most of the gap.
+- The analysis high-water is recorded in `SymbolicFactorization` while the
+  pipeline runs, because the ordering and preprocessing races hold a losing
+  prefix that the result does not show. Sizes are computed from array lengths.
+  The nested-dissection scratch is the exception: 8 words per pattern entry,
+  measured. It makes the bound loose (up to 1.6x) for ScotchND on dense inputs.
+- Limits: a refactorization on the same `Solver` still holds the previous
+  factor and can exceed `peak_bytes`; delayed pivots are not modelled. Both
+  predate this change.
+- Extends the 2026-11-24 entry on #249.
 
 ## Recent Tried-and-Rejected
   key order, so live candidates are read in place instead of popped and

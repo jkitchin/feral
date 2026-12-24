@@ -8706,3 +8706,20 @@ in the two entries above means dev/journal/2026-12-20-03.org.
 - The dense `Factors` and `SparseFactors::perm` stay `usize`: one array per
   factorization, and callers index with them.
 - Completes the list in #268. Supersedes "except 32-bit indices" above.
+
+## 2026-12-24: `peak_bytes` is the largest of three stages (#268 review)
+
+- `peak_bytes` is the maximum of the old sum (analysis + workspace + numeric
+  peak), the analysis's own high-water (`analysis_peak_bytes`) and the first
+  value permutation (`first_permute_peak_bytes`), plus 4 KB. The old sum missed
+  the last two, which decide on low-fill matrices. The arrays #268 stopped
+  keeping had hidden most of the gap.
+- The analysis high-water is recorded in `SymbolicFactorization` while the
+  pipeline runs, because the ordering and preprocessing races hold a losing
+  prefix that the result does not show. Sizes are computed from array lengths.
+  The nested-dissection scratch is the exception: 8 words per pattern entry,
+  measured. It makes the bound loose (up to 1.6x) for ScotchND on dense inputs.
+- Limits: a refactorization on the same `Solver` still holds the previous
+  factor and can exceed `peak_bytes`; delayed pivots are not modelled. Both
+  predate this change.
+- Extends the 2026-11-24 entry on #249.
