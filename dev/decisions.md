@@ -8696,3 +8696,13 @@ in the two entries above means dev/journal/2026-12-20-03.org.
   stays as the independent reference behind `use_static_row_indices = false`,
   which now rebuilds the pattern per call.
 - Supersedes the "Not done" line of the previous entry, except 32-bit indices.
+
+## 2026-12-24: fronts store 32-bit indices (#268, breaking)
+
+- `NodeFactors::row_indices` and `FrontalFactors::{perm, perm_inv}` are
+  `Vec<u32>`. The multifrontal drivers reject n >= 2^32 up front
+  (`check_index_width`), so narrowing never truncates. The orderings already
+  stop at `i32::MAX`.
+- The dense `Factors` and `SparseFactors::perm` stay `usize`: one array per
+  factorization, and callers index with them.
+- Completes the list in #268. Supersedes "except 32-bit indices" above.

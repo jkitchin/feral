@@ -56,3 +56,19 @@ and 0.5 pivot threshold; both drivers).
 
 * 17:35 :pounce:issue268:
 A code search of pounce's default branch finds no use of the removed fields.
+
+* 19:00 :memory:issue268:benchmark:
+Per-front indices are =u32=. Retained heap 803.6 -> 768.2 MB (ACTIVSg70k KKT),
+174.0 -> 166.4 MB (13659pegase). Factors, row layouts and permutations match the
+=usize= code in the same 504 factorizations; solutions on both large KKTs are
+bit-identical. No slowdown in solve or refactor (numbers in
+=dev/plans/issue-268-retained-memory.md=).
+
+* 19:05 :tests:issue249:
+=issue249_memory_model= counted the index arrays at a fixed 8 bytes per entry. It
+now takes their real size; the check is still exact equality.
+
+* 19:10 :docs:delayed_pivots:
+The doc of =FrontalFactors::perm= said positions from =nelim= on are the identity.
+With delayed pivots they are not (a delayed column is swapped behind the pivots);
+only positions from =ncol= on are. Doc fixed, now covered by a test.

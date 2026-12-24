@@ -1,6 +1,6 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-24T15:39:01Z
+Generated: 2026-12-24T15:54:11Z
 
 ## Latest Session
 File: dev/sessions/2026-12-24-02.md
@@ -8,15 +8,16 @@ File: dev/sessions/2026-12-24-02.md
 # Session 2026-12-24-02
 
 ## Goal
-Implement issue #268 except 32-bit indices.
+Implement issue #268.
 
 ## Accomplished
 - One input pattern shared by `Solver` and the permute cache; `member_rows` no
   longer stored in the analysis; memory model updated.
 - Stored pattern, elimination tree, column counts and placeholder supernode rows
   removed (breaking); `column_structure()` rebuilds the first three on demand.
-- Heap held by a `Solver`: 1018.0 -> 803.6 MB on a 1.5M-unknown AC-OPF KKT.
+- Heap held by a `Solver`: 1018.0 -> 768.2 MB on a 1.5M-unknown AC-OPF KKT.
   Refactor time within noise.
+- Per-front indices are `u32` (breaking); no slowdown in solve or refactor.
 - New tests: pattern sharing across refactor, analysis rebuild and pattern
   change; batched and unbatched factors bit-identical on the parity corpus;
   delayed fronts against the pattern-built layout; `column_structure()` against
@@ -33,25 +34,26 @@ container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
 
 ## Decisions Made
 - Shared `Arc<InputPattern>`; `member_rows` kept but empty; per-column arrays
-  removed (dev/decisions.md).
+  removed; `u32` indices in fronts (dev/decisions.md).
 
 ## Abandoned Approaches
 - None.
 
 ## Next Session Should
 - Run the full corpus bench before a release (#266 changes factors).
-- #268: 32-bit indices are the part left (`dev/plans/issue-268-retained-memory.md`).
+- POUNCE needs a small fix in `crates/pounce-feral/src/lib.rs` when it takes the
+  next release (`dev/plans/issue-268-retained-memory.md`).
 - Bump the version as breaking at the next release.
 - #267: extend-add is 3-6% after #266; fold it into #125.
 ```
 
 ## Git Status
 ```
+cd578c5 docs: decision, plan and checkpoint for the rest of #268
+a293938 perf(memory)!: drop per-column arrays from the analysis (#268)
 82191ce docs: plan, decision and checkpoint for #268
 88688af perf(memory): hold the input pattern once, drop small-leaf rows (#268)
 bacee16 Merge pull request #269 from jkitchin/claude/adoring-fermat-ryutj6
-e8398a7 docs: research note, decision and checkpoint for #266
-9732c1c feat(symbolic): merge a child that adds no explicit zeros (#266)
 ```
 
 ## Test Status
@@ -70,11 +72,11 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
+test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 525 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.80s
+test result: ok. 526 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.00s
 
 ```
 
@@ -88,16 +90,6 @@ container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
 ```
 
 ## Recent Decisions
-  when `nrow(child) - ncol(child) == nrow(parent)`, whatever the widths. The
-  root cap and `merge_flop_budget` still apply.
-- On by default although AC-OPF KKTs on real grids showed no measurable gain:
-  it adds no fill or flops, was not measurably slower on any matrix tried, and gave 6-28% on
-  lattice KKTs. Evidence: `dev/research/issue-266-zero-fill-merge.md`.
-- `SupernodeParams::merge_zero_fill = false` keeps the 0.27.0 rule bit for bit.
-  Tests pinned to digests of older releases use it, so those digests did not
-  change. No digest is pinned for the new default.
-
-## 2026-12-24: one shared input pattern, no stored small-leaf rows (#268)
 
 - `Solver::last_pattern` is an `Arc<InputPattern>` and the permute cache holds
   the same `Arc`. It replaces the `pattern_verified` flag of #237: the warm path
@@ -118,6 +110,16 @@ container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
   stays as the independent reference behind `use_static_row_indices = false`,
   which now rebuilds the pattern per call.
 - Supersedes the "Not done" line of the previous entry, except 32-bit indices.
+
+## 2026-12-24: fronts store 32-bit indices (#268, breaking)
+
+- `NodeFactors::row_indices` and `FrontalFactors::{perm, perm_inv}` are
+  `Vec<u32>`. The multifrontal drivers reject n >= 2^32 up front
+  (`check_index_width`), so narrowing never truncates. The orderings already
+  stop at `i32::MAX`.
+- The dense `Factors` and `SparseFactors::perm` stay `usize`: one array per
+  factorization, and callers index with them.
+- Completes the list in #268. Supersedes "except 32-bit indices" above.
 
 ## Recent Tried-and-Rejected
   key order, so live candidates are read in place instead of popped and
