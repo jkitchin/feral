@@ -6334,6 +6334,7 @@ mod tests {
             peak_contrib_bytes: 0,
             factor_nnz: 0,
             pattern_nnz: 0,
+            analysis_peak_bytes: 0,
             small_leaf_groups: Vec::new(),
             snode_group: Vec::new(),
             static_row_offsets: Vec::new(),

@@ -30,6 +30,21 @@ On an AC-OPF KKT with 1.5 million unknowns a `Solver` holds 768 MB instead of
 1018 MB after refactoring. `WorkEstimate::workspace_bytes`, `analysis_bytes`,
 `factor_index_bytes` and `peak_bytes` drop to match. Factors are bit-identical.
 
+### Fixed - `peak_bytes` bounds a first factorization on low-fill matrices (#268)
+
+- `WorkEstimate::peak_bytes` left out what the analysis holds while it runs and
+  the triplets the first value permutation is built from. On matrices with
+  little fill (tridiagonal, trees, narrow bands) those are the peak, and the
+  first `Solver::factor` used up to 1.7x the prediction (2.4x under
+  `AutoRace`). `peak_bytes` is now the largest of the three stages, so
+  `max_factor_bytes` can refuse a low-fill matrix it used to admit.
+- **API addition:** `WorkEstimate::{analysis_peak_bytes,
+  first_permute_peak_bytes}` and `SymbolicFactorization::analysis_peak_bytes`.
+  A struct literal of either type needs the new fields.
+- `peak_bytes_parallel` also counts the thread pool (8 KB per thread).
+- Later factorizations with the same `Solver` still hold the previous factor
+  and can exceed `peak_bytes`, as before.
+
 ### Changed - a child that adds no explicit zeros merges into a parent of any width (#266)
 
 Supernode amalgamation now also merges an adjacent child whose contribution

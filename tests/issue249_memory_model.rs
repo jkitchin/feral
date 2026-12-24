@@ -125,6 +125,48 @@ fn kkt(k: usize) -> (CscMatrix, usize, usize) {
     (CscMatrix::from_triplets(n, &r, &c, &v).expect("kkt"), nv, m)
 }
 
+/// Diagonally dominant matrix of order `n` with the given off-diagonal
+/// pairs `(i, j)`, `i < j`.
+fn from_pairs(n: usize, pairs: impl Iterator<Item = (usize, usize)>) -> CscMatrix {
+    let (mut r, mut c): (Vec<_>, Vec<_>) = ((0..n).collect(), (0..n).collect());
+    let mut v = vec![40.0; n];
+    for (i, j) in pairs {
+        r.push(j);
+        c.push(i);
+        v.push(-1.0);
+    }
+    CscMatrix::from_triplets(n, &r, &c, &v).expect("pairs")
+}
+
+/// Band of half-width `b`.
+fn band(n: usize, b: usize) -> CscMatrix {
+    from_pairs(
+        n,
+        (0..n).flat_map(move |i| (i + 1..(i + b + 1).min(n)).map(move |j| (i, j))),
+    )
+}
+
+/// Mostly matrices whose factor is so sparse that the peak is not in the numeric
+/// phase proper: the analysis's own working arrays (tridiagonal, tree,
+/// METIS on a band), the triplet rebuild of the first value permutation
+/// (band), or tiny fronts by the thousand (diagonal, arrow). And one dense
+/// matrix, where the nested-dissection orderings' own scratch decides.
+fn off_numeric_peaks() -> Vec<(&'static str, CscMatrix)> {
+    let n = 20_000;
+    vec![
+        ("diagonal", band(n, 0)),
+        ("tridiagonal", band(n, 1)),
+        (
+            "binary tree",
+            from_pairs(n, (1..n).map(|i| ((i - 1) / 2, i))),
+        ),
+        ("band 6", band(n, 6)),
+        ("band 20", band(n / 4, 20)),
+        ("arrow", from_pairs(n, (1..n).map(|i| (0, i)))),
+        ("dense", band(300, 299)),
+    ]
+}
+
 /// Factor once with a fresh `Solver`, returning (measured peak heap bytes
 /// above the pre-factor level, the solver).
 fn measure(m: &CscMatrix, method: OrderingMethod, parallel: bool) -> (usize, Solver) {
@@ -211,4 +253,40 @@ fn predicted_peak_bounds_the_measured_heap_and_stored_terms_are_exact() {
         );
         assert!(predicted >= e.peak_bytes);
     }
+
+    // Issue #268 review: the bound where the peak is not in the
+    // numeric phase. Collected before
+    // asserting, so one run reports every case.
+    let mut bad = Vec::new();
+    for (name, m) in &off_numeric_peaks() {
+        for method in [
+            OrderingMethod::Auto,
+            OrderingMethod::Amd,
+            OrderingMethod::Amf,
+            OrderingMethod::MetisND,
+            OrderingMethod::ScotchND,
+            OrderingMethod::KahipND,
+            OrderingMethod::AutoRace,
+        ] {
+            for parallel in [false, true] {
+                let (measured, s) = measure(m, method.clone(), parallel);
+                let e = s.work_estimate().expect("estimate");
+                let predicted = if parallel {
+                    e.peak_bytes_parallel(threads)
+                } else {
+                    e.peak_bytes
+                };
+                let ratio = predicted as f64 / measured as f64;
+                let line = format!(
+                    "{name}/{method:?} parallel={parallel}: predicted {predicted} \
+                     measured {measured} ratio {ratio:.2}"
+                );
+                eprintln!("{line}");
+                if ratio < 1.0 || (!parallel && ratio > 2.0) {
+                    bad.push(line);
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "outside [1, 2]x:\n{}", bad.join("\n"));
 }

@@ -20,6 +20,12 @@
 //!    that wait for their parent task (the frontier), and one workspace
 //!    per worker.
 //!
+//! On a matrix with little fill the first factorization peaks elsewhere, and
+//! `peak_bytes` is the largest of three figures (review of issue #268):
+//! the sum of the terms above, the analysis's own working arrays
+//! ([`count_arrays`] and below, recorded while it runs), and the triplet rebuild of
+//! the first value permutation ([`first_permute_peak`]).
+//!
 //! Every term assumes no delayed pivots: a delay moves columns into a
 //! larger parent front and grows the factor beyond this model.
 
@@ -28,8 +34,9 @@ use std::mem::size_of;
 use crate::dense::factor::{recycle_cap_limit, recycled_block_cap};
 use crate::numeric::contrib::{ContribBlock, Packed};
 use crate::numeric::factorize::NodeFactors;
+use crate::sparse::csc::CscPattern;
 use crate::symbolic::supernode::Supernode;
-use crate::symbolic::SymbolicFactorization;
+use crate::symbolic::{OrderingMethod, SymbolicFactorization};
 
 const VB: usize = size_of::<f64>();
 const IB: usize = size_of::<usize>();
@@ -54,6 +61,93 @@ pub(crate) fn node_index_bytes(sn: &Supernode) -> usize {
     3 * sn.nrow * FIB + 2 * sn.ncol * VB + size_of::<NodeFactors>()
 }
 
+/// What the allocator adds to one node's short vectors: a growing `Vec`
+/// starts at four entries. Affects the row indices, the pivot permutation
+/// and its inverse, `l` and the `D` vectors of a front with fewer than
+/// four; it matters when such fronts come by the thousand. Kept out of
+/// [`node_index_bytes`], which counts entries.
+pub(crate) fn node_rounding_bytes(sn: &Supernode) -> usize {
+    let short = |len: usize| 4usize.saturating_sub(len);
+    3 * short(sn.nrow) * FIB + (short(sn.nrow.saturating_mul(sn.ncol)) + 2 * short(sn.ncol)) * VB
+}
+
+pub(crate) fn pattern_bytes(p: &CscPattern) -> usize {
+    vec_bytes(&p.col_ptr) + vec_bytes(&p.row_idx)
+}
+
+pub(crate) fn mc64_bytes(c: &crate::scaling::Mc64Cache) -> usize {
+    vec_bytes(&c.perm) + vec_bytes(&c.u) + vec_bytes(&c.v) + vec_bytes(&c.cmax)
+}
+
+/// Heap bytes the analysis of a matrix of order `n` holds when the column
+/// counts are computed, its usual high-water mark, besides the patterns:
+/// the ordering, its elimination tree (`Option<usize>` parents, two
+/// words each), the postorder and its inverse, the permutation and its
+/// inverse and the final tree; and `column_counts_gnp`'s own arrays:
+/// postorder, first descendants, a child list per column (a three-word
+/// header, and at most four entries of capacity per child), four
+/// scratch vectors and the result.
+pub(crate) fn count_arrays(n: usize) -> usize {
+    const PIPELINE: usize = 1 + 2 + 2 + 2 + 2;
+    const GNP: usize = 1 + 1 + (3 + 4) + 4 + 1;
+    (PIPELINE + GNP) * n * IB
+}
+
+/// Held on top when the columns are renumbered and the counts taken
+/// again, besides the second permuted pattern: the first counts, the
+/// biased postorder and its inverse, the new permutation and its
+/// inverse, the new tree, and a flag per column.
+pub(crate) fn renumber_arrays(n: usize) -> usize {
+    (1 + 2 + 2 + 2) * n * IB + n
+}
+
+/// What a raced prefix keeps besides its permuted pattern: the
+/// permutation and its inverse, the tree and the column counts.
+pub(crate) fn prefix_arrays(n: usize) -> usize {
+    (2 + 2 + 1) * n * IB
+}
+
+/// Scratch of the ordering itself. Zero for the quotient-graph
+/// orderings, whose workspace (about two words per entry and per
+/// column) stays below the column-count stage. The nested-dissection
+/// crates hold a hierarchy of coarsened graphs and an AMD workspace.
+/// That allowance is measured, not derived: bands of half-width 3 to
+/// 40 and random graphs peak at 6 to 7 words per pattern entry, dense
+/// matrices just under 8.
+pub(crate) fn ordering_scratch(method: &OrderingMethod, p: &CscPattern) -> usize {
+    match method {
+        OrderingMethod::MetisND | OrderingMethod::ScotchND | OrderingMethod::KahipND => {
+            (8 * p.row_idx.len() + 8 * p.n) * IB
+        }
+        _ => 0,
+    }
+}
+
+/// High-water of the first value permutation of a `Solver`: its cache is
+/// empty, so `P·A·Pᵀ` is rebuilt from triplets. Live then, over the
+/// analysis: the input pattern, `row_map`, the two scaling vectors, the
+/// triplets (as tuples and as three arrays), the matrix under construction
+/// with its column counts and offsets, the sorted copy, and the longest
+/// column as (row, value) pairs, which is at most the largest front.
+pub(crate) fn first_permute_peak(sym: &SymbolicFactorization) -> usize {
+    let nnz = input_stored_nnz(sym);
+    let held = (4 * sym.n + 1 + nnz) * IB;
+    let rebuild = (4 * sym.n + 2) * IB + (3 + 3 + 2 + 2) * nnz * VB;
+    let longest = sym.supernodes.iter().map(|sn| sn.nrow).max().unwrap_or(0);
+    analysis_heap_bytes(sym) + held + rebuild + longest * (IB + VB)
+}
+
+/// Allowance for the small fixed-size allocations of a first factorization
+/// (measured: 2 to 3 KB, whatever the matrix). It decides only for tiny
+/// matrices and exact ties.
+pub(crate) const FIXED_BYTES: usize = 4 * 1024;
+
+/// Allowance for a rayon pool of `threads` workers (queues, sleep state,
+/// thread handles). Measured at 6 to 9 KB per thread for 1 to 64 threads.
+pub(crate) fn thread_pool_bytes(threads: usize) -> usize {
+    threads.max(1).saturating_add(1).saturating_mul(8 * 1024)
+}
+
 /// Heap bytes held by an analysis, by capacity. A `Solver` keeps its
 /// analysis cached for the next factorization of the same pattern.
 pub(crate) fn analysis_heap_bytes(sym: &SymbolicFactorization) -> usize {
@@ -76,7 +170,7 @@ pub(crate) fn analysis_heap_bytes(sym: &SymbolicFactorization) -> usize {
         b += vec_bytes(p);
     }
     if let Some(c) = &sym.cached_mc64 {
-        b += vec_bytes(&c.perm) + vec_bytes(&c.u) + vec_bytes(&c.v) + vec_bytes(&c.cmax);
+        b += mc64_bytes(c);
     }
     b
 }
@@ -93,7 +187,9 @@ fn input_stored_nnz(sym: &SymbolicFactorization) -> usize {
 /// after the call), the input pattern (held once, by the `Solver` and the
 /// cache together: issue #268), the cache's inverse permutation and value
 /// route, `row_map`, `build_seen`, the two scaling vectors,
-/// the per-supernode contribution-slot vector and `is_root`.
+/// the per-supernode contribution-slot vector and `is_root`; and what the
+/// returned factor holds once per factorization, its copies of the
+/// permutation and its inverse and the assembly-tree parents.
 pub(crate) fn workspace_bytes(sym: &SymbolicFactorization) -> usize {
     let n = sym.n;
     let s = sym.supernodes.len();
@@ -103,7 +199,8 @@ pub(crate) fn workspace_bytes(sym: &SymbolicFactorization) -> usize {
     let permute_cache = csc_pattern + n * IB + nnz * IB;
     let scratch = n * IB + n + 2 * n * VB;
     let slots = s * (size_of::<Option<ContribBlock<Packed>>>() + 1);
-    permuted + permute_cache + scratch + slots
+    let factor_arrays = 2 * n * IB + s * size_of::<Option<usize>>();
+    permuted + permute_cache + scratch + slots + factor_arrays
 }
 
 /// The pooled frontal buffer's capacity (entries) after a sequence of
@@ -175,7 +272,7 @@ pub(crate) fn sequential_numeric_peak(sym: &SymbolicFactorization) -> usize {
                 }
             }
         }
-        stored += node_value_bytes(sn) + node_index_bytes(sn);
+        stored += node_value_bytes(sn) + node_index_bytes(sn) + node_rounding_bytes(sn);
         let len = packed_len(sn);
         if len > 0 {
             cap_of[k] = recycled_block_cap(pool.take(), len);
@@ -189,7 +286,7 @@ pub(crate) fn sequential_numeric_peak(sym: &SymbolicFactorization) -> usize {
 /// The parallel task-graph driver's extra memory over the factor.
 pub(crate) struct ParallelModel {
     /// Held once whatever the thread count: the shared contribution-slot
-    /// and result-slot vectors, the task plan.
+    /// and result-slot vectors, the task plan, allocator rounding.
     pub shared_bytes: usize,
     /// Largest total of task-root contribution blocks that can be
     /// finished and waiting at once: the maximum-weight antichain of the
@@ -279,9 +376,12 @@ pub(crate) fn parallel_model(
         acc += worker_fixed + peak + pool;
         running.push(acc);
     }
-    // Shared: contribution slots, result slots, and the task plan
-    // (owned lists, parent/pending/flop arrays, is_root).
-    let shared = s * (slot + size_of::<Option<NodeFactors>>()) + s * (3 * IB + 2 * IB + 1 + 8);
+    // Shared: contribution slots, result slots, the task plan (owned
+    // lists, parent/pending/flop arrays, is_root), and the rounding of the
+    // stored factor's short vectors.
+    let shared = s * (slot + size_of::<Option<NodeFactors>>())
+        + s * (3 * IB + 2 * IB + 1 + 8)
+        + sns.iter().map(node_rounding_bytes).sum::<usize>();
 
     ParallelModel {
         shared_bytes: shared,
