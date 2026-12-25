@@ -8737,3 +8737,18 @@ in the two entries above means dev/journal/2026-12-20-03.org.
 - Remaining limits: delayed pivots (a KKT with about 1,000 delays ran 9% over),
   the MC64 retry on singular input (two factors live), and a pattern change,
   which keeps the old pattern's workspace buffers.
+
+## 2026-12-25: contribution blocks carry delayed columns only (#267)
+
+- `ContribBlock::row_indices` holds the block's delayed columns. Its trailing
+  rows are read from the child's static rows (`static_trailing_rows`), so a
+  block without delays allocates no list. With `use_static_row_indices = false`
+  (or an analysis without static rows) blocks still store all their rows, which
+  keeps that path an independent reference.
+- `extend_add` takes a list of positions, one per block row, and a column
+  range. It relies on trailing rows ascending in every parent layout, and on
+  every block row being in the parent; the accumulator path skips delayed
+  columns by range instead of by a "missing" marker.
+- The memory model drops the lists and counts the position scratch.
+- No child-to-parent maps in the analysis: measured, not faster
+  (`dev/research/issue-267-extend-add.md`).

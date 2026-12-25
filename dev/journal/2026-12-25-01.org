@@ -1,0 +1,27 @@
+#+TITLE: Session 2026-12-25-01
+#+DATE: 2026-12-25
+
+* 15:08 :issue267:benchmark:
+Rebuilt the AC-OPF KKT generator, which the #266 session had not checked in; it
+is now =scripts/gen_opf_kkt.py=. case13659pegase gives n = 349,359, the order in
+issue #266. Baseline: extend-add is 3.4-5.4% of a warm sequential factor, blocks
+average 4.5-5.1 rows, 2% of fronts receive delayed pivots.
+
+* 15:12 :issue267:extend_add:
+V1 (blocks store delayed columns only; positions computed once per child;
+separate loop for trailing columns): 0.960-0.972 of the old sequential time on
+four grids, 0.975 / 0.982 with 4 threads. A/A control 1.001 / 1.005. Digests
+identical.
+
+* 15:14 :issue267:extend_add:rejected:
+V2 (positions stored in the analysis) is 1.008-1.014 times V1. Dropped; see
+=dev/tried-and-rejected.md=.
+
+* 15:17 :issue267:tests:
+=tests/issue267_block_row_lists.rs= counts 4-byte-aligned allocations in a warm
+refactor. Old code: 719 for 719 blocks, test fails. New code passes, both
+drivers.
+
+* 15:30 :issue267:parity:
+67 of 67 factors bit-identical to c03ec8e (four grids, a lattice, 62 checked-in
+matrices), 18 with delayed pivots.

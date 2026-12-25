@@ -1,57 +1,58 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-24T17:02:02Z
+Generated: 2026-12-25T15:31:09Z
 
 ## Latest Session
-File: dev/sessions/2026-12-24-03.md
+File: dev/sessions/2026-12-25-01.md
 ```
-# Session 2026-12-24-03
+# Session 2026-12-25-01
 
 ## Goal
-Make `WorkEstimate::peak_bytes` bound `Solver::factor`, first and repeat calls
-(review of #268).
+Measure and fix the two per-front costs in #267.
 
 ## Accomplished
-- `peak_bytes` is the largest of four stages: the previous sum, the analysis's
-  own high-water, the first value permutation, and a repeat call, plus 4 KB.
-- `peak_bytes_parallel` counts the thread pool.
-- `tests/issue249_memory_model.rs`: seven shapes, seven orderings, both drivers.
-  Failed before the fix (down to 0.42x), passes after. No tolerance changed.
-- `peak_bytes_is_the_sum_of_its_documented_parts` in
-  `tests/issue204_work_estimate.rs` now asserts the new definition and is renamed.
-- One-off sweep: 0 of 728 cases below the measured heap, loosest 1.41x. With
-  values changing between calls, 6 of 216 are short by up to 9.4%, all with
-  800-1000 delayed pivots, which the model excludes.
-- The first push failed CI: the measurement raced a rayon pool's teardown. Fixed
-  in the test.
-- `cargo test --workspace --release`: 1469 passed, 0 failed. The debug suite
-  passes too.
+- Contribution blocks store only the columns they delay; trailing rows are read
+  from the analysis. No list is allocated for a block without delays (719 -> 0
+  per-block lists on a 60 x 60 grid, `tests/issue267_block_row_lists.rs`, which
+  fails on the old code).
+- Extend-add maps a child's rows once per child and has a separate loop for
+  trailing columns.
+- Warm factor time, new / old: 0.955-0.977 sequential on five matrices,
+  0.966-0.998 with 4 threads on three. A/A control 1.001 and 1.005.
+- 67 of 67 factors bit-identical to c03ec8e, 18 of them with delayed pivots.
+- `cargo test --workspace --release`: 1469 passed, 0 failed (1467 on the base
+  commit). `cargo test` (debug): 1169 passed, 0 failed.
+- New: `scripts/gen_opf_kkt.py`, `diag_extend_add` in feral-diagnostics.
 
 ## Benchmark Results
 ```
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
-container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
+container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16.
+Not comparable with earlier sessions.
 ```
 
 ## Decisions Made
-- `peak_bytes` is a maximum over stages (dev/decisions.md).
+- Contribution blocks carry delayed columns only (dev/decisions.md).
 
 ## Abandoned Approaches
-- None.
+- Child-to-parent positions stored in the analysis: not faster
+  (dev/tried-and-rejected.md).
 
 ## Next Session Should
-- Decide whether an allowance for delayed pivots is worth having.
-- Consider lowering the peaks themselves: the first two permutes hold the values
-  about five times over (triplets, three arrays, two CSC copies).
+- Time this on real POUNCE dumps; the KKTs here have real grids but made-up
+  values.
+- Run the full corpus bench before a release.
+- Still open from the last session: whether to model delayed pivots in
+  `peak_bytes`.
 ```
 
 ## Git Status
 ```
-43fde29 docs: decision, journal and checkpoint for the peak_bytes fix (#268)
-dd2472c fix(memory): peak_bytes bounds a first factorization on low-fill inputs (#268)
-95b337f docs: decision, timing and checkpoint for u32 front indices (#268)
-59311b1 perf(memory)!: store per-front indices as u32 (#268)
-cd578c5 docs: decision, plan and checkpoint for the rest of #268
+cd4ce27 tools: extend-add probe and AC-OPF KKT generator (#267)
+7a8da62 perf(assembly): contribution blocks carry no row list (#267)
+c03ec8e Merge pull request #270 from jkitchin/claude/adoring-fermat-ryutj6
+d434de8 docs: decision, journal and checkpoint for repeat peak_bytes (#268)
+8513504 fix(memory): peak_bytes also bounds repeat factorizations (#268)
 ```
 
 ## Test Status
@@ -70,39 +71,25 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
+test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
-test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 
-test result: ok. 526 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 7.55s
+test result: ok. 527 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.58s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-24-03.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-25-01.md)
 
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
-container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
+container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16.
+Not comparable with earlier sessions.
 
 ```
 
 ## Recent Decisions
-## 2026-12-24: `peak_bytes` is the largest of three stages (#268 review)
-
-- `peak_bytes` is the maximum of the old sum (analysis + workspace + numeric
-  peak), the analysis's own high-water (`analysis_peak_bytes`) and the first
-  value permutation (`first_permute_peak_bytes`), plus 4 KB. The old sum missed
-  the last two, which decide on low-fill matrices. The arrays #268 stopped
-  keeping had hidden most of the gap.
-- The analysis high-water is recorded in `SymbolicFactorization` while the
-  pipeline runs, because the ordering and preprocessing races hold a losing
-  prefix that the result does not show. Sizes are computed from array lengths.
-  The nested-dissection scratch is the exception: 8 words per pattern entry,
-  measured. It makes the bound loose (up to 1.6x) for ScotchND on dense inputs.
-- Limits: a refactorization on the same `Solver` still holds the previous
-  factor and can exceed `peak_bytes`; delayed pivots are not modelled. Both
-  predate this change.
 - Extends the 2026-11-24 entry on #249.
 
 ## 2026-12-24: `peak_bytes` also covers repeat calls (#268 review)
@@ -119,20 +106,22 @@ container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
   the MC64 retry on singular input (two factors live), and a pattern change,
   which keeps the old pattern's workspace buffers.
 
+## 2026-12-25: contribution blocks carry delayed columns only (#267)
+
+- `ContribBlock::row_indices` holds the block's delayed columns. Its trailing
+  rows are read from the child's static rows (`static_trailing_rows`), so a
+  block without delays allocates no list. With `use_static_row_indices = false`
+  (or an analysis without static rows) blocks still store all their rows, which
+  keeps that path an independent reference.
+- `extend_add` takes a list of positions, one per block row, and a column
+  range. It relies on trailing rows ascending in every parent layout, and on
+  every block row being in the parent; the accumulator path skips delayed
+  columns by range instead of by a "missing" marker.
+- The memory model drops the lists and counts the position scratch.
+- No child-to-parent maps in the analysis: measured, not faster
+  (`dev/research/issue-267-extend-add.md`).
+
 ## Recent Tried-and-Rejected
-  key order, so live candidates are read in place instead of popped and
-  re-pushed; stale keys met by the walk are removed after it. Pivots stay
-  exact: piperout-d27 digest 31399b05c1410d43 and the 40-seed sweep
-  unchanged.
-- Slower: piperout-d27 interleaved 6 x 200, in place median 4.32 -> 6.11 ms,
-  min 3.65 -> 5.37; fresh median 6.63 -> 8.42. callgrind 690M -> 911M Ir
-  (5 reps). B-tree search and node inserts cost ~300 Ir per elimination
-  push, more than the pops they replace. An exact in-place walk needs a
-  structure whose insert is as cheap as a 4-ary heap push.
-
-## 2026-12-20: MarkowitzSuhl dense tail in kernel column order (issue #232)
-
-- First cut of the dense tail took columns in kernel order (the first
   remaining column with max > ztol) with partial pivoting by rows.
   QPLIB_1157 (kernel 611, dense from step ~420) fill 40,224 -> 52,630
   (+31%) switching at density 0.3, 44,702 (+11%) at 0.5, 41,722 (+3.7%)
@@ -140,6 +129,19 @@ container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
   fill, so +11% to +31% was not acceptable. Replaced by taking the
   remaining column with the fewest live entries (counts kept in the
   update pass): 41,725 (+3.7%) at 0.5 with the same time gain.
+
+## 2026-12-25: child-to-parent positions stored in the analysis (issue #267)
+
+- Stored each block row's position in the parent's static layout
+  (`Vec<u32>`, 4 bytes per block row) and let extend-add read it directly when
+  neither the child nor its siblings delayed a pivot. Factors bit-identical.
+- Not faster than filling a scratch list through `row_map` once per child:
+  sequential warm refactor 1.011 (case300), 1.008 (case2869pegase) and 1.014
+  (case13659pegase) times that version, extend-add 8.64-8.71 against
+  8.51-8.56 ms on the last. `row_map` was written for the same front just
+  before, so the lookups are cached, and OPF blocks have 4-5 rows.
+- Would need `row_map` gone altogether (a stored position per matrix entry
+  too) to save anything. Not tried.
 
 ## Source Files
 ```
@@ -265,6 +267,7 @@ tests/issue262_nonfinite_factor_solve.rs
 tests/issue262_overflow_regressions.rs
 tests/issue262_scaled_matrix_finite.rs
 tests/issue266_zero_fill_merge.rs
+tests/issue267_block_row_lists.rs
 tests/issue268_retained_memory.rs
 tests/issue52_stats.rs
 tests/issue64_arrow_ordering.rs
