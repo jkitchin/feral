@@ -4,6 +4,14 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+## [0.28.1] - 2026-12-25
+
+A patch release with one fix: in 0.28.0 the new zero-fill merge rule could stop
+other supernode merges, which made some POUNCE solves fail (#275). No API
+change. Factors differ from 0.28.0 where the rule acts; with
+`merge_zero_fill = false` they are still those of 0.27.0. The ordering crates
+did not change.
+
 ### Fixed
 
 - The zero-fill merge rule (`SupernodeParams::merge_zero_fill`, on by default
