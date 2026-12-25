@@ -21,9 +21,17 @@ struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
+/// Allocations of at least this many bytes pause for 2 ms, so that every
+/// worker of a pool comes to hold its buffers at the same time, whatever
+/// the number of cores. Off by default.
+static PAUSE_FROM: AtomicUsize = AtomicUsize::new(usize::MAX);
+
 fn add(sz: usize) {
     let now = LIVE.fetch_add(sz, Ordering::Relaxed) + sz;
     PEAK.fetch_max(now, Ordering::Relaxed);
+    if sz >= PAUSE_FROM.load(Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
 }
 
 // SAFETY: every method forwards to `System` with the caller's layout
@@ -166,6 +174,69 @@ fn off_numeric_peaks() -> Vec<(&'static str, CscMatrix)> {
         ("arrow", from_pairs(n / 4, (1..n / 4).map(|i| (0, i)))),
         ("dense", band(300, 299)),
     ]
+}
+
+/// One component of order `n` that fills in to a front of about `n / 2`
+/// rows, with 40 small grids hanging off it, ordered as numbered. The tree
+/// branches, so a parallel `Solver` enters the parallel driver, but it has
+/// a single task: the driver runs the sequential path and splits the wide
+/// front's trailing updates across the pool.
+fn one_wide_front(n: usize) -> CscMatrix {
+    const G: usize = 6;
+    let base = 40 * G * G;
+    let mut pairs = std::collections::BTreeSet::new();
+    for p in 0..40 {
+        let o = p * G * G;
+        for i in 0..G * G {
+            if i % G + 1 < G {
+                pairs.insert((o + i, o + i + 1));
+            }
+            if i + G < G * G {
+                pairs.insert((o + i, o + i + G));
+            }
+        }
+        pairs.insert((o + G * G - 1, base + n - 1 - p));
+    }
+    // A cycle plus two random chords per vertex (Knuth's MMIX LCG).
+    let mut s = 7u64;
+    for i in 0..n {
+        let mut link = |j: usize| {
+            if i != j {
+                pairs.insert((base + i.min(j), base + i.max(j)));
+            }
+        };
+        link((i + 1) % n);
+        for _ in 0..2 {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            link((s >> 33) as usize % n);
+        }
+    }
+    from_pairs(base + n, pairs.into_iter())
+}
+
+/// Separate dense blocks of the given even orders. Rows `2i` and `2i + 1`
+/// have zero diagonals and a dominant coupling, so every pivot is 2×2 and
+/// none is delayed.
+fn dense_pairs(orders: &[usize]) -> CscMatrix {
+    let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
+    let mut at = 0;
+    for &o in orders {
+        for j in 0..o {
+            for i in j..o {
+                r.push(at + i);
+                c.push(at + j);
+                v.push(match (i == j, i / 2 == j / 2) {
+                    (true, _) => 0.0,
+                    (_, true) => 4.0 * o as f64,
+                    _ => 1.0 + 0.1 * ((3 * i + j) % 5) as f64,
+                });
+            }
+        }
+        at += o;
+    }
+    CscMatrix::from_triplets(at, &r, &c, &v).expect("dense pairs")
 }
 
 /// Wait until no thread is still allocating or freeing. Dropping a rayon
@@ -333,6 +404,43 @@ fn predicted_peak_bounds_the_measured_heap_and_stored_terms_are_exact() {
             bad.push(format!(
                 "{name}/mc64: predicted {predicted} first {first} repeat {repeat}"
             ));
+        }
+    }
+    // The dense kernel's pack buffers (review of PR #272). Fronts that grow
+    // by a few rows make each pooled buffer double; a wide front split
+    // across the pool packs once more per running chunk.
+    let natural = |m: &CscMatrix| OrderingMethod::External((0..m.n).collect());
+    let growing = dense_pairs(&[600, 608, 616]);
+    let wide = one_wide_front(1000);
+    for (name, m, threads) in [
+        ("growing fronts", &growing, None),
+        ("one wide front", &wide, Some(1)),
+        ("one wide front", &wide, Some(4)),
+        ("one wide front", &wide, Some(40)),
+    ] {
+        let s = Solver::new()
+            .with_ordering(natural(m))
+            .with_parallel(threads.is_some())
+            .with_num_threads(threads.unwrap_or(1));
+        PAUSE_FROM.store(30_000, Ordering::Relaxed);
+        let (first, repeat, s) = measure_with(m, s);
+        PAUSE_FROM.store(usize::MAX, Ordering::Relaxed);
+        let delayed: usize = s
+            .factors()
+            .map_or(1, |f| f.node_factors.iter().map(|nf| nf.n_delayed_in).sum());
+        assert_eq!(delayed, 0, "{name}: the model assumes no delayed pivots");
+        let e = s.work_estimate().expect("estimate");
+        let predicted = threads.map_or(e.peak_bytes, |t| e.peak_bytes_parallel(t));
+        let measured = first.max(repeat);
+        let line = format!(
+            "{name}, threads {threads:?}: predicted {predicted} measured {measured} \
+             (first {first}, repeat {repeat}) ratio {:.4} frontier {:?}",
+            predicted as f64 / measured as f64,
+            e.parallel_frontier_bytes
+        );
+        eprintln!("{line}");
+        if predicted < measured {
+            bad.push(line);
         }
     }
     assert!(bad.is_empty(), "outside [1, 2]x:\n{}", bad.join("\n"));

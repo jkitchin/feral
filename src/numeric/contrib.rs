@@ -62,6 +62,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::marker::PhantomData;
+use std::ops::Range;
 
 use crate::dense::factor::{packed_lower_len, ContribLayout, FrontalFactors};
 use crate::error::FeralError;
@@ -120,18 +121,23 @@ impl BlockLayout for Packed {
 /// Under delayed pivoting the leading `n_delayed` rows/columns are the
 /// child's un-eliminated fully-summed columns (which re-enter pivot search
 /// at the parent), and the rest is the Schur complement over the trailing
-/// rows. `row_indices[..n_delayed]` are the global indices of the delayed
-/// columns; `row_indices[n_delayed..]` the trailing rows (sorted).
+/// rows (sorted). The trailing rows are never pivoted, so they are the
+/// trailing part of the child's static rows and the block does not repeat
+/// them (issue #267); only a factorization without static rows stores them.
 #[derive(Debug)]
 pub(crate) struct ContribBlock<L: BlockLayout> {
-    /// Global row indices; first `n_delayed` delayed columns, then the
-    /// trailing rows.
+    /// Global indices of the `n_delayed` delayed columns, so empty (no
+    /// allocation) for most blocks; followed by the trailing rows if
+    /// `stores_trailing_rows`.
     pub(crate) row_indices: Vec<u32>,
+    /// Whether `row_indices` holds the trailing rows as well, for a
+    /// factorization without static rows.
+    stores_trailing_rows: bool,
     /// The lower triangle in layout `L`. A remainder (a packed block
     /// whose non-delayed columns went into an accumulator) keeps only its
     /// first `n_delayed` columns.
     data: Vec<f64>,
-    /// Order of the block (`row_indices.len()`).
+    /// Order of the block: delayed columns plus trailing rows.
     pub(crate) dim: usize,
     /// Number of delayed fully-summed columns carried in this block.
     pub(crate) n_delayed: usize,
@@ -147,11 +153,14 @@ pub(crate) struct ContribBlock<L: BlockLayout> {
 impl<L: BlockLayout> ContribBlock<L> {
     /// Take the dense kernel's contribution block out of `ff`, which the
     /// driver asked for in layout `L` (`L::KERNEL`). `front_rows` are the
-    /// global indices of the front's rows. `None` when the front left no
-    /// contribution; an error if the block's length does not match `L`.
+    /// global indices of the front's rows; the block keeps those of its
+    /// trailing rows only if `store_trailing_rows`. `None` when the front
+    /// left no contribution; an error if the block's length does not match
+    /// `L`.
     pub(crate) fn from_factor(
         ff: &mut FrontalFactors,
         front_rows: &[u32],
+        store_trailing_rows: bool,
         sub_sym_area: usize,
         chain_excess: usize,
     ) -> Result<Option<Self>, FeralError> {
@@ -167,11 +176,18 @@ impl<L: BlockLayout> ContribBlock<L> {
                 L::len(dim)
             )));
         }
-        let row_indices = (0..dim)
-            .map(|cj| front_rows[ff.perm[ff.nelim + cj] as usize])
+        let stored = if store_trailing_rows {
+            dim
+        } else {
+            ff.n_delayed
+        };
+        let row_indices = ff.perm[ff.nelim..ff.nelim + stored]
+            .iter()
+            .map(|&local| front_rows[local as usize])
             .collect();
         Ok(Some(Self {
             row_indices,
+            stores_trailing_rows: store_trailing_rows,
             data: std::mem::take(&mut ff.contrib),
             dim,
             n_delayed: ff.n_delayed,
@@ -179,6 +195,33 @@ impl<L: BlockLayout> ContribBlock<L> {
             chain_excess,
             layout: PhantomData,
         }))
+    }
+
+    /// Where each of the block's rows lands in a parent, into `out`:
+    /// `position_of(global row)`, delayed columns first. `static_trailing`
+    /// is the trailing part of the child's static rows, read unless the
+    /// block stores its own.
+    ///
+    /// A row the parent lacks (`usize::MAX`) narrows to `u32::MAX`, which is
+    /// no real position: positions stay below the matrix order, and that
+    /// fits a `u32` (`factorize::check_index_width`). Callers look for it
+    /// with [`require_rows`] before adding anything.
+    #[inline]
+    pub(crate) fn positions(
+        &self,
+        static_trailing: &[usize],
+        position_of: impl Fn(usize) -> usize,
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        out.extend(
+            self.row_indices
+                .iter()
+                .map(|&r| position_of(r as usize) as u32),
+        );
+        if !self.stores_trailing_rows {
+            out.extend(static_trailing.iter().map(|&r| position_of(r) as u32));
+        }
     }
 
     /// Rows `j..dim` of column `j`.
@@ -211,34 +254,55 @@ impl ContribBlock<Packed> {
     }
 }
 
-/// Add the first `cols` columns of `block` into the lower triangle of the
+/// An error if one of `positions` ([`ContribBlock::positions`]), those of
+/// rows of supernode `c`'s block, is missing from its parent `p`. A sound
+/// analysis never produces one; without the check [`extend_add`] would
+/// index out of bounds.
+#[inline]
+pub(crate) fn require_rows(positions: &[u32], c: usize, p: usize) -> Result<(), FeralError> {
+    if positions.contains(&u32::MAX) {
+        return Err(FeralError::InvalidInput(format!(
+            "assembly: a contribution row of supernode {c} is not a row of its parent {p}"
+        )));
+    }
+    Ok(())
+}
+
+/// Add columns `cols` of `block` into the lower triangle of the
 /// `dest_n × dest_n` column-major `dest`: block-local index `i` lands at
-/// position `dest_of(i)` (`usize::MAX`: not in `dest`, skipped). Zeros are
-/// skipped, as they always were.
+/// position `positions[i]`. Zeros are skipped, as they always were.
+///
+/// The trailing rows ascend in the block and in every parent layout, so a
+/// trailing column adds straight down one column of `dest`. A delayed
+/// column can sit right of a trailing row that is one of the parent's own
+/// columns; that entry is mirrored into the lower triangle.
 #[inline]
 pub(crate) fn extend_add<L: BlockLayout>(
     block: &ContribBlock<L>,
-    cols: usize,
-    dest_of: impl Fn(usize) -> usize,
+    cols: Range<usize>,
+    positions: &[u32],
     dest: &mut [f64],
     dest_n: usize,
 ) {
-    for cj in 0..cols {
-        let dest_j = dest_of(cj);
-        if dest_j == usize::MAX {
-            continue;
-        }
-        for (ci, &val) in (cj..block.dim).zip(block.column(cj)) {
-            let dest_i = dest_of(ci);
-            if dest_i == usize::MAX || val == 0.0 {
-                continue;
+    debug_assert_eq!(positions.len(), block.dim);
+    debug_assert!(positions[block.n_delayed..].windows(2).all(|w| w[0] < w[1]));
+    let delayed_end = cols.end.min(block.n_delayed);
+    for cj in cols.start..delayed_end {
+        let dest_j = positions[cj] as usize;
+        for (&dest_i, &val) in positions[cj..].iter().zip(block.column(cj)) {
+            if val != 0.0 {
+                let dest_i = dest_i as usize;
+                dest[dest_i.min(dest_j) * dest_n + dest_i.max(dest_j)] += val;
             }
-            let (row, col) = if dest_i >= dest_j {
-                (dest_i, dest_j)
-            } else {
-                (dest_j, dest_i)
-            };
-            dest[col * dest_n + row] += val;
+        }
+    }
+    for cj in cols.start.max(block.n_delayed)..cols.end {
+        let dest_j = positions[cj] as usize;
+        let dest_col = &mut dest[dest_j * dest_n..(dest_j + 1) * dest_n];
+        for (&dest_i, &val) in positions[cj..].iter().zip(block.column(cj)) {
+            if val != 0.0 {
+                dest_col[dest_i as usize] += val;
+            }
         }
     }
 }
@@ -316,7 +380,7 @@ pub(crate) struct Accumulators {
     expected: BinaryHeap<Reverse<(usize, usize)>>,
     /// Scratch: the positions of an absorbed block's rows in its parent's
     /// static rows.
-    map: Vec<usize>,
+    map: Vec<u32>,
 }
 
 impl Accumulators {
@@ -474,22 +538,26 @@ fn absorb(
     c: usize,
     mut block: ContribBlock<Packed>,
     inputs: &AssemblyInputs<'_>,
-    map: &mut Vec<usize>,
+    map: &mut Vec<u32>,
     acc: &mut Accumulator,
     blocks: &mut [Option<ContribBlock<Packed>>],
 ) -> Result<(), FeralError> {
     let sn = &inputs.symbolic.supernodes[p];
     let rows = inputs.symbolic.static_rows(p);
-    map.clear();
-    map.extend(block.row_indices.iter().map(|&r| {
-        static_position(rows, sn.first_col, sn.ncol(), r as usize).unwrap_or(usize::MAX)
-    }));
-    if map[block.n_delayed..].contains(&usize::MAX) {
-        return Err(FeralError::InvalidInput(format!(
-            "early assembly: a trailing row of supernode {c} is not a static row of its parent {p}"
-        )));
-    }
-    extend_add(&block, block.dim, |i| map[i], &mut acc.data, rows.len());
+    block.positions(
+        inputs.symbolic.static_trailing_rows(c),
+        |r| static_position(rows, sn.first_col, sn.ncol(), r).unwrap_or(usize::MAX),
+        map,
+    );
+    // Its delayed rows are not static rows of `p`; they stay behind.
+    require_rows(&map[block.n_delayed..], c, p)?;
+    extend_add(
+        &block,
+        block.n_delayed..block.dim,
+        map,
+        &mut acc.data,
+        rows.len(),
+    );
     if block.n_delayed == 0 {
         acc.sub_sym_area = acc.sub_sym_area.saturating_add(block.sub_sym_area);
         return Ok(());
@@ -565,6 +633,7 @@ mod tests {
         let dim = rows.len();
         ContribBlock {
             row_indices: rows,
+            stores_trailing_rows: true,
             data: vec![value; packed_lower_len(dim, dim)],
             dim,
             n_delayed,
@@ -736,7 +805,8 @@ mod tests {
         let n = rows.len();
         for k in acc.absorbed..fixture.n_children() {
             if let Some(block) = blocks[fixture.child(k)].take() {
-                extend_add(&block, block.dim, |i| i, &mut acc.data, n);
+                let positions: Vec<u32> = (0..n as u32).collect();
+                extend_add(&block, 0..block.dim, &positions, &mut acc.data, n);
             }
         }
         let in_order = VALUES.iter().fold(0.0, |s, &v| s + v);
@@ -788,7 +858,9 @@ mod tests {
     }
 
     /// A square and a packed block with the same values extend-add the
-    /// same cells.
+    /// same cells: those of the block scattered as a full symmetric matrix.
+    /// Its two delayed rows land right of trailing rows that are the
+    /// parent's own columns, so part of the block is mirrored.
     #[test]
     fn square_and_packed_blocks_extend_add_alike() {
         let dim = 4;
@@ -804,22 +876,52 @@ mod tests {
         let rows: Vec<u32> = (0..dim as u32).collect();
         let sq = ContribBlock::<Square> {
             row_indices: rows.clone(),
+            stores_trailing_rows: true,
             data: square,
             dim,
-            n_delayed: 0,
+            n_delayed: 2,
             sub_sym_area: 0,
             chain_excess: 0,
             layout: PhantomData,
         };
         let pk = ContribBlock::<Packed> {
             data: packed_data,
-            ..packed(rows, 0, 0.0)
+            ..packed(rows, 2, 0.0)
         };
-        let dest_of = |i: usize| [2, usize::MAX, 0, 4][i];
-        let (mut a, mut b) = (vec![0.0; 25], vec![0.0; 25]);
-        extend_add(&sq, dim, dest_of, &mut a, 5);
-        extend_add(&pk, dim, dest_of, &mut b, 5);
-        assert_eq!(a, b);
-        assert!(a.iter().any(|&x| x != 0.0));
+        let positions = [1u32, 2, 0, 4];
+        // Columns 0..cols of the block, as a symmetric scatter would add them.
+        let expected = |cols: Range<usize>| {
+            let mut e = vec![0.0; 25];
+            for j in cols {
+                for i in j..dim {
+                    let (r, c) = (positions[i] as usize, positions[j] as usize);
+                    e[r.min(c) * 5 + r.max(c)] = value(i, j);
+                }
+            }
+            e
+        };
+        for cols in [0..dim, 0..2, 2..dim] {
+            let (mut a, mut b) = (vec![0.0; 25], vec![0.0; 25]);
+            extend_add(&sq, cols.clone(), &positions, &mut a, 5);
+            extend_add(&pk, cols.clone(), &positions, &mut b, 5);
+            assert_eq!(a, expected(cols.clone()), "{cols:?}");
+            assert_eq!(b, expected(cols));
+        }
+    }
+
+    /// Positions list the delayed columns first; the trailing rows come from
+    /// the child's static rows, or from the block if it stores them.
+    #[test]
+    fn positions_do_not_depend_on_who_holds_the_trailing_rows() {
+        let trailing = [7usize, 9];
+        let full = packed(vec![3, 7, 9], 1, 1.0);
+        let mut short = packed(vec![3, 7, 9], 1, 1.0);
+        short.row_indices.truncate(1);
+        short.stores_trailing_rows = false;
+        let mut out = vec![99; 5];
+        for (block, rows) in [(&full, &trailing[..0]), (&short, &trailing[..])] {
+            block.positions(rows, |r| r + 10, &mut out);
+            assert_eq!(out, [13, 17, 19]);
+        }
     }
 }

@@ -339,6 +339,17 @@ impl FactorScratch {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Heap bytes of the pooled kernel buffers, by capacity, without
+    /// `contrib_pool` and `out`.
+    #[cfg(test)]
+    pub(crate) fn kernel_heap_bytes(&self) -> usize {
+        let p = &self.pack_pool;
+        [&self.subdiag, &self.d_panel, &p.apack, &p.bpack0, &p.bpack1]
+            .iter()
+            .map(|v| v.capacity() * std::mem::size_of::<f64>())
+            .sum()
+    }
 }
 
 /// Recyclable storage for the per-front *output* buffers of the BK
@@ -361,6 +372,18 @@ pub struct FactorOutputBufs {
     pub perm: Vec<u32>,
     /// Becomes `FrontalFactors::perm_inv`.
     pub perm_inv: Vec<u32>,
+}
+
+/// Make `v` equal to `vec![0.0; len]`, reusing its capacity and growing to
+/// exactly `len`. `Vec`'s own growth would double a buffer that is a few
+/// entries short, and the kernel's pooled buffers keep their capacity: on
+/// fronts growing row by row they held twice what `numeric::memory_model`
+/// charges (issue #249, review of PR #272). A buffer reallocates at most
+/// once per new largest size, beside filling all of it.
+fn zeroed_exact(v: &mut Vec<f64>, len: usize) {
+    v.clear();
+    v.reserve_exact(len);
+    v.resize(len, 0.0);
 }
 
 /// Take `buf` and return it as `vec![0.0; len]` (capacity reused).
@@ -922,6 +945,32 @@ pub const INTRAFRONT_TALL_MIN_ELIM: usize = 8;
 #[inline]
 fn intrafront_tall_gate(trailing_cols: usize, n_elim: usize) -> bool {
     trailing_cols >= INTRAFRONT_TALL_MIN_COLS && n_elim >= INTRAFRONT_TALL_MIN_ELIM
+}
+
+/// Columns per chunk when a trailing update of `ncol` columns is split
+/// across `nthreads` workers: about four chunks per worker, for load
+/// balance. Bit-exactness does not depend on it.
+#[inline]
+fn intrafront_chunk_cols(ncol: usize, nthreads: usize) -> usize {
+    ncol.div_ceil(nthreads.saturating_mul(4)).max(1)
+}
+
+/// Bound on the pack buffers live at once while a front of order `nrow`
+/// has its trailing updates split across a pool of `threads` workers, for
+/// panels of up to `panel` pivots (issue #249, review of PR #272). Each
+/// running chunk packs its own A panel, at most `nrow` rows, and two B
+/// panels as wide as the chunk; a worker runs one chunk at a time. Zero
+/// when no panel of the front passes the gates of
+/// [`apply_blocked_schur_panel`].
+pub(crate) fn intrafront_pack_bytes(nrow: usize, panel: usize, threads: usize) -> usize {
+    let splits =
+        nrow.saturating_mul(panel) >= intrafront_min_area() || intrafront_tall_gate(nrow, panel);
+    if threads < 2 || !splits {
+        return 0;
+    }
+    let a = nrow.next_multiple_of(schur_kernel::PACKED_MR);
+    let b = intrafront_chunk_cols(nrow, threads).next_multiple_of(schur_kernel::PACKED_NR);
+    ((a + 2 * b) * panel * std::mem::size_of::<f64>()).saturating_mul(threads)
 }
 
 /// Action to take when a near-zero pivot is encountered.
@@ -2140,8 +2189,7 @@ fn factor_frontal_in_place_with_scratch_impl(
     // Phase: setup (perm, pooled subdiag, counters)
     let t0 = profile.as_ref().map(|_| std::time::Instant::now());
     let mut perm: Vec<u32> = take_iota(&mut scratch.out.perm, nrow);
-    scratch.subdiag.clear();
-    scratch.subdiag.resize(nrow, 0.0);
+    zeroed_exact(&mut scratch.subdiag, nrow);
     let subdiag: &mut [f64] = scratch.subdiag.as_mut_slice();
     let mut pos = 0usize;
     let mut neg = 0usize;
@@ -2587,10 +2635,8 @@ pub(crate) fn factor_frontal_blocked_with_layout(
     // warm scratch (even with a larger prior `nrow`/`bs`) reuses the heap
     // allocation. Zero-initialised — both buffers are read before write in
     // the may_delay-rejection and panel-bail paths.
-    scratch.subdiag.clear();
-    scratch.subdiag.resize(nrow, 0.0);
-    scratch.d_panel.clear();
-    scratch.d_panel.resize(bs, 0.0);
+    zeroed_exact(&mut scratch.subdiag, nrow);
+    zeroed_exact(&mut scratch.d_panel, bs);
     // Take the pack pool out of the scratch so it can be threaded down
     // into the trailing update while `subdiag`/`d_panel` hold their own
     // borrows of `scratch`. Restored at the end of the function; early
@@ -4041,17 +4087,15 @@ fn apply_blocked_schur_panel(
         use rayon::prelude::*;
         let ncol = nrow - j_start;
         let nthreads = rayon::current_num_threads().max(1);
-        // ~N chunks per worker for load balance. Bit-exactness does not
-        // depend on chunk size (each column reduced on one thread), so
-        // this is purely a scheduling knob.
-        let chunk_cols = ncol.div_ceil(nthreads * 4).max(1);
+        let chunk_cols = intrafront_chunk_cols(ncol, nthreads);
         tail.par_chunks_mut(chunk_cols * nrow)
             .enumerate()
             .for_each(|(ci, block)| {
                 let col_start = j_start + ci * chunk_cols;
                 // Per-range fresh pack buffers: a shared pool cannot
                 // cross the parallel split (and multi-slot pooling is
-                // on the tried-and-rejected list).
+                // on the tried-and-rejected list). The memory model
+                // counts them: `intrafront_pack_bytes`.
                 apply_schur_panel_range(
                     head, block, col_start, nrow, k, n_elim, d_panel, subdiag, fma, None,
                 );
@@ -4370,7 +4414,7 @@ fn apply_schur_panel_range_packed_impl(
         return;
     }
     // Pooled or fresh pack buffers (issue #128 rest). Pooled reuse
-    // re-zeroes via `clear()` + `resize(len, 0.0)`, making the buffer
+    // re-zeroes (`zeroed_exact`), making the buffer
     // contents identical to a fresh `vec![0.0; len]` — the packing
     // loops below then see indistinguishable inputs, so pooling is
     // byte-exact by construction. (`bpack0`'s zeros ARE load-bearing:
@@ -4406,8 +4450,7 @@ fn apply_schur_panel_range_packed_impl(
     let alen = npanels_i * n_elim * MR;
     let apack = &mut pool.apack;
     if apack.len() != alen {
-        apack.clear();
-        apack.resize(alen, 0.0);
+        zeroed_exact(apack, alen);
     }
     for pi in 0..npanels_i {
         let i0 = row0 + pi * MR;
@@ -4436,16 +4479,11 @@ fn apply_schur_panel_range_packed_impl(
     let has_2x2 = (0..n_elim).any(is_2x2_start);
     let blen = npanels_j * n_elim * NR;
     // `bpack0`/`bpack1` zeros are load-bearing (out-of-range column
-    // lanes stay zero), so pooled reuse must re-zero: `clear()` +
-    // `resize(blen, 0.0)` memsets while preserving capacity.
+    // lanes stay zero), so pooled reuse must re-zero.
     let bpack0 = &mut pool.bpack0;
-    bpack0.clear();
-    bpack0.resize(blen, 0.0);
+    zeroed_exact(bpack0, blen);
     let bpack1 = &mut pool.bpack1;
-    bpack1.clear();
-    if has_2x2 {
-        bpack1.resize(blen, 0.0);
-    }
+    zeroed_exact(bpack1, if has_2x2 { blen } else { 0 });
     for pj in 0..npanels_j {
         let j0 = col_start + pj * NR;
         for q in 0..n_elim {

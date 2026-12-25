@@ -1,57 +1,69 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-24T17:02:02Z
+Generated: 2026-12-25T17:36:39Z
 
 ## Latest Session
-File: dev/sessions/2026-12-24-03.md
+File: dev/sessions/2026-12-25-01.md
 ```
-# Session 2026-12-24-03
+# Session 2026-12-25-01
 
 ## Goal
-Make `WorkEstimate::peak_bytes` bound `Solver::factor`, first and repeat calls
-(review of #268).
+Measure and fix the two per-front costs in #267.
 
 ## Accomplished
-- `peak_bytes` is the largest of four stages: the previous sum, the analysis's
-  own high-water, the first value permutation, and a repeat call, plus 4 KB.
-- `peak_bytes_parallel` counts the thread pool.
-- `tests/issue249_memory_model.rs`: seven shapes, seven orderings, both drivers.
-  Failed before the fix (down to 0.42x), passes after. No tolerance changed.
-- `peak_bytes_is_the_sum_of_its_documented_parts` in
-  `tests/issue204_work_estimate.rs` now asserts the new definition and is renamed.
-- One-off sweep: 0 of 728 cases below the measured heap, loosest 1.41x. With
-  values changing between calls, 6 of 216 are short by up to 9.4%, all with
-  800-1000 delayed pivots, which the model excludes.
-- The first push failed CI: the measurement raced a rayon pool's teardown. Fixed
-  in the test.
-- `cargo test --workspace --release`: 1469 passed, 0 failed. The debug suite
-  passes too.
+- Contribution blocks store only the columns they delay; trailing rows are read
+  from the analysis. No list is allocated for a block without delays (719 -> 0
+  per-block lists on a 60 x 60 grid, `tests/issue267_block_row_lists.rs`, which
+  fails on the old code).
+- Extend-add maps a child's rows once per child and has a separate loop for
+  trailing columns.
+- Warm factor time, new / old, 10 to 40 pairs: 0.971-0.981 sequential on four
+  matrices of order 77,000 and up, 1.005 on case300; 0.985-0.994 with 4 threads
+  on three. The first commit message and the first PR text say 0.955-0.977,
+  from 4 to 8 pairs, which was too optimistic.
+- 67 of 67 factors bit-identical to c03ec8e, 18 of them with delayed pivots.
+- PR #272 review: a child row missing from its parent is now an `InvalidInput`
+  error (it panicked in the first version; the old code dropped the entry).
+- `peak_bytes_parallel` fell below the measured peak, by up to 13% with 40
+  threads on one wide front, and `peak_bytes` by up to 1.3% on fronts growing by
+  a few rows. Both came from the dense kernel's pack buffers. Fixed; the parallel
+  figure rises 0.3-0.7% at 4 threads on the grid KKTs, 3.3% on the lattice
+  (`dev/research/issue-249-memory-gap.md`, addendum 2026-12-25).
+- `cargo test --workspace --release`: 1471 passed, 0 failed (1467 on the base
+  commit). `cargo test` (debug): 1171 passed, 0 failed.
+- New: `scripts/gen_opf_kkt.py`, `diag_extend_add` in feral-diagnostics.
 
 ## Benchmark Results
 ```
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
-container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
+container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16.
+Not comparable with earlier sessions.
 ```
 
 ## Decisions Made
-- `peak_bytes` is a maximum over stages (dev/decisions.md).
+- Contribution blocks carry delayed columns only (dev/decisions.md).
+- The parallel memory bound counts pack buffers, and pooled kernel buffers grow
+  exactly (dev/decisions.md).
 
 ## Abandoned Approaches
-- None.
+- Child-to-parent positions stored in the analysis: not faster
+  (dev/tried-and-rejected.md).
+- Charging pack buffers at twice their size: broke an existing cap and loosened
+  `peak_bytes` everywhere (dev/tried-and-rejected.md).
 
 ## Next Session Should
-- Decide whether an allowance for delayed pivots is worth having.
-- Consider lowering the peaks themselves: the first two permutes hold the values
-  about five times over (triplets, three arrays, two CSC copies).
+- Time this on real POUNCE dumps; the KKTs here have real grids but made-up
+  values.
+- Run the full corpus bench before a release.
 ```
 
 ## Git Status
 ```
-43fde29 docs: decision, journal and checkpoint for the peak_bytes fix (#268)
-dd2472c fix(memory): peak_bytes bounds a first factorization on low-fill inputs (#268)
-95b337f docs: decision, timing and checkpoint for u32 front indices (#268)
-59311b1 perf(memory)!: store per-front indices as u32 (#268)
-cd578c5 docs: decision, plan and checkpoint for the rest of #268
+8b83d4d docs: correct the #267 timings
+24b68fb fix(assembly): report a child row the parent lacks (#267 review)
+9026b14 docs: research note, decision, journal and checkpoint for #267
+cd4ce27 tools: extend-add probe and AC-OPF KKT generator (#267)
+7a8da62 perf(assembly): contribution blocks carry no row list (#267)
 ```
 
 ## Test Status
@@ -70,76 +82,77 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
+test symbolic::tests::autorace_shared_mc64_selection_matches_independent_arms ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
-test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 
-test result: ok. 526 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 7.55s
+test result: ok. 528 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.69s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-24-03.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-25-01.md)
 
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
-container). Inertia 2/2, residual 2/2. Not comparable with earlier sessions.
+container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16.
+Not comparable with earlier sessions.
 
 ```
 
 ## Recent Decisions
-## 2026-12-24: `peak_bytes` is the largest of three stages (#268 review)
-
-- `peak_bytes` is the maximum of the old sum (analysis + workspace + numeric
-  peak), the analysis's own high-water (`analysis_peak_bytes`) and the first
-  value permutation (`first_permute_peak_bytes`), plus 4 KB. The old sum missed
-  the last two, which decide on low-fill matrices. The arrays #268 stopped
-  keeping had hidden most of the gap.
-- The analysis high-water is recorded in `SymbolicFactorization` while the
-  pipeline runs, because the ordering and preprocessing races hold a losing
-  prefix that the result does not show. Sizes are computed from array lengths.
-  The nested-dissection scratch is the exception: 8 words per pattern entry,
-  measured. It makes the bound loose (up to 1.6x) for ScotchND on dense inputs.
-- Limits: a refactorization on the same `Solver` still holds the previous
-  factor and can exceed `peak_bytes`; delayed pivots are not modelled. Both
-  predate this change.
-- Extends the 2026-11-24 entry on #249.
-
-## 2026-12-24: `peak_bytes` also covers repeat calls (#268 review)
-
-- Adds `repeat_peak_bytes` to the maximum. Supersedes the "refactorization can
-  exceed `peak_bytes`" limit in the previous entry.
-- A repeat call reuses the previous factor's buffers node by node (#153), so the
-  stored factor is live throughout. Its peak is either the numeric walk over the
-  full factor, or the second call's triplet permute: the first call does not
-  build the permute cache (N7), so the second one permutes from scratch.
-- Consequence, accepted by the maintainer: `max_factor_bytes` is stricter for
-  callers that factor once.
 - Remaining limits: delayed pivots (a KKT with about 1,000 delays ran 9% over),
   the MC64 retry on singular input (two factors live), and a pattern change,
   which keeps the old pattern's workspace buffers.
 
+## 2026-12-25: contribution blocks carry delayed columns only (#267)
+
+- `ContribBlock::row_indices` holds the block's delayed columns. Its trailing
+  rows are read from the child's static rows (`static_trailing_rows`), so a
+  block without delays allocates no list. With `use_static_row_indices = false`
+  (or an analysis without static rows) blocks still store all their rows, which
+  keeps that path an independent reference.
+- `extend_add` takes a list of positions, one per block row, and a column
+  range. It relies on trailing rows ascending in every parent layout, and on
+  every block row being in the parent; the accumulator path skips delayed
+  columns by range instead of by a "missing" marker.
+- The memory model drops the lists and counts the position scratch.
+- No child-to-parent maps in the analysis: measured, not faster
+  (`dev/research/issue-267-extend-add.md`).
+
+## 2026-12-25: the parallel memory bound counts pack buffers (#249, PR #272 review)
+
+- `running_bytes` charges each task the dense kernel's scratch, and
+  `peak_bytes_parallel` adds one set of pack buffers per worker when the largest
+  front is wide enough for its trailing update to be split across the pool.
+- The kernel's pooled buffers grow to the size asked for, not by `Vec` doubling.
+  The model already charged that size, so `peak_bytes` stays the same and becomes
+  a bound on fronts that grow by a few rows.
+- Consequence: a parallel `Solver` just inside its `max_factor_bytes` budget may
+  now run the sequential driver.
+- Extends the 2026-11-24 entry on #249.
+
 ## Recent Tried-and-Rejected
-  key order, so live candidates are read in place instead of popped and
-  re-pushed; stale keys met by the walk are removed after it. Pivots stay
-  exact: piperout-d27 digest 31399b05c1410d43 and the 40-seed sweep
-  unchanged.
-- Slower: piperout-d27 interleaved 6 x 200, in place median 4.32 -> 6.11 ms,
-  min 3.65 -> 5.37; fresh median 6.63 -> 8.42. callgrind 690M -> 911M Ir
-  (5 reps). B-tree search and node inserts cost ~300 Ir per elimination
-  push, more than the pops they replace. An exact in-place walk needs a
-  structure whose insert is as cheap as a 4-ary heap push.
+- Stored each block row's position in the parent's static layout
+  (`Vec<u32>`, 4 bytes per block row) and let extend-add read it directly when
+  neither the child nor its siblings delayed a pivot. Factors bit-identical.
+- Not faster than filling a scratch list through `row_map` once per child:
+  sequential warm refactor 1.011 (case300), 1.008 (case2869pegase) and 1.014
+  (case13659pegase) times that version, extend-add 8.64-8.71 against
+  8.51-8.56 ms on the last. `row_map` was written for the same front just
+  before, so the lookups are cached, and OPF blocks have 4-5 rows.
+- Would need `row_map` gone altogether (a stored position per matrix entry
+  too) to save anything. Not tried.
 
-## 2026-12-20: MarkowitzSuhl dense tail in kernel column order (issue #232)
+## 2026-12-25: charging pack buffers at twice their size (issue #249)
 
-- First cut of the dense tail took columns in kernel order (the first
-  remaining column with max > ztol) with partial pivoting by rows.
-  QPLIB_1157 (kernel 611, dense from step ~420) fill 40,224 -> 52,630
-  (+31%) switching at density 0.3, 44,702 (+11%) at 0.5, 41,722 (+3.7%)
-  at 0.7; in-place time 4.45 -> 3.19-3.79 ms. Every solve walks the
-  fill, so +11% to +31% was not acceptable. Replaced by taking the
-  remaining column with the fewest live entries (counts kept in the
-  update pass): 41,725 (+3.7%) at 0.5 with the same time gain.
+- First fix for buffers that `Vec` growth had doubled: charge
+  `2 * (3 * 64 + 1) * nrow` values in `kernel_scratch_bytes`. It bounded the
+  measured peak, but failed `peak_bytes_is_the_largest_of_its_documented_stages`
+  (`tests/issue204_work_estimate.rs`: numeric peak 429044 over its cap), and
+  passing it would have meant raising that cap.
+- Also raised `peak_bytes` on every matrix for a case few hit (11.00 MB against
+  10.18 on the one-wide-front test). Replaced by growing the buffers exactly.
 
 ## Source Files
 ```
@@ -265,6 +278,7 @@ tests/issue262_nonfinite_factor_solve.rs
 tests/issue262_overflow_regressions.rs
 tests/issue262_scaled_matrix_finite.rs
 tests/issue266_zero_fill_merge.rs
+tests/issue267_block_row_lists.rs
 tests/issue268_retained_memory.rs
 tests/issue52_stats.rs
 tests/issue64_arrow_ordering.rs
@@ -334,7 +348,5 @@ tests/stress_tests.rs
 tests/symbolic_profiler.rs
 tests/task_plan_parity.rs
 tests/threshold_consistency.rs
-tests/tiny_fast_path.rs
-tests/wide_star/mod.rs
-tests/wide_tree_memory.rs
-```
+
+(truncated from 354 lines to 350 line budget)

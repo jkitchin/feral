@@ -223,9 +223,24 @@ const PANEL: usize = 64;
 /// The dense kernel's pooled scratch once it has factored a front of
 /// order `r`: the packed trailing update's A and two B panels, up to
 /// `r × PANEL` entries each, the working subdiagonal of `D` and the panel
-/// `D` values.
+/// `D` values, none of which grows past its need
+/// (`dense::factor::zeroed_exact`); and the driver's list of a child's
+/// positions in the front.
 fn kernel_scratch_bytes(r: usize) -> usize {
-    (3 * r * PANEL + r + PANEL) * VB
+    (3 * r * PANEL + r + PANEL) * VB + positions_bytes(r)
+}
+
+/// Pack buffers of trailing updates split across a pool of `threads`
+/// workers, in fronts of order up to `r`. On top of
+/// [`kernel_scratch_bytes`], which the workers keep from other panels.
+pub(crate) fn split_update_bytes(r: usize, threads: usize) -> usize {
+    crate::dense::factor::intrafront_pack_bytes(r, PANEL, threads)
+}
+
+/// Scratch for the positions of a child block's rows in a front of order
+/// `r` (`FactorWorkspace::positions`), by the growth rule of a `Vec`.
+fn positions_bytes(r: usize) -> usize {
+    2 * r.max(4) * FIB
 }
 
 /// Packed value entries of a node's contribution block.
@@ -235,11 +250,12 @@ fn packed_len(sn: &Supernode) -> usize {
 }
 
 /// Largest bytes one live block of `sn` can hold whatever buffer it was
-/// recycled from: values up to `recycle_cap_limit` entries, plus rows.
+/// recycled from: values up to `recycle_cap_limit` entries. Its rows are
+/// the analysis's (issue #267).
 fn block_bytes_bound(sn: &Supernode) -> usize {
     match packed_len(sn) {
         0 => 0,
-        len => recycle_cap_limit(len) * VB + sn.contrib_nrow() * FIB,
+        len => recycle_cap_limit(len) * VB,
     }
 }
 
@@ -322,7 +338,7 @@ fn walk_fronts(sym: &SymbolicFactorization, prev: Option<&FrontWalk>) -> FrontWa
         for &c in &sn.children {
             if let Some(child) = sns.get(c) {
                 if packed_len(child) > 0 {
-                    live -= cap_of[c] * VB + child.contrib_nrow() * FIB;
+                    live -= cap_of[c] * VB;
                     pool = Some(cap_of[c]);
                 }
             }
@@ -333,7 +349,7 @@ fn walk_fronts(sym: &SymbolicFactorization, prev: Option<&FrontWalk>) -> FrontWa
         let len = packed_len(sn);
         if len > 0 {
             cap_of[k] = recycled_block_cap(pool.take(), len);
-            live += cap_of[k] * VB + sn.contrib_nrow() * FIB;
+            live += cap_of[k] * VB;
         }
         peak = peak.max(stored + live + front_cap * VB + held(pool));
     }
@@ -357,10 +373,11 @@ pub(crate) struct ParallelModel {
     /// `running_bytes[k]` bounds what `k + 1` workers hold beside the
     /// factor and the frontier: each its fixed workspace (`row_map`,
     /// `build_seen`, its contribution-slot vector), plus the `k + 1`
-    /// largest task frontal pools and the `k + 1` largest live-block
-    /// peaks inside one task. A worker's pool only grows to the largest
-    /// front of the tasks it ran, so distinct workers' pools are bounded
-    /// by distinct tasks'. Truncated to [`MAX_RUNNING`] entries.
+    /// largest task pools (frontal pool and kernel scratch) and the
+    /// `k + 1` largest live-block peaks inside one task. A worker's pools
+    /// only grow to the largest front of the tasks it ran, so distinct
+    /// workers' pools are bounded by distinct tasks'. Truncated to
+    /// [`MAX_RUNNING`] entries.
     pub running_bytes: Vec<usize>,
     /// One worker's fixed workspace, for workers beyond `running_bytes`.
     pub worker_fixed_bytes: usize,
@@ -383,9 +400,9 @@ pub(crate) fn parallel_model(
     // Per task: the live-block peak inside its inline subtree (in
     // postorder, freeing a child's block once its parent has run;
     // children that are task roots are frontier blocks, counted there),
-    // and the frontal pool its largest front needs (under twice that
-    // front, by the pool's doubling rule). Each block is counted at its
-    // largest possible capacity ([`block_bytes_bound`]): which buffer a
+    // and the frontal pool and kernel scratch its largest front needs
+    // (the pool under twice that front, by its doubling rule). Each block
+    // is counted at its largest possible capacity ([`block_bytes_bound`]): which buffer a
     // worker recycles depends on the schedule.
     let mut is_inline_of = vec![false; s];
     let mut task_peaks = Vec::with_capacity(tasks.len());
@@ -396,10 +413,10 @@ pub(crate) fn parallel_model(
         }
         let mut live = 0usize;
         let mut peak = 0usize;
-        let mut max_front = 0usize;
+        let mut max_rows = 0usize;
         for &k in owned.iter().chain(std::iter::once(&root)) {
             let sn = &sns[k];
-            max_front = max_front.max(sn.nrow * sn.nrow);
+            max_rows = max_rows.max(sn.nrow);
             live += block_bytes_bound(sn);
             peak = peak.max(live);
             for &c in &sn.children {
@@ -412,7 +429,7 @@ pub(crate) fn parallel_model(
             is_inline_of[k] = false;
         }
         task_peaks.push(peak);
-        task_pools.push(2 * max_front * VB);
+        task_pools.push(2 * max_rows * max_rows * VB + kernel_scratch_bytes(max_rows));
     }
 
     // Maximum-weight antichain of task-root blocks over the task tree:

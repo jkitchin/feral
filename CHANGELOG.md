@@ -4,6 +4,32 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed - cheaper assembly of contribution blocks (#267)
+
+- A contribution block no longer allocates a list of its rows. They are the
+  trailing rows the analysis already stores; a block keeps only the columns it
+  delayed.
+- Extend-add maps a child's rows into the parent once per child, not once per
+  entry, and adds the trailing columns without a row test or a swap.
+
+A warm `Solver::factor` takes 2-3% less time sequentially and about 1% less on
+4 threads, on AC-OPF KKTs from MATPOWER grids (77,000 unknowns and up) and a 2D
+lattice; a KKT of order 7,000 does not change measurably. Factors are
+bit-identical. `WorkEstimate::numeric_peak_bytes` and the peaks built on it
+drop by the size of the lists.
+
+### Fixed - `peak_bytes_parallel` could fall below the real peak (#249)
+
+- It now counts the dense kernel's pack buffers, one set per worker and one per
+  worker in trailing updates split across the pool. With 40 threads on one wide
+  front it was up to 13% low. On AC-OPF KKTs it rises by 0.3-0.7% at 4 threads.
+- The kernel's pooled buffers grow to what a front needs, not to twice that. On
+  fronts growing by a few rows the real peak was up to 1.3% above `peak_bytes`,
+  which itself does not change.
+
+A parallel `Solver` with a `max_factor_bytes` budget compares it with this
+figure, so one just inside its budget may now use the sequential driver.
+
 ### Changed - less memory held between factorizations (#268)
 
 - `Solver` and its permute cache each kept a copy of the input pattern

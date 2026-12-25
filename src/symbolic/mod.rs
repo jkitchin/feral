@@ -536,6 +536,16 @@ impl SymbolicFactorization {
         }
     }
 
+    /// The trailing part of [`Self::static_rows`]: the rows supernode `i`
+    /// passes up in its contribution block, ascending. Empty if the
+    /// analysis has no static rows.
+    #[inline]
+    pub(crate) fn static_trailing_rows(&self, i: usize) -> &[usize] {
+        self.static_rows(i)
+            .get(self.supernodes[i].ncol()..)
+            .unwrap_or(&[])
+    }
+
     /// The accumulators `EarlyAssembly::WideParents` opens: `(parent, child
     /// position)` pairs ascending by parent, as [`Self::accumulator_plan`]
     /// yields them with `accumulate_from`. Each factorization that asks
@@ -987,7 +997,7 @@ pub struct WorkEstimate {
     /// analysis and workspace: a postorder walk adding each node's stored
     /// factor ([`Self::factor_stored_bytes`] +
     /// [`Self::factor_index_bytes`]), its contribution block (packed
-    /// lower triangle plus row indices, as every driver holds it) and the
+    /// lower triangle, as every driver holds it) and the
     /// frontal pool, freeing blocks as their parents assemble them, and
     /// keeping the largest total.
     pub numeric_peak_bytes: usize,
@@ -1015,8 +1025,8 @@ pub struct WorkEstimate {
     /// The parallel driver's running-task bytes:
     /// `parallel_running_bytes[k]` bounds what `k + 1` workers hold
     /// beside the factor and the frontier (each worker's fixed workspace,
-    /// plus the `k + 1` largest per-task frontal pools and live-block
-    /// peaks). At most 1024 entries; empty when
+    /// plus the `k + 1` largest per-task pools, frontal and dense-kernel
+    /// scratch, and live-block peaks). At most 1024 entries; empty when
     /// [`Self::parallel_frontier_bytes`] is `None`.
     pub parallel_running_bytes: Vec<usize>,
     /// One parallel worker's fixed workspace (`row_map`, `build_seen`,
@@ -1157,9 +1167,11 @@ impl WorkEstimate {
     /// its frontier ([`Self::parallel_frontier_bytes`]) and
     /// [`Self::parallel_running_bytes`] for `threads + 1` running tasks
     /// (the workers and the calling thread). Never below
-    /// [`Self::peak_bytes`], and always with the thread pool's own few
-    /// kilobytes per thread, which a parallel `Solver` holds even when the
-    /// driver runs the sequential path.
+    /// [`Self::peak_bytes`]. A parallel `Solver` holds two things more even
+    /// when the driver runs the sequential path, so they are always added:
+    /// the thread pool's own few kilobytes per thread, and, with fronts wide
+    /// enough to split across the pool, one set of pack buffers per worker
+    /// (about `64 · max_front_rows` values each).
     ///
     /// The frontier term is a bound over every schedule, so this is
     /// conservative: on the Primal2_1000 KKT with 4 threads it is 1.7×
@@ -1170,7 +1182,14 @@ impl WorkEstimate {
     /// run at once (a task stolen inside a wide front's intra-front
     /// parallel loop can add one more), and no delayed pivots.
     pub fn peak_bytes_parallel(&self, threads: usize) -> usize {
-        let pool = memory_model::thread_pool_bytes(threads);
+        // Below `N_PAR_MIN` supernodes a `Solver` never enters the parallel
+        // driver, so no front is split.
+        let split = if self.n_supernodes >= crate::numeric::factorize::N_PAR_MIN {
+            memory_model::split_update_bytes(self.max_front_rows, threads)
+        } else {
+            0
+        };
+        let pool = memory_model::thread_pool_bytes(threads).saturating_add(split);
         let Some(frontier) = self.parallel_frontier_bytes else {
             return self.peak_bytes.saturating_add(pool);
         };

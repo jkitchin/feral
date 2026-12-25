@@ -1,0 +1,58 @@
+#+TITLE: Session 2026-12-25-01
+#+DATE: 2026-12-25
+
+* 15:08 :issue267:benchmark:
+Rebuilt the AC-OPF KKT generator, which the #266 session had not checked in; it
+is now =scripts/gen_opf_kkt.py=. case13659pegase gives n = 349,359, the order in
+issue #266. Baseline: extend-add is 3.4-5.4% of a warm sequential factor, blocks
+average 4.5-5.1 rows, 2% of fronts receive delayed pivots.
+
+* 15:12 :issue267:extend_add:
+V1 (blocks store delayed columns only; positions computed once per child;
+separate loop for trailing columns): 0.960-0.972 of the old sequential time on
+four grids, 0.975 / 0.982 with 4 threads. A/A control 1.001 / 1.005. Digests
+identical.
+
+* 15:14 :issue267:extend_add:rejected:
+V2 (positions stored in the analysis) is 1.008-1.014 times V1. Dropped; see
+=dev/tried-and-rejected.md=.
+
+* 15:17 :issue267:tests:
+=tests/issue267_block_row_lists.rs= counts 4-byte-aligned allocations in a warm
+refactor. Old code: 719 for 719 blocks, test fails. New code passes, both
+drivers.
+
+* 15:30 :issue267:parity:
+67 of 67 factors bit-identical to c03ec8e (four grids, a lattice, 62 checked-in
+matrices), 18 with delayed pivots.
+
+* 16:20 :issue267:review:tests:
+PR #272 review: extend-add would panic on a child row the parent lacks, where the
+old code skipped it. Confirmed with a damaged =static_row_flat= (range start index
+out of range, =contrib.rs=). Both drivers now return =InvalidInput=. Also: the
+block records whether it stores its trailing rows, and two comments.
+
+* 16:45 :issue267:benchmark:correction:
+The 15:12 timings were too optimistic. With 40 pairs case300 went from 0.974 to
+0.996 (1.005 with the new check); with 10 to 24 pairs the larger matrices are at
+0.971-0.981 sequential and 0.985-0.994 with 4 threads. Instructions per factor:
+0.991 (case300), 0.988 (case2869pegase), 0.968 (lattice). The VM runs at two clock
+speeds about 25% apart, so 4 to 8 pairs are not enough here.
+
+* 17:15 :issue249:memory:review:
+Asked to fix the parallel memory estimate (PR #272 review, item 5). First 300 or so
+probe cases showed no peak above =peak_bytes_parallel=, but the margin of one wide
+front fell from 824 to 315 kB between 1 and 40 threads. With an allocator that
+sleeps 2 ms after large allocations, 40 threads measured 11.84 MB against 10.50
+predicted (0.887). Cause: pack buffers of split trailing updates, not the term the
+review named. That term is also short on its own (one worker 2.17 MB, charged 1.60).
+
+* 17:20 :issue249:memory:growth:
+Dense fronts of 600, 608, 616 rows: sequential peak 1.0% above =peak_bytes=. The
+pooled pack buffers had doubled (1.74 of 64 * nrow each). Charging the doubling
+broke the cap in =issue204_work_estimate.rs=; growing the buffers exactly fixed it
+with =peak_bytes= unchanged.
+
+* 17:28 :issue249:tests:benchmark:
+Each of the three changes, reverted alone, fails a test. 168 probe cases, lowest
+ratio 1.003. 67 of 67 factors bit-identical, factor time 0.996 to 1.000.

@@ -7,7 +7,8 @@ use crate::dense::matrix::{grow_pooled_front, SymmetricMatrix};
 use crate::error::FeralError;
 use crate::inertia::Inertia;
 use crate::numeric::contrib::{
-    extend_add, Accumulator, Accumulators, AssemblyInputs, BlockLayout, ContribBlock, Packed,
+    extend_add, require_rows, Accumulator, Accumulators, AssemblyInputs, BlockLayout, ContribBlock,
+    Packed,
 };
 use crate::scaling::{
     check_scaled_matrix_finite, compute_scaling_dense_fast, compute_scaling_factors_checked,
@@ -1686,6 +1687,9 @@ pub struct FactorWorkspace {
     /// entries are maintained in the all-`usize::MAX` state outside
     /// the per-supernode critical section.
     row_map: Vec<usize>,
+    /// Scratch for `assemble_children`: where each row of the child block
+    /// being assembled lands in the front (issue #267).
+    positions: Vec<u32>,
     /// Pooled storage for the per-supernode frontal
     /// `SymmetricMatrix::data` buffer. Length resized per supernode
     /// to `nrow * nrow`; the allocation is reused across supernodes
@@ -2734,6 +2738,7 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
                             params,
                             ws,
                             &mut contrib_blocks,
+                            full_pattern.is_some(),
                             recycled,
                         ) {
                             Ok(node) => node,
@@ -3149,7 +3154,14 @@ fn factor_one_supernode<L: BlockLayout>(
                 }
                 frontal
             };
-            assemble_children(snode, contrib_blocks, acc.absorbed, ws, &mut frontal);
+            assemble_children(
+                snode_idx,
+                symbolic,
+                contrib_blocks,
+                acc.absorbed,
+                ws,
+                &mut frontal,
+            )?;
             frontal
         }
         None => {
@@ -3179,7 +3191,7 @@ fn factor_one_supernode<L: BlockLayout>(
                 }
             }
             phase_timing::stop(&phase_timing::SCATTER_NS, _pt_sc);
-            assemble_children(snode, contrib_blocks, 0, ws, &mut frontal);
+            assemble_children(snode_idx, symbolic, contrib_blocks, 0, ws, &mut frontal)?;
             frontal
         }
     };
@@ -3313,8 +3325,13 @@ fn factor_one_supernode<L: BlockLayout>(
     // `frontal_factors.contrib` in the saved `NodeFactors` is empty —
     // production solve paths only read `l`, `d_diag`, `d_subdiag`,
     // `perm`, `perm_inv` from `frontal_factors`.
-    contrib_blocks[snode_idx] =
-        ContribBlock::from_factor(&mut ff, &row_indices, sub_sym_area, chain_excess)?;
+    contrib_blocks[snode_idx] = ContribBlock::from_factor(
+        &mut ff,
+        &row_indices,
+        full_pattern.is_some(),
+        sub_sym_area,
+        chain_excess,
+    )?;
 
     // Restore the `row_map` invariant.
     for &global in &row_indices {
@@ -3336,7 +3353,9 @@ fn factor_one_supernode<L: BlockLayout>(
 }
 
 /// Step 2 of a front's assembly: extend-add the children's blocks still
-/// in `contrib_blocks`, in children order, through `ws.row_map`. The
+/// in `contrib_blocks`, in children order. Each child's rows go through
+/// `ws.row_map` once, into `ws.positions` (issue #267; positions stored
+/// with the analysis were no faster, `dev/tried-and-rejected.md`). The
 /// first `absorbed` children went into an accumulator (`Accumulator::
 /// absorbed`; 0 without one): what they left is a remainder, of which
 /// only the delayed columns are added. Every later child's block is
@@ -3350,14 +3369,16 @@ fn factor_one_supernode<L: BlockLayout>(
 /// classic scheme would not, and the parent's own block would keep its
 /// capacity alive.
 fn assemble_children<L: BlockLayout>(
-    snode: &Supernode,
+    snode_idx: usize,
+    symbolic: &SymbolicFactorization,
     contrib_blocks: &mut [Option<ContribBlock<L>>],
     absorbed: usize,
     ws: &mut FactorWorkspace,
     frontal: &mut SymmetricMatrix,
-) {
+) -> Result<(), FeralError> {
     let _pt_ea = phase_timing::start();
-    for (position, &child_idx) in snode.children.iter().enumerate() {
+    let children = &symbolic.supernodes[snode_idx].children;
+    for (position, &child_idx) in children.iter().enumerate() {
         if let Some(contrib) = contrib_blocks[child_idx].take() {
             let whole = position >= absorbed;
             let cols = if whole {
@@ -3366,10 +3387,16 @@ fn assemble_children<L: BlockLayout>(
                 contrib.n_delayed
             };
             let row_map = &ws.row_map;
+            contrib.positions(
+                symbolic.static_trailing_rows(child_idx),
+                |r| row_map[r],
+                &mut ws.positions,
+            );
+            require_rows(&ws.positions, child_idx, snode_idx)?;
             extend_add(
                 &contrib,
-                cols,
-                |i| row_map[contrib.row_indices[i] as usize],
+                0..cols,
+                &ws.positions,
                 &mut frontal.data,
                 frontal.n,
             );
@@ -3379,6 +3406,7 @@ fn assemble_children<L: BlockLayout>(
         }
     }
     phase_timing::stop(&phase_timing::EXTENDADD_NS, _pt_ea);
+    Ok(())
 }
 
 /// Factor a single true-leaf supernode that was pre-qualified for the
@@ -3393,6 +3421,9 @@ fn assemble_children<L: BlockLayout>(
 ///   (`SymbolicFactorization::static_rows`), saving the per-front
 ///   `build_row_indices` call and its `build_delayed`/`build_seen`
 ///   scratch churn on every leaf.
+///
+/// `store_trailing_rows`: the parent has no static rows to read, so the block keeps
+/// its trailing rows ([`ContribBlock::from_factor`]).
 ///
 /// All other semantics — scaling, `factor_frontal_blocked`, contribution
 /// block deposit, `row_map` write/restore — match the generic path
@@ -3409,6 +3440,7 @@ fn factor_one_small_leaf(
     params: &NumericParams,
     ws: &mut FactorWorkspace,
     contrib_blocks: &mut [Option<ContribBlock<Packed>>],
+    store_trailing_rows: bool,
     recycled: Option<RecycledNode>,
 ) -> Result<NodeFactors, FeralError> {
     let snode = &symbolic.supernodes[snode_idx];
@@ -3520,8 +3552,13 @@ fn factor_one_small_leaf(
     // W-3b: move `ff.contrib` rather than clone (see internal variant
     // for the full contract). Leaf: no children, no delays in, so no
     // chain excess.
-    contrib_blocks[snode_idx] =
-        ContribBlock::from_factor(&mut ff, &row_indices, own_ncol * nrow, 0)?;
+    contrib_blocks[snode_idx] = ContribBlock::from_factor(
+        &mut ff,
+        &row_indices,
+        store_trailing_rows,
+        own_ncol * nrow,
+        0,
+    )?;
 
     for &global in &row_indices {
         ws.row_map[global as usize] = usize::MAX;
@@ -5085,7 +5122,8 @@ fn build_permute_value_map(
 /// The first two regions together form the fully-summed block that
 /// `factor_frontal` is allowed to pivot over. Delayed column global
 /// indices come from each child's `ContribBlock.row_indices[..n_delayed]`
-/// in child-iteration order; duplicates across children cannot arise
+/// in child-iteration order (this path's blocks store their trailing rows
+/// after them); duplicates across children cannot arise
 /// because each matrix column belongs to exactly one supernode.
 /// Trailing rows are deduplicated against the fully-summed set so a
 /// delayed column that also shows up as a pattern row of a parent
@@ -7116,5 +7154,53 @@ mod tests {
         let pb: Vec<u64> = par.iter().map(|v| v.to_bits()).collect();
         assert_eq!(sb, pb);
         assert!(serial.iter().all(|v| v.to_bits() != (-0.0f64).to_bits()));
+    }
+
+    /// Issue #249, review of PR #272: `ParallelModel::running_bytes[0]`
+    /// bounds one worker whichever tasks it runs. Here one workspace runs
+    /// all three, dense blocks of 2x2 pivots whose orders grow by a few
+    /// rows, so the frontal pool ends at about twice its need and leaves
+    /// no room for the kernel scratch. The blocks are roots: no
+    /// contribution block adds slack to the bound.
+    #[test]
+    fn parallel_worker_bound_covers_the_kernel_scratch() {
+        let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
+        let mut at = 0;
+        for o in [300usize, 308, 316] {
+            for j in 0..o {
+                for i in j..o {
+                    r.push(at + i);
+                    c.push(at + j);
+                    v.push(match (i == j, i / 2 == j / 2) {
+                        (true, _) => 0.0,
+                        (_, true) => 4.0 * o as f64,
+                        _ => 1.0 + 0.1 * ((3 * i + j) % 5) as f64,
+                    });
+                }
+            }
+            at += o;
+        }
+        let m = CscMatrix::from_triplets(at, &r, &c, &v).unwrap();
+        let sym = crate::symbolic::symbolic_factorize_with_method(
+            &m,
+            &SupernodeParams::default(),
+            crate::symbolic::OrderingMethod::External((0..at).collect()),
+        )
+        .unwrap();
+        let rows: Vec<usize> = sym.supernodes.iter().map(|sn| sn.nrow).collect();
+        assert_eq!(rows, [300, 308, 316]);
+        let model = parallel_memory_model(&sym).expect("three seed tasks");
+
+        let mut ws = FactorWorkspace::new();
+        factorize_multifrontal_supernodal_with_workspace(&m, &sym, &make_params(), &mut ws)
+            .unwrap();
+        let held = ws.frontal_values.capacity() * std::mem::size_of::<f64>()
+            + ws.positions.capacity() * std::mem::size_of::<u32>()
+            + ws.factor_scratch.kernel_heap_bytes();
+        let charged = model.running_bytes[0] - model.worker_fixed_bytes;
+        assert!(
+            held <= charged,
+            "one worker holds {held} bytes, the model charges {charged}"
+        );
     }
 }
