@@ -21,9 +21,13 @@
 //!     -- <case.m> profile [reps]   time by front size (`ProfileReport`)
 //!     -- <case.m> phases [reps]    time by phase of the front factorization
 //!     -- <case.m> shapes           flops and pivots by front size
+//!     -- <case.m> solve [reps]     every solve path: times, solution digests
 //!     -- <case.m> once [reps]      refactors only (for valgrind / perf)
 //!     -- digests <a.mtx> ...       L/D bit digest per matrix and option set, to
 //!                                  compare two builds of the solver
+//!     -- solves <a.mtx> ...    solution digest per matrix and solve path
+//!     -- solvetime <a.mtx> ... best time of one solve per matrix; `grid:<k>`
+//!                              stands for the 5-point matrix of a k x k grid
 //!     -- <case.m> dump <path>      lower CSC, little-endian: n:i64 nnz:i64
 //!                                  colptr:i32[n+1] rowidx:i32[nnz] val:f64[nnz]
 //!
@@ -349,15 +353,176 @@ fn digests(paths: &[String]) {
     }
 }
 
+fn mix(h: u64, v: &[f64]) -> u64 {
+    v.iter()
+        .fold(h, |h, x| (h ^ x.to_bits()).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// A right-hand side with entries of different size and sign.
+fn some_rhs(n: usize, nrhs: usize) -> Vec<f64> {
+    let mut rng = Lcg(7);
+    (0..n * nrhs)
+        .map(|_| (rng.unit() - 0.5) * rng.log_uniform(-3.0, 3.0))
+        .collect()
+}
+
+/// Digest of the solution from every solve path, for the factor `s` holds.
+fn solve_digests(s: &Solver, k: &CscMatrix) -> String {
+    use feral::numeric::solve::{
+        solve_sparse_cb, solve_sparse_many, solve_sparse_many_refined, solve_sparse_refined_auto,
+        solve_sparse_refined_cb,
+    };
+    let Some(f) = s.factors() else {
+        return "no factor".into();
+    };
+    let b = some_rhs(k.n, 9);
+    let one = &b[..k.n];
+    let mut out = String::new();
+    let mut add = |name: &str, x: Result<Vec<f64>, feral::FeralError>| {
+        out += &match x {
+            Ok(x) => format!(" {name}={:016x}", mix(0xcbf2_9ce4_8422_2325, &x)),
+            Err(e) => format!(" {name}={e:?}"),
+        };
+    };
+    add("single", s.solve(one));
+    add("cb", solve_sparse_cb(f, one, false));
+    add("cb-par", solve_sparse_cb(f, one, true));
+    for nrhs in [1, 3, 9] {
+        let b = &b[..k.n * nrhs];
+        add(&format!("many{nrhs}"), solve_sparse_many(f, b, nrhs));
+    }
+    add("many9-refined", solve_sparse_many_refined(k, f, &b, 9));
+    add("refined", s.solve_refined(k, one));
+    add("refined-cb", solve_sparse_refined_cb(k, f, one, true));
+    add("refined-auto", solve_sparse_refined_auto(k, f, one, true));
+    out
+}
+
+/// `grid:<k>` is the 5-point matrix of a `k x k` grid, anything else a file.
+fn read(path: &str) -> Result<CscMatrix, feral::FeralError> {
+    if let Some(k) = path.strip_prefix("grid:").and_then(|k| k.parse().ok()) {
+        let k: usize = k;
+        let (mut ri, mut ci, mut v) = (Vec::new(), Vec::new(), Vec::new());
+        for c in 0..k * k {
+            for (r, x, there) in [
+                (c, 4.1, true),
+                (c + 1, -1.0, c % k + 1 < k),
+                (c + k, -1.0, c + k < k * k),
+            ] {
+                if there {
+                    ri.push(r);
+                    ci.push(c);
+                    v.push(x);
+                }
+            }
+        }
+        return CscMatrix::from_triplets(k * k, &ri, &ci, &v);
+    }
+    feral::read_mtx(std::path::Path::new(path)).and_then(|m| m.to_csc())
+}
+
+fn solves(paths: &[String]) {
+    for path in paths {
+        let Ok(k) = read(path) else { continue };
+        for (name, u) in [("default", None), ("u=0.01", Some(0.01))] {
+            let mut np = NumericParams::default();
+            if let Some(u) = u {
+                np.bk.pivot_threshold = u;
+            }
+            let mut s = Solver::with_params(np, SupernodeParams::default()).with_parallel(false);
+            s.factor(&k, None);
+            println!("{path} {name}{}", solve_digests(&s, &k));
+        }
+    }
+}
+
+/// Best time of a single solve and of nine at once, about 60 ms per matrix.
+fn solve_times(paths: &[String]) -> Result<(), AnyError> {
+    for path in paths {
+        let Ok(k) = read(path) else { continue };
+        let mut s = Solver::new().with_parallel(false);
+        s.factor(&k, None);
+        let Some(f) = s.factors() else { continue };
+        let b = some_rhs(k.n, 9);
+        let mut x = vec![0.0; k.n];
+        let mut best = [f64::INFINITY; 2];
+        for (which, best) in best.iter_mut().enumerate() {
+            let start = Instant::now();
+            while start.elapsed().as_millis() < 30 {
+                let t = Instant::now();
+                if which == 0 {
+                    s.solve_into(&b[..k.n], &mut x)?;
+                } else {
+                    std::hint::black_box(feral::numeric::solve::solve_sparse_many(f, &b, 9)?);
+                }
+                *best = best.min(t.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        let kb: usize = f
+            .node_factors
+            .iter()
+            .map(|d| d.frontal_factors.l.len())
+            .sum();
+        println!(
+            "{path} {} {:.3} {:.3} l_kb={}",
+            k.n,
+            best[0],
+            best[1],
+            kb * 8 / 1024
+        );
+    }
+    Ok(())
+}
+
+/// Time each solve path on the case matrix, interleaved.
+fn solve_paths(s: &Solver, k: &CscMatrix, reps: usize) -> Result<(), AnyError> {
+    use feral::numeric::solve::{solve_sparse_cb, solve_sparse_many};
+    let f = s.factors().ok_or("no factor")?;
+    let b = some_rhs(k.n, 9);
+    let one = &b[..k.n];
+    let mut x = vec![0.0; k.n];
+    let names = ["single", "cb", "cb-par", "refined", "many3", "many9"];
+    let mut t = vec![Vec::new(); names.len()];
+    for _ in 0..reps {
+        for (which, t) in t.iter_mut().enumerate() {
+            let start = Instant::now();
+            match which {
+                0 => s.solve_into(one, &mut x)?,
+                1 | 2 => x = solve_sparse_cb(f, one, which == 2)?,
+                3 => x = s.solve_refined(k, one)?,
+                _ => {
+                    let nrhs = if which == 4 { 3 } else { 9 };
+                    std::hint::black_box(solve_sparse_many(f, &b[..k.n * nrhs], nrhs)?);
+                }
+            }
+            t.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    for (name, t) in names.iter().zip(&mut t) {
+        let mid = median(t);
+        println!("solve {name}: median={mid:.1} min={:.1}", t[0]);
+    }
+    println!("solutions{}", solve_digests(s, k));
+    Ok(())
+}
+
 fn main() -> Result<(), AnyError> {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).is_some_and(|m| m == "digests") {
-        digests(&args[2..]);
-        return Ok(());
+    match args.get(1).map(String::as_str) {
+        Some("digests") => {
+            digests(&args[2..]);
+            return Ok(());
+        }
+        Some("solves") => {
+            solves(&args[2..]);
+            return Ok(());
+        }
+        Some("solvetime") => return solve_times(&args[2..]),
+        _ => {}
     }
     let (Some(path), Some(mode)) = (args.get(1), args.get(2)) else {
         return Err(
-            "usage: bench_271_condensed_acopf <case.m> time|profile|phases|shapes|once|dump [arg], or digests <a.mtx>...".into(),
+            "usage: bench_271_condensed_acopf <case.m> time|profile|phases|shapes|once|solve|dump [arg], or digests|solves|solvetime <a.mtx>...".into(),
         );
     };
     let k = condensed_kkt(path)?;
@@ -453,6 +618,9 @@ fn main() -> Result<(), AnyError> {
     }
     if mode == "once" {
         return Ok(());
+    }
+    if mode == "solve" {
+        return solve_paths(&s, &k, reps);
     }
     if mode == "phases" {
         let ms = |ns: u64| ns as f64 / 1e6 / reps as f64;
