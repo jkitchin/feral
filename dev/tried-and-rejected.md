@@ -6515,6 +6515,29 @@ gate it on a golden pivot test, not on fill.
   remaining column with the fewest live entries (counts kept in the
   update pass): 41,725 (+3.7%) at 0.5 with the same time gain.
 
+## 2026-12-25: child-to-parent positions stored in the analysis (issue #267)
+
+- Stored each block row's position in the parent's static layout
+  (`Vec<u32>`, 4 bytes per block row) and let extend-add read it directly when
+  neither the child nor its siblings delayed a pivot. Factors bit-identical.
+- Not faster than filling a scratch list through `row_map` once per child:
+  sequential warm refactor 1.011 (case300), 1.008 (case2869pegase) and 1.014
+  (case13659pegase) times that version, extend-add 8.64-8.71 against
+  8.51-8.56 ms on the last. `row_map` was written for the same front just
+  before, so the lookups are cached, and OPF blocks have 4-5 rows.
+- Would need `row_map` gone altogether (a stored position per matrix entry
+  too) to save anything. Not tried.
+
+## 2026-12-25: charging pack buffers at twice their size (issue #249)
+
+- First fix for buffers that `Vec` growth had doubled: charge
+  `2 * (3 * 64 + 1) * nrow` values in `kernel_scratch_bytes`. It bounded the
+  measured peak, but failed `peak_bytes_is_the_largest_of_its_documented_stages`
+  (`tests/issue204_work_estimate.rs`: numeric peak 429044 over its cap), and
+  passing it would have meant raising that cap.
+- Also raised `peak_bytes` on every matrix for a case few hit (11.00 MB against
+  10.18 on the one-wide-front test). Replaced by growing the buffers exactly.
+
 ## 2026-12-25: AVX-512 kernels behind a cargo feature (issue #271)
 
 - Prototype: feature `avx512 = ["pulp/x86-v4"]`, dispatching the Schur and front

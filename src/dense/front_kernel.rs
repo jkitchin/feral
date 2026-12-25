@@ -365,8 +365,11 @@ impl<const FMA: bool> TrailingUpdate<'_, FMA> {
             return;
         }
         // Whole tiles only; a tile that would start above row 0 is read in
-        // place.
-        for t in 0..rows.div_ceil(R).min(self.nrow / R) {
+        // place. Exact growth: `numeric::memory_model` counts no more than
+        // `nrow` rows for this buffer.
+        let tiles = rows.div_ceil(R).min(self.nrow / R);
+        self.packed.reserve_exact(tiles * R * n_elim);
+        for t in 0..tiles {
             let at = self.nrow - (t + 1) * R;
             for q in 0..n_elim {
                 let column = &self.head[(self.first_col + q) * self.nrow..][..self.nrow];
@@ -472,6 +475,7 @@ pub(crate) fn trailing_update(
     assert!(nrow >= MIN_ROWS && block.len().is_multiple_of(nrow));
     assert!(first_col + n_elim <= col_start && col_start + block.len() / nrow <= nrow);
     if b.len() < n_elim * NR {
+        b.reserve_exact(n_elim * NR - b.len());
         b.resize(n_elim * NR, 0.0);
     }
     let b = &mut b[..n_elim * NR];
@@ -625,6 +629,21 @@ mod tests {
             };
             assert!(run(unit, update).is_some());
             assert_eq!(lower_bits(&got, nrow), lower_bits(&want, nrow), "{tag}");
+        }
+    }
+
+    /// `numeric::memory_model` charges `nrow` rows per pivot for the packed
+    /// rows, also after fronts that grow by a few rows.
+    #[test]
+    fn scratch_does_not_outgrow_the_memory_model() {
+        let (mut packed, mut b) = (Vec::new(), Vec::new());
+        for (nrow, cap) in [(200, 40), (300, 64), (308, 64), (316, 64)] {
+            let mut a = front(nrow, 5);
+            let (head, block) = a.split_at_mut(cap * nrow);
+            let d = vec![1.0; cap];
+            trailing_update(head, block, nrow, 0, cap, &d, false, &mut packed, &mut b);
+            assert!(!packed.is_empty() && packed.capacity() <= nrow * cap);
+            assert_eq!(b.capacity(), cap * NR);
         }
     }
 

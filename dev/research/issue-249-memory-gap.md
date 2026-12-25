@@ -224,3 +224,51 @@ Repeat calls, same test (n = 10,000; dense n = 300), first / repeat / predicted 
 MB: diagonal 8.57 / 10.09 / 10.35, tridiagonal 4.16 / 4.55 / 5.05, band 6
 7.26 / 9.44 / 9.95, dense 4.00 / 5.82 / 5.93. The dense repeat is the second
 call's triplet permute over the stored factor.
+
+## Addendum 2026-12-25: the kernel's pack buffers (review of PR #272)
+
+The review noticed that a parallel task was charged its frontal pool but not the
+kernel scratch. Measuring found three gaps, all in the same buffers (up to three
+panels of `64 x nrow` values each):
+
+1. **Per worker.** `parallel_model` left the scratch out. On its own that is a
+   shortfall of the worker term: one worker running dense fronts of 300, 308 and
+   316 rows keeps 2.17 MB, charged 1.60. No whole-solver peak below measured was
+   found for it: the 64 KiB per live block and the worker charged for the calling
+   thread cover it.
+2. **Per split update.** A wide front's trailing update is split across the pool
+   and each running chunk packs its own buffers. Nothing counted them. It shows
+   where the parallel driver takes the sequential path (one task), whose figure
+   is tight.
+3. **Growth.** A `Vec` a few entries short doubles, so on fronts growing by a few
+   rows each pooled buffer held twice its need. This also put the sequential peak
+   above `peak_bytes`.
+
+Predicted / measured:
+
+| case | before | after |
+|---|---:|---:|
+| one wide front (1000), 16 threads | 0.988 | 1.43 |
+| one wide front (1000), 40 threads | 0.887 | 1.82 |
+| one wide front (2500), 40 threads | 0.927 | 1.40 |
+| dense fronts 600, 608, 616, sequential | 0.990 | 1.002 |
+| 168 parallel cases, five families, 1 to 40 threads | | 1.003 lowest |
+
+This VM has 4 cores, so 40 threads rarely hold their buffers together. The probe's
+allocator sleeps 2 ms after each allocation of 30 kB or more, which lets every
+worker get to its own. Without that no case fell below 1.002.
+
+Changes: the scratch is charged per task; `threads` sets of split-update buffers
+are added at the largest front when it is wide enough to be split; the pooled
+buffers grow exactly (`zeroed_exact`), which lowers the real peak and leaves
+`peak_bytes` as it was. The split term assumes every worker packs a full-height
+chunk at once, which one front cannot quite do (7/8 of that at most).
+
+Estimate, new / old: at 4 threads 1.007 (case2869pegase), 1.003
+(case13659pegase), 1.005 (case_ACTIVSg25k), 1.033 (lattice350, widest front 581);
+at 64 threads 1.007 to 1.013 and 1.099. `peak_bytes` is identical on all five.
+Speed: 0.996 (case2869pegase, 24 pairs) and 0.997 (lattice350, 14 pairs)
+sequential, 1.000 with 4 threads (lattice350, 16 pairs). 67 of 67 factors are
+bit-identical.
+
+Not covered, as before: delayed pivots, and a task stolen inside a split update.

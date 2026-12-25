@@ -1,11 +1,11 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-25T16:34:19Z
+Generated: 2026-12-25T18:08:46Z
 
 ## Latest Session
-File: dev/sessions/2026-12-25-01.md
+File: dev/sessions/2026-12-25-02.md
 ```
-# Session 2026-12-25-01
+# Session 2026-12-25-02
 
 ## Goal
 Issue #271: refactorization of a positive definite condensed AC-OPF KKT
@@ -59,11 +59,11 @@ oracle timings, so no comparison with earlier sessions.
 
 ## Git Status
 ```
-0a8685d perf(dense): run sqd_mode in blocks (#271)
-7df9a87 perf(dense): eliminate runs of plain 1x1 pivots in block kernels (#271)
-0f1fdea perf(numeric): cheaper extend-add and matrix norm (#271)
-9f9b649 test(dense): condensed AC-OPF benchmark and front parity tests (#271)
-c03ec8e Merge pull request #270 from jkitchin/claude/adoring-fermat-ryutj6
+e860856 perf(dense): AVX-512 and taller tiles in the front kernels (#271)
+a36dcc3 build: raise the MSRV to 1.89 (#271)
+e4f091a perf(numeric): prefetch the fronts ahead in sparse solves (#271)
+0b3e173 test(diagnostics): time and fingerprint every solve path (#271)
+434c6d3 docs: changelog, decision, journal and checkpoint for #271
 ```
 
 ## Test Status
@@ -82,17 +82,17 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test scaling::infnorm::tests::compute_infnorm_on_worker_matches_serial_issue_237 ... ok
+test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 527 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 5.64s
+test result: ok. 533 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 5.47s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-25-01.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-25-02.md)
 
 Condensed matrix, one thread, ms per refactor. The VM's speed drifts by up to
 1.7x; compare minima.
@@ -115,58 +115,58 @@ oracle timings, so no comparison with earlier sessions.
 ```
 
 ## Recent Decisions
-- Extends the 2026-11-24 entry on #249.
 
-## 2026-12-24: `peak_bytes` also covers repeat calls (#268 review)
+- Every crate declares `rust-version = "1.89"` and the CI `msrv` job checks that
+  version. Chosen by the user, to allow AVX-512 kernels without a cargo feature:
+  their intrinsics are stable since 1.89. Supersedes MSRV 1.85 of 2026-11-19.
+- Clippy follows the declared version, so 41 places moved to `let` chains,
+  `is_multiple_of` and `as_chunks`, by its own fixes. No behavior change: factor
+  digests of all in-repo matrices are unchanged.
 
-- Adds `repeat_peak_bytes` to the maximum. Supersedes the "refactorization can
-  exceed `peak_bytes`" limit in the previous entry.
-- A repeat call reuses the previous factor's buffers node by node (#153), so the
-  stored factor is live throughout. Its peak is either the numeric walk over the
-  full factor, or the second call's triplet permute: the first call does not
-  build the permute cache (N7), so the second one permutes from scratch.
-- Consequence, accepted by the maintainer: `max_factor_bytes` is stricter for
-  callers that factor once.
-- Remaining limits: delayed pivots (a KKT with about 1,000 delays ran 9% over),
-  the MC64 retry on singular input (two factors live), and a pattern change,
-  which keeps the old pattern's workspace buffers.
+## 2026-12-25: large factors are prefetched in the solve (#271)
 
-## 2026-12-25: plain 1x1 pivots run in block kernels (#271)
+- Every solve core asks for the fronts ahead when L has at least 16 MB
+  (`src/numeric/prefetch.rs`). The threshold is a constant, not derived from
+  the host's cache; it affects speed only, never bits.
+- L stays one allocation per front. A contiguous copy sped solves up less and cost
+  85-93 ms per factorization of the condensed AC-OPF KKT.
+- The backward sweep keeps its ordered scalar sums, so solution bits do not
+  change. Vector sums would help large fronts that fit in the cache.
 
-- `src/dense/front_kernel.rs` eliminates a run of 1x1 pivots that need no swap,
-  rejection or perturbation in one call, and updates the rest of the front in
-  8x4 tiles. All other pivots keep their old code. Per element the operations and
-  their order are unchanged, so results are bit-identical; the scalar kernel
-  `factor_frontal` uses none of it and stays the oracle.
-- The kernels read and write whole vectors that can cross the diagonal, so the
-  strict upper triangle of a front is overwritten. It was already undefined.
-- pulp is now used in two files of `src/dense`, `schur_kernel.rs` and
-  `front_kernel.rs`. Extends the interface boundary of 2026-04-14: callers still
-  see no pulp type.
-- `sqd_mode` uses the same kernels in blocks. Its contract checks and the column
-  and pivot it reports are unchanged.
+## 2026-12-25: AVX-512 on by default in the front kernels (#271)
+
+- pulp's `x86-v4` feature is always on. `front_kernel.rs` uses AVX-512, detected at
+  run time, for fronts of 64 rows or more; smaller ones are up to 11% (25 ns) slower
+  with it. Tiles have 24 rows with 8 lanes, 8 rows otherwise. Bits depend on
+  neither.
+- `schur_kernel.rs` (2x2 pivots, packed tiles) and `solve_kernel.rs` stay on AVX2.
+  Their tiles hold one vector per column, which AVX-512 does not speed up, and
+  they are about 5% of an indefinite refactorization.
+- Supersedes the 2026-12-25 entry in `tried-and-rejected.md` on AVX-512 behind a
+  cargo feature: that prototype kept the 8-row tile, and MSRV 1.89 removes the need
+  for a feature.
 
 ## Recent Tried-and-Rejected
-  remaining column with max > ztol) with partial pivoting by rows.
-  QPLIB_1157 (kernel 611, dense from step ~420) fill 40,224 -> 52,630
-  (+31%) switching at density 0.3, 44,702 (+11%) at 0.5, 41,722 (+3.7%)
-  at 0.7; in-place time 4.45 -> 3.19-3.79 ms. Every solve walks the
-  fill, so +11% to +31% was not acceptable. Replaced by taking the
-  remaining column with the fewest live entries (counts kept in the
-  update pass): 41,725 (+3.7%) at 0.5 with the same time gain.
-
-## 2026-12-25: AVX-512 kernels behind a cargo feature (issue #271)
-
-- Prototype: feature `avx512 = ["pulp/x86-v4"]`, dispatching the Schur and front
-  kernels to pulp's V4. All 555 digests unchanged. Condensed 78484-bus refactor,
-  three interleaved pairs, median 468/450/403 ms -> 384/541/378, best run 387 ->
-  371 ms (4%). Dense phase 242 -> 223 ms in the quietest pair.
-- Not kept: arithmetic is under a fifth of a refactorization now, so 4% was all
-  it gave, for a public feature that needs Rust 1.89 (MSRV is 1.85) and its own
   CI job. The tile stayed 8x4, one 512-bit register per column; a larger tile was
   not tried.
 - pulp 0.22.2 panics in `V4::mask_between_m64s(8, 8)` ("index out of bounds: the
   len is 544 but the index is 544"). Do not ask it for an empty mask.
+
+## 2026-12-25: prefetching in every sparse solve, whatever its size (issue #271)
+
+- Without a size threshold, small factors got slower: 1.55x on MUONSINE_0027 (47 KB
+  of L), and 1.3-1.6x for nine right-hand sides on 5-point grids up to 97 MB in the
+  first set of runs. Replaced by a threshold of 16 MB of L.
+- Not better than the plain loops on fronts of a few entries: inlining a column-wise
+  loop, a const-generic sweep without the prefetch test, one pass less over
+  the nodes (all still 1.11-1.21x on CHWIRUT1_0000 and MUONSINE_0027). A row-wise loop
+  was.
+
+## 2026-12-25: matvec with the column sum in a register (issue #271)
+
+- `CscMatrix::symv` is 12% of a refined solve on the condensed AC-OPF KKT. Keeping
+  `y[j]` out of memory over a column left the bits alone and gained nothing:
+  refined 651 and 670 ms without, 647 and 657 ms with it. Reverted.
 
 ## Source Files
 ```
@@ -185,6 +185,7 @@ src/dense/mod.rs
 src/dense/rook.rs
 src/dense/schur_kernel.rs
 src/dense/solve.rs
+src/dense/solve_kernel.rs
 src/env.rs
 src/error.rs
 src/inertia.rs
@@ -214,6 +215,7 @@ src/numeric/contrib.rs
 src/numeric/factorize.rs
 src/numeric/memory_model.rs
 src/numeric/mod.rs
+src/numeric/prefetch.rs
 src/numeric/reanalysis.rs
 src/numeric/solve.rs
 src/numeric/solver.rs
@@ -293,6 +295,7 @@ tests/issue262_nonfinite_factor_solve.rs
 tests/issue262_overflow_regressions.rs
 tests/issue262_scaled_matrix_finite.rs
 tests/issue266_zero_fill_merge.rs
+tests/issue267_block_row_lists.rs
 tests/issue268_retained_memory.rs
 tests/issue271_front_fast_paths.rs
 tests/issue52_stats.rs
@@ -345,8 +348,5 @@ tests/n3_parallel_profiler.rs
 tests/n4_mc64_retry_latch.rs
 tests/parallel_parity.rs
 tests/parity.rs
-tests/pivot_rejection.rs
-tests/pounce710_refine_cap_nrhs2.rs
-tests/pounce_interface.rs
 
-(truncated from 369 lines to 350 line budget)
+(truncated from 372 lines to 350 line budget)

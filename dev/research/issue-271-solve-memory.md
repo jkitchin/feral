@@ -1,6 +1,6 @@
 # Where a sparse solve spends its time (issue #271)
 
-Session 2026-12-25-02. Matrix: the condensed 78,484-bus AC-OPF KKT of
+Session 2026-12-25-03. Matrix: the condensed 78,484-bus AC-OPF KKT of
 `issue-271-condensed-acopf-spd.md`: n = 674,574, 81,321 fronts, 171 MB of stored
 L, 1.66M front rows. One thread, Xeon 2.3 GHz (2 MB L2 per core), 4 vCPU VM with
 drifting speed.

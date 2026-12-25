@@ -1,6 +1,6 @@
 # Issue #271: where a condensed AC-OPF refactorization spends its time
 
-Session 2026-12-25-01. The issue reports a 2x gap to CHOLMOD on an SPD
+Session 2026-12-25-02. The issue reports a 2x gap to CHOLMOD on an SPD
 matrix (n = 674k, 81,653 fronts) that was dumped and not attached.
 
 ## Reproducing without the dump
@@ -149,7 +149,7 @@ narrow fronts 30, extend-add 30, L copy 26, contribution copy 21, scatter 19,
 value permutation about 15 and the tolerance norm. No single item stands out.
 The solve was not touched (FERAL 95-105 ms, CHOLMOD 68-72).
 
-## AVX-512, second look (session 2026-12-25-02)
+## AVX-512, second look (session 2026-12-25-03)
 
 The first prototype kept the 8x4 tile. With 8 lanes that is one vector per column:
 four additions in flight, at a latency of 4 cycles and one addition per cycle,

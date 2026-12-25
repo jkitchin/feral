@@ -1,49 +1,106 @@
-* 16:46 :perf:issue271:solve:finding:
-The solve on the condensed AC-OPF matrix is bound by memory latency. Reading the
-171 MB of L once takes 24-31 ms of a 45-60 ms sweep. L is one allocation per front
-(2.1 KB on average), and the backward sweep visits them in descending order, which
-defeats the hardware prefetcher. In a prototype, prefetching the fronts ahead takes
-forward 46 -> 27 and backward 58 -> 33 ms. Vectorized backward sums add nothing on top
-(40-41 ms either way), so the summation order stays and solution bits with it.
-Copying L into one block helped less (30-33 / 45-48 ms) and costs 90 ms per factor.
+#+TITLE: Session 2026-12-25-02
+#+DATE: 2026-12-25
 
-* 17:14 :perf:issue271:solve:finding:
-Prefetching always on made small matrices slower: up to 1.55x over 69 in-repo
-matrices (MUONSINE_0027), and nine right-hand sides 1.3-1.6x on 5-point grids of any
-size. Now it needs 16 MB of L. What was left (11-20% on matrices of tiny fronts) was the
-new forward kernel; inlining a column loop, a const-generic sweep without the prefetch
-branch and a single workspace pass did not fix it. A row-by-row loop below 32 entries did.
-Result over the 69 matrices: single geomean 0.910, worst 1.041 (a 6x6, 0.15 us), nine
-right-hand sides 0.974, worst 1.073. Condensed AC-OPF, best of 7 in two rounds, before ->
-after: single 88-103 -> 61-62 ms, contribution-block 92-107 -> 76-79, parallel 55-59 ->
-51-52, refined 690-816 -> 570-599, 3 rhs 183-216 -> 158-159, 9 rhs 251-302 -> 241-246.
-CHOLMOD 65. All 138 solution digests unchanged.
+* 15:28 :perf:issue271:reproduction:
+Rebuilt the condensed AC-OPF KKT of #271 from the public PGLib case
+(=bench_271_condensed_acopf=): 81,321 supernodes, sum (r-j)^2 1.260G, against
+81,653 and 1.29G in the issue. FERAL refactor median 550-622 ms, CHOLMOD 5.2.0
+392-481 ms, one thread, noisy VM. The gap here is 1.2-1.5x, not the issue's 2x.
+Phases: trailing update 222 ms, scalar loops of small fronts ~100, panel 72,
+extend-add 50, L extraction 37. See
+[[file:../research/issue-271-condensed-acopf-spd.md]].
 
-* 17:14 :perf:issue271:solve:failed:
-Kept y[j] in a register over a column in CscMatrix::symv (12% of a refined solve). Bits
-unchanged, but no gain: refined 651/670 ms without, 647/657 with. The matvec waits for
-memory too. Reverted.
+* 15:28 :perf:issue271:oracle:
+Digests of every L and D bit recorded with the unmodified solver before any
+change: 69 in-repo matrices x 5 option sets, cold and warm (345 lines, plus 3
+for LU bases it cannot read), the
+condensed 78484-bus matrix (5e779936f504ead2), and the uncondensed KKTs of
+case1354 (d6f49ab90fd83aa0) and case9241 (7cc9244a925dd7b4).
 
-* 17:30 :msrv:issue271:decision:
-MSRV raised to 1.89 on the user's word. `cargo +1.89 check --workspace --all-targets
---locked` passes, and so does the python crate. Clippy reported 41 newly allowed
-rewrites (26 let chains, 9 is_multiple_of, 6 as_chunks); applied with --fix and read
-through. 555 factor digests unchanged.
+* 15:30 :perf:issue271:parity:finding:
+New parity tests (=tests/issue271_front_fast_paths.rs=) run on the unmodified
+solver show two old differences between =factor_frontal= and the blocked kernel.
+(a) An all-zero last pivot column: 25x13, column 12, scalar nelim 12 (delayed),
+blocked nelim 13 (counted in place). (b) With -0.0 entries the panel skips zero
+multipliers and the scalar loop does not, so the sign of some zeros in L
+differs. Neither is changed here: the target is output identical to c03ec8e. The
+tests leave out those two cases and say so.
 
-* 17:47 :perf:issue271:avx512:simd:finding:
-AVX-512 needs more vectors in flight than the 8x4 tile has. With 24-row tiles and eight
-vectors at a time in the panel, dense fronts take 0.66-0.75 of the AVX2 time from 300
-rows on (0.85-1.03 with the 8-row tile of the first prototype). Tiny fronts were 7-11%
-slower, so it starts at 64 rows; below that times are unchanged (8x3 0.268 us, 24x13
-1.04 us both ways). Separate processes could not resolve the condensed KKT (medians
-303-527 against 331-407 ms), alternating in one process could: 0.950 (58 pairs), and
-0.922 on the uncondensed KKT (20 pairs). 555 factor digests unchanged.
+* 15:33 :perf:issue271:finding:
+Bunch-Kaufman leaves the diagonal on this positive definite matrix. Of 58,802
+panels per refactor, 32,881 end early because =|d| >= 0.64 * max= fails; 25,019
+of those hand the column to the scalar step and 7,760 take a swap. Each such
+pivot paid its own rank-1 pass over the trailing block. That also explains the
+issue's "sqd_mode was level": it skips the search but ran an unblocked loop.
 
-* 17:54 :bug:issue271:simd:finding:
-The debug suite failed once with the 24-row tile: issue268_retained_memory,
-"attempt to subtract with overflow" in front_kernel.rs. The test for a packed tile
-computed nrow - (t + 1) * R, which is negative for a top tile that would start above row
-0. Release builds wrapped, the comparison was false, and the tile was read in place, as
-intended, so no result was wrong. 7df9a87 has it too, for a front of 831 rows and 5
-pivots, say; shown with a probe test on that code. Fixed by adding instead of
-subtracting. Both shapes are in the unit test, which failed before the fix.
+* 15:39 :perf:issue271:kernel:
+=src/dense/front_kernel.rs=: =panel_run= (plain 1x1 pivots, one dispatch, all
+earlier pivots applied to a column in one visit) and =trailing_update= (8x4
+tiles, read in place below 4096 pivot entries, packed above). Fronts with fewer
+than 8 pivots use them too. Condensed 78484-bus refactor, interleaved, median /
+min: 706/621, 642/586, 538/526 -> 547/379, 463/426, 380/372 ms. All 348 digests,
+the 78484 one and both indefinite KKTs unchanged.
+
+* 15:42 :perf:issue271:assembly:
+Child rows mapped once per block instead of once per entry (in the block's own
+index buffer, no new memory): extend-add 45.9-62.0 -> 32.1-37.1 ms. The norm
+summed =row_sum[j]= through memory, one store-to-load wait per entry; it is now
+a local, same order of additions.
+
+* 15:47 :perf:issue271:pending:
+A 1x1 pivot taken by the scalar step (a swap, for example) is now the first
+pivot of the next panel instead of paying its own rank-1 pass. Dense time
+240 -> 222 ms and 328 -> 302 ms in two interleaved pairs. The panel skips zero
+multipliers and the scalar step does not, so that pivot keeps its zeros
+(=keep_zeros=). New test with a digest recorded from an unmodified worktree
+(48ecff9516bd8ff4) for the inputs where the scalar kernel is no oracle.
+
+* 15:53 :perf:issue271:sqd:
+=sqd_mode= runs in blocks on the same kernels: min 510 -> 275-300 ms, digest
+acf47671c10e6511 unchanged. My first digest comparison for it was vacuous: the
+=digests= mode ignored =B271_SQD=, so it compared the default mode twice.
+Three SQD option sets added (raw, diagonally dominant, dominant with FMA) and
+the baseline recorded again from the unmodified worktree: 555 lines, 207 of
+them SQD, identical, including the column and pivot of contract violations.
+
+* 15:58 :perf:issue271:avx512:rejected:
+Prototype: cargo feature turning on pulp's =x86-v4= and dispatching to it. Same
+bits. Refactor median 468/450/403 -> 384/541/378 ms, best run 387 -> 371 ms
+(4%). Not kept, see tried-and-rejected. pulp 0.22.2 panics in
+=mask_between_m64s(8, 8)= with AVX-512 (table index 544 of 544); the kernel no
+longer asks for an empty mask.
+
+* 16:07 :issue271:parallel:race:
+One digest line differed once: the =SqdContractViolated= pivot on
+nuffield2_trap printed =0.0= instead of =-0.0=. Not from this change. The
+matrix stores 13,202 diagonal entries as -0.0 and 5,043 as 0.0, and the parallel
+driver reports the front that fails first. The unmodified solver does it too, 9
+of 48 at =RAYON_NUM_THREADS=32=. The SQD digest sets now run sequentially.
+
+* 16:12 :issue271:regression:block_size:
+Found on review: =block_size > 128= with a front that fits in one panel hit the
+new kernel's assertion; the old code handled it. The run kernel is now skipped
+for such panels, and
+=a_block_size_above_the_kernel_limit_still_works= failed before the fix.
+=tests/env_knob_scan.rs= also caught the benchmark parsing =B271_NEMIN= itself.
+
+* 16:16 :perf:issue271:packing:
+Packing threshold measured on single fronts, best times. 1024x1024: 15.8 ms at
+4096, 19.4 never, 16.2 always. 24x13: 0.9 us at 4096 and never, 1.0-1.2 always.
+Kept at 4096. Against the unmodified kernel: 24x13 1.9 -> 0.9 us, 90x18 16.7 ->
+7.4, 1024x1024 43.9 -> 15.8 ms.
+
+* 16:21 :issue271:portability:
+=cargo +1.85 check --workspace --all-targets --locked= passes. Parity, golden,
+blocked and SQD tests also pass on aarch64 (NEON) under qemu: 44 passed.
+
+* 16:27 :perf:issue271:final:
+Final code, two interleaved rounds of 9 refactors, median / min in ms. Before
+827/818 and 558/521, after 374/335 and 338/332. =sqd_mode= before 645/535 and
+500/470, after 404/401 and 343/302. CHOLMOD 362/360 and 370/366. Full suite: 1175
+passed, 0 failed, 23 ignored.
+
+* 16:34 :issue271:commits:
+Committed in four source steps. The two intermediate trees were built and tested in
+worktrees: 1175 passed, 0 failed each. Session bench: 2 matrices, inertia 2/2,
+residual 2/2.
