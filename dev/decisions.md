@@ -8752,3 +8752,15 @@ in the two entries above means dev/journal/2026-12-20-03.org.
 - The memory model drops the lists and counts the position scratch.
 - No child-to-parent maps in the analysis: measured, not faster
   (`dev/research/issue-267-extend-add.md`).
+
+## 2026-12-25: the parallel memory bound counts pack buffers (#249, PR #272 review)
+
+- `running_bytes` charges each task the dense kernel's scratch, and
+  `peak_bytes_parallel` adds one set of pack buffers per worker when the largest
+  front is wide enough for its trailing update to be split across the pool.
+- The kernel's pooled buffers grow to the size asked for, not by `Vec` doubling.
+  The model already charged that size, so `peak_bytes` stays the same and becomes
+  a bound on fronts that grow by a few rows.
+- Consequence: a parallel `Solver` just inside its `max_factor_bytes` budget may
+  now run the sequential driver.
+- Extends the 2026-11-24 entry on #249.

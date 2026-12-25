@@ -38,3 +38,21 @@ The 15:12 timings were too optimistic. With 40 pairs case300 went from 0.974 to
 0.971-0.981 sequential and 0.985-0.994 with 4 threads. Instructions per factor:
 0.991 (case300), 0.988 (case2869pegase), 0.968 (lattice). The VM runs at two clock
 speeds about 25% apart, so 4 to 8 pairs are not enough here.
+
+* 17:15 :issue249:memory:review:
+Asked to fix the parallel memory estimate (PR #272 review, item 5). First 300 or so
+probe cases showed no peak above =peak_bytes_parallel=, but the margin of one wide
+front fell from 824 to 315 kB between 1 and 40 threads. With an allocator that
+sleeps 2 ms after large allocations, 40 threads measured 11.84 MB against 10.50
+predicted (0.887). Cause: pack buffers of split trailing updates, not the term the
+review named. That term is also short on its own (one worker 2.17 MB, charged 1.60).
+
+* 17:20 :issue249:memory:growth:
+Dense fronts of 600, 608, 616 rows: sequential peak 1.0% above =peak_bytes=. The
+pooled pack buffers had doubled (1.74 of 64 * nrow each). Charging the doubling
+broke the cap in =issue204_work_estimate.rs=; growing the buffers exactly fixed it
+with =peak_bytes= unchanged.
+
+* 17:28 :issue249:tests:benchmark:
+Each of the three changes, reverted alone, fails a test. 168 probe cases, lowest
+ratio 1.003. 67 of 67 factors bit-identical, factor time 0.996 to 1.000.

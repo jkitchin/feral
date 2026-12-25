@@ -1,6 +1,6 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-25T16:35:18Z
+Generated: 2026-12-25T17:36:39Z
 
 ## Latest Session
 File: dev/sessions/2026-12-25-01.md
@@ -24,8 +24,13 @@ Measure and fix the two per-front costs in #267.
 - 67 of 67 factors bit-identical to c03ec8e, 18 of them with delayed pivots.
 - PR #272 review: a child row missing from its parent is now an `InvalidInput`
   error (it panicked in the first version; the old code dropped the entry).
-- `cargo test --workspace --release`: 1470 passed, 0 failed (1467 on the base
-  commit). `cargo test` (debug): 1170 passed, 0 failed.
+- `peak_bytes_parallel` fell below the measured peak, by up to 13% with 40
+  threads on one wide front, and `peak_bytes` by up to 1.3% on fronts growing by
+  a few rows. Both came from the dense kernel's pack buffers. Fixed; the parallel
+  figure rises 0.3-0.7% at 4 threads on the grid KKTs, 3.3% on the lattice
+  (`dev/research/issue-249-memory-gap.md`, addendum 2026-12-25).
+- `cargo test --workspace --release`: 1471 passed, 0 failed (1467 on the base
+  commit). `cargo test` (debug): 1171 passed, 0 failed.
 - New: `scripts/gen_opf_kkt.py`, `diag_extend_add` in feral-diagnostics.
 
 ## Benchmark Results
@@ -37,29 +42,28 @@ Not comparable with earlier sessions.
 
 ## Decisions Made
 - Contribution blocks carry delayed columns only (dev/decisions.md).
+- The parallel memory bound counts pack buffers, and pooled kernel buffers grow
+  exactly (dev/decisions.md).
 
 ## Abandoned Approaches
 - Child-to-parent positions stored in the analysis: not faster
   (dev/tried-and-rejected.md).
+- Charging pack buffers at twice their size: broke an existing cap and loosened
+  `peak_bytes` everywhere (dev/tried-and-rejected.md).
 
 ## Next Session Should
 - Time this on real POUNCE dumps; the KKTs here have real grids but made-up
   values.
 - Run the full corpus bench before a release.
-- `parallel_model` counts no dense-kernel scratch per worker
-  (`kernel_scratch_bytes`), only the frontal pool at twice its largest front.
-  Predates this change; check whether `peak_bytes_parallel` can fall short.
-- Still open from the last session: whether to model delayed pivots in
-  `peak_bytes`.
 ```
 
 ## Git Status
 ```
+8b83d4d docs: correct the #267 timings
+24b68fb fix(assembly): report a child row the parent lacks (#267 review)
 9026b14 docs: research note, decision, journal and checkpoint for #267
 cd4ce27 tools: extend-add probe and AC-OPF KKT generator (#267)
 7a8da62 perf(assembly): contribution blocks carry no row list (#267)
-c03ec8e Merge pull request #270 from jkitchin/claude/adoring-fermat-ryutj6
-d434de8 docs: decision, journal and checkpoint for repeat peak_bytes (#268)
 ```
 
 ## Test Status
@@ -78,11 +82,11 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
+test symbolic::tests::autorace_shared_mc64_selection_matches_independent_arms ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
-test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 527 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.29s
+test result: ok. 528 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.69s
 
 ```
 
@@ -97,18 +101,6 @@ Not comparable with earlier sessions.
 ```
 
 ## Recent Decisions
-- Extends the 2026-11-24 entry on #249.
-
-## 2026-12-24: `peak_bytes` also covers repeat calls (#268 review)
-
-- Adds `repeat_peak_bytes` to the maximum. Supersedes the "refactorization can
-  exceed `peak_bytes`" limit in the previous entry.
-- A repeat call reuses the previous factor's buffers node by node (#153), so the
-  stored factor is live throughout. Its peak is either the numeric walk over the
-  full factor, or the second call's triplet permute: the first call does not
-  build the permute cache (N7), so the second one permutes from scratch.
-- Consequence, accepted by the maintainer: `max_factor_bytes` is stricter for
-  callers that factor once.
 - Remaining limits: delayed pivots (a KKT with about 1,000 delays ran 9% over),
   the MC64 retry on singular input (two factors live), and a pattern change,
   which keeps the old pattern's workspace buffers.
@@ -128,17 +120,19 @@ Not comparable with earlier sessions.
 - No child-to-parent maps in the analysis: measured, not faster
   (`dev/research/issue-267-extend-add.md`).
 
+## 2026-12-25: the parallel memory bound counts pack buffers (#249, PR #272 review)
+
+- `running_bytes` charges each task the dense kernel's scratch, and
+  `peak_bytes_parallel` adds one set of pack buffers per worker when the largest
+  front is wide enough for its trailing update to be split across the pool.
+- The kernel's pooled buffers grow to the size asked for, not by `Vec` doubling.
+  The model already charged that size, so `peak_bytes` stays the same and becomes
+  a bound on fronts that grow by a few rows.
+- Consequence: a parallel `Solver` just inside its `max_factor_bytes` budget may
+  now run the sequential driver.
+- Extends the 2026-11-24 entry on #249.
+
 ## Recent Tried-and-Rejected
-  remaining column with max > ztol) with partial pivoting by rows.
-  QPLIB_1157 (kernel 611, dense from step ~420) fill 40,224 -> 52,630
-  (+31%) switching at density 0.3, 44,702 (+11%) at 0.5, 41,722 (+3.7%)
-  at 0.7; in-place time 4.45 -> 3.19-3.79 ms. Every solve walks the
-  fill, so +11% to +31% was not acceptable. Replaced by taking the
-  remaining column with the fewest live entries (counts kept in the
-  update pass): 41,725 (+3.7%) at 0.5 with the same time gain.
-
-## 2026-12-25: child-to-parent positions stored in the analysis (issue #267)
-
 - Stored each block row's position in the parent's static layout
   (`Vec<u32>`, 4 bytes per block row) and let extend-add read it directly when
   neither the child nor its siblings delayed a pivot. Factors bit-identical.
@@ -149,6 +143,16 @@ Not comparable with earlier sessions.
   before, so the lookups are cached, and OPF blocks have 4-5 rows.
 - Would need `row_map` gone altogether (a stored position per matrix entry
   too) to save anything. Not tried.
+
+## 2026-12-25: charging pack buffers at twice their size (issue #249)
+
+- First fix for buffers that `Vec` growth had doubled: charge
+  `2 * (3 * 64 + 1) * nrow` values in `kernel_scratch_bytes`. It bounded the
+  measured peak, but failed `peak_bytes_is_the_largest_of_its_documented_stages`
+  (`tests/issue204_work_estimate.rs`: numeric peak 429044 over its cap), and
+  passing it would have meant raising that cap.
+- Also raised `peak_bytes` on every matrix for a case few hit (11.00 MB against
+  10.18 on the one-wide-front test). Replaced by growing the buffers exactly.
 
 ## Source Files
 ```
@@ -344,7 +348,5 @@ tests/stress_tests.rs
 tests/symbolic_profiler.rs
 tests/task_plan_parity.rs
 tests/threshold_consistency.rs
-tests/tiny_fast_path.rs
-tests/wide_star/mod.rs
-tests/wide_tree_memory.rs
-```
+
+(truncated from 354 lines to 350 line budget)

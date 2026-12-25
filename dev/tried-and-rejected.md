@@ -6527,3 +6527,13 @@ gate it on a golden pivot test, not on fill.
   before, so the lookups are cached, and OPF blocks have 4-5 rows.
 - Would need `row_map` gone altogether (a stored position per matrix entry
   too) to save anything. Not tried.
+
+## 2026-12-25: charging pack buffers at twice their size (issue #249)
+
+- First fix for buffers that `Vec` growth had doubled: charge
+  `2 * (3 * 64 + 1) * nrow` values in `kernel_scratch_bytes`. It bounded the
+  measured peak, but failed `peak_bytes_is_the_largest_of_its_documented_stages`
+  (`tests/issue204_work_estimate.rs`: numeric peak 429044 over its cap), and
+  passing it would have meant raising that cap.
+- Also raised `peak_bytes` on every matrix for a case few hit (11.00 MB against
+  10.18 on the one-wide-front test). Replaced by growing the buffers exactly.
