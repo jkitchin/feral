@@ -1686,6 +1686,9 @@ pub struct FactorWorkspace {
     /// entries are maintained in the all-`usize::MAX` state outside
     /// the per-supernode critical section.
     row_map: Vec<usize>,
+    /// Scratch for `assemble_children`: where each row of the child block
+    /// being assembled lands in the front (issue #267).
+    positions: Vec<u32>,
     /// Pooled storage for the per-supernode frontal
     /// `SymmetricMatrix::data` buffer. Length resized per supernode
     /// to `nrow * nrow`; the allocation is reused across supernodes
@@ -2734,6 +2737,7 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
                             params,
                             ws,
                             &mut contrib_blocks,
+                            full_pattern.is_some(),
                             recycled,
                         ) {
                             Ok(node) => node,
@@ -3149,7 +3153,14 @@ fn factor_one_supernode<L: BlockLayout>(
                 }
                 frontal
             };
-            assemble_children(snode, contrib_blocks, acc.absorbed, ws, &mut frontal);
+            assemble_children(
+                snode,
+                symbolic,
+                contrib_blocks,
+                acc.absorbed,
+                ws,
+                &mut frontal,
+            );
             frontal
         }
         None => {
@@ -3179,7 +3190,7 @@ fn factor_one_supernode<L: BlockLayout>(
                 }
             }
             phase_timing::stop(&phase_timing::SCATTER_NS, _pt_sc);
-            assemble_children(snode, contrib_blocks, 0, ws, &mut frontal);
+            assemble_children(snode, symbolic, contrib_blocks, 0, ws, &mut frontal);
             frontal
         }
     };
@@ -3313,8 +3324,13 @@ fn factor_one_supernode<L: BlockLayout>(
     // `frontal_factors.contrib` in the saved `NodeFactors` is empty —
     // production solve paths only read `l`, `d_diag`, `d_subdiag`,
     // `perm`, `perm_inv` from `frontal_factors`.
-    contrib_blocks[snode_idx] =
-        ContribBlock::from_factor(&mut ff, &row_indices, sub_sym_area, chain_excess)?;
+    contrib_blocks[snode_idx] = ContribBlock::from_factor(
+        &mut ff,
+        &row_indices,
+        full_pattern.is_some(),
+        sub_sym_area,
+        chain_excess,
+    )?;
 
     // Restore the `row_map` invariant.
     for &global in &row_indices {
@@ -3336,7 +3352,9 @@ fn factor_one_supernode<L: BlockLayout>(
 }
 
 /// Step 2 of a front's assembly: extend-add the children's blocks still
-/// in `contrib_blocks`, in children order, through `ws.row_map`. The
+/// in `contrib_blocks`, in children order. Each child's rows go through
+/// `ws.row_map` once, into `ws.positions` (issue #267; positions stored
+/// with the analysis were no faster, `dev/tried-and-rejected.md`). The
 /// first `absorbed` children went into an accumulator (`Accumulator::
 /// absorbed`; 0 without one): what they left is a remainder, of which
 /// only the delayed columns are added. Every later child's block is
@@ -3351,6 +3369,7 @@ fn factor_one_supernode<L: BlockLayout>(
 /// capacity alive.
 fn assemble_children<L: BlockLayout>(
     snode: &Supernode,
+    symbolic: &SymbolicFactorization,
     contrib_blocks: &mut [Option<ContribBlock<L>>],
     absorbed: usize,
     ws: &mut FactorWorkspace,
@@ -3366,10 +3385,15 @@ fn assemble_children<L: BlockLayout>(
                 contrib.n_delayed
             };
             let row_map = &ws.row_map;
+            contrib.positions(
+                symbolic.static_trailing_rows(child_idx),
+                |r| row_map[r],
+                &mut ws.positions,
+            );
             extend_add(
                 &contrib,
-                cols,
-                |i| row_map[contrib.row_indices[i] as usize],
+                0..cols,
+                &ws.positions,
                 &mut frontal.data,
                 frontal.n,
             );
@@ -3394,6 +3418,9 @@ fn assemble_children<L: BlockLayout>(
 ///   `build_row_indices` call and its `build_delayed`/`build_seen`
 ///   scratch churn on every leaf.
 ///
+/// `store_trailing_rows`: the parent has no static rows to read, so the block keeps
+/// its trailing rows ([`ContribBlock::from_factor`]).
+///
 /// All other semantics — scaling, `factor_frontal_blocked`, contribution
 /// block deposit, `row_map` write/restore — match the generic path
 /// byte-for-byte, which is what the parity tests in
@@ -3409,6 +3436,7 @@ fn factor_one_small_leaf(
     params: &NumericParams,
     ws: &mut FactorWorkspace,
     contrib_blocks: &mut [Option<ContribBlock<Packed>>],
+    store_trailing_rows: bool,
     recycled: Option<RecycledNode>,
 ) -> Result<NodeFactors, FeralError> {
     let snode = &symbolic.supernodes[snode_idx];
@@ -3520,8 +3548,13 @@ fn factor_one_small_leaf(
     // W-3b: move `ff.contrib` rather than clone (see internal variant
     // for the full contract). Leaf: no children, no delays in, so no
     // chain excess.
-    contrib_blocks[snode_idx] =
-        ContribBlock::from_factor(&mut ff, &row_indices, own_ncol * nrow, 0)?;
+    contrib_blocks[snode_idx] = ContribBlock::from_factor(
+        &mut ff,
+        &row_indices,
+        store_trailing_rows,
+        own_ncol * nrow,
+        0,
+    )?;
 
     for &global in &row_indices {
         ws.row_map[global as usize] = usize::MAX;
@@ -5085,7 +5118,8 @@ fn build_permute_value_map(
 /// The first two regions together form the fully-summed block that
 /// `factor_frontal` is allowed to pivot over. Delayed column global
 /// indices come from each child's `ContribBlock.row_indices[..n_delayed]`
-/// in child-iteration order; duplicates across children cannot arise
+/// in child-iteration order (this path's blocks store their trailing rows
+/// after them); duplicates across children cannot arise
 /// because each matrix column belongs to exactly one supernode.
 /// Trailing rows are deduplicated against the fully-summed set so a
 /// delayed column that also shows up as a pattern row of a parent

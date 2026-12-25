@@ -536,6 +536,16 @@ impl SymbolicFactorization {
         }
     }
 
+    /// The trailing part of [`Self::static_rows`]: the rows supernode `i`
+    /// passes up in its contribution block, ascending. Empty if the
+    /// analysis has no static rows.
+    #[inline]
+    pub(crate) fn static_trailing_rows(&self, i: usize) -> &[usize] {
+        self.static_rows(i)
+            .get(self.supernodes[i].ncol()..)
+            .unwrap_or(&[])
+    }
+
     /// The accumulators `EarlyAssembly::WideParents` opens: `(parent, child
     /// position)` pairs ascending by parent, as [`Self::accumulator_plan`]
     /// yields them with `accumulate_from`. Each factorization that asks
@@ -987,7 +997,7 @@ pub struct WorkEstimate {
     /// analysis and workspace: a postorder walk adding each node's stored
     /// factor ([`Self::factor_stored_bytes`] +
     /// [`Self::factor_index_bytes`]), its contribution block (packed
-    /// lower triangle plus row indices, as every driver holds it) and the
+    /// lower triangle, as every driver holds it) and the
     /// frontal pool, freeing blocks as their parents assemble them, and
     /// keeping the largest total.
     pub numeric_peak_bytes: usize,

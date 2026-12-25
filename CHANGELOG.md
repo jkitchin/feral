@@ -4,6 +4,19 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed - cheaper assembly of contribution blocks (#267)
+
+- A contribution block no longer allocates a list of its rows. They are the
+  trailing rows the analysis already stores; a block keeps only the columns it
+  delayed.
+- Extend-add maps a child's rows into the parent once per child, not once per
+  entry, and adds the trailing columns without a row test or a swap.
+
+A warm `Solver::factor` takes 2-5% less time sequentially and 0-3% less on 4
+threads, on AC-OPF KKTs built from MATPOWER grids and on a 2D lattice. Factors
+are bit-identical. `WorkEstimate::numeric_peak_bytes` and the peaks built on it
+drop by the size of the lists.
+
 ### Changed - less memory held between factorizations (#268)
 
 - `Solver` and its permute cache each kept a copy of the input pattern
