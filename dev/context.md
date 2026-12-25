@@ -1,6 +1,6 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-25T18:24:56Z
+Generated: 2026-12-25T18:54:35Z
 
 ## Latest Session
 File: dev/sessions/2026-12-25-03.md
@@ -25,9 +25,14 @@ asked.
   [PR 273](https://github.com/jkitchin/feral/pull/273). Its CI passes.
 - Bits unchanged: 555 factor digests and 138 solution digests over the in-repo
   matrices.
-- Debug suite: 1183 passed, 0 failed, 23 ignored. `cargo +1.89 check --workspace
+- Debug suite: 1184 passed, 0 failed, 23 ignored. `cargo +1.89 check --workspace
   --all-targets --locked` passes. Kernel, assembly, parity and solve
   tests pass on emulated aarch64 (217 tests).
+
+- PR 273 review: processes that stay slow occur on main as well (5 of 28, against
+  7 of 28 on the branch) and look like load on the host. A test now holds
+  `plain_1x1_test` to the rules of `try_reject_1x1_frontal`; the front-kernel test
+  fills the strict upper triangle with NaN; an `unreachable!` became an error.
 
 ## Benchmark Results
 Worse than before: on matrices of a few unknowns a solve can take up to 4%
@@ -50,20 +55,15 @@ VM is noisy.
 ```
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
 container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16. No
-oracle timings, so no comparison with earlier sessions.
-```
-
-## Decisions Made
-- MSRV 1.89; prefetch threshold; AVX-512 from 64 rows (dev/decisions.md).
 ```
 
 ## Git Status
 ```
+816648b test(dense): hold the plain-pivot test to try_reject_1x1_frontal (#271)
+a8a931e docs: checkpoint for the #271 solve work and the AVX-512 check
 fff92b8 Merge main into the #271 branch
 7aa254e Merge pull request #272 from jkitchin/claude/nifty-bohr-um78xl
 e860856 perf(dense): AVX-512 and taller tiles in the front kernels (#271)
-89cb402 docs: record the parallel memory bound fix (#249)
-f6f65fb fix(memory): count the kernel's pack buffers in the parallel bound (#249)
 ```
 
 ## Test Status
@@ -86,7 +86,7 @@ test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 533 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 6.65s
+test result: ok. 534 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 5.77s
 
 ```
 

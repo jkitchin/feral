@@ -180,6 +180,17 @@ instead of 290-365). First samples pointed at AVX-512: 8 of 21 processes against
 0 of 21 with AVX2. Strictly alternating processes did not: 3 of 22 with
 AVX-512, 8 of 22 with AVX2 (11 and 8 of 43 in all). Core clock (a chain of
 dependent multiplications between refactorizations) and memory bandwidth are the
-same in slow and fast processes, and no huge pages are in use. The cause was not
-found; it is not the vector width. Median of the best runs of 14 processes each:
-314 ms with AVX-512, 328 with AVX2.
+same in slow and fast processes, and no huge pages are in use. It is not the
+vector width. Median of the best runs of 14 processes each: 314 ms with AVX-512,
+328 with AVX2.
+
+It is not this change either (asked in the review of PR 273). Of 28 processes
+each, alternating, 5 were slow on main at 7aa254e and 7 on the branch. Best runs
+have a gap on both: 483-532 and 567-782 ms on main, 284-322 and 343-461 ms on the
+branch. The branch loses more in relative terms (five processes above 1.3 times
+the median, one on main), and its slowest are still faster than main's fastest.
+In a steadily slow process the block kernels take 1.4 times as long and the memory-bound
+copies 1.15 times. A register-only loop that keeps both vector units busy, timed
+between refactorizations, slows down in the same runs (correlation 0.6 on main,
+0.4 on the branch, 120 runs each). That points to load on the host's shared
+cores, but does not prove it.

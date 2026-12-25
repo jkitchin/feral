@@ -70,3 +70,25 @@ best ms: single 64-72 vs 91-112, contribution-block 83-90 vs 100-118, parallel 5
 60-66, refined 670-718 vs 782-882, 3 rhs 171-183 vs 195-229, 9 rhs 275-280 vs 275-310.
 Refactorization 313-355 vs 327-370. CHOLMOD: solve 74-93, refactorization 372-437.
 CI on fff92b8: all jobs passed.
+
+* 18:50 :review:perf:issue271:finding:
+Review of PR 273 asked whether main has processes that stay slow too. It does. Best
+refactorization of the condensed KKT, alternating processes: main (7aa254e) 483-532 ms and
+5 of 28 at 567-782; branch 284-322 and 7 of 28 at 343-461. Above 1.3 times the median: one
+on main, five on the branch. The first 16 pairs alone (1 slow
+on main, 5 on the branch) had suggested the branch. Twelve runs without address
+randomization were all fast, with the stack shifted in steps of 16 bytes, so it is not
+stack alignment. Phases in a steadily slow process: panel, schur and scalar tail 1.4 times, L
+and block extraction 1.15 times. A register-only FMA loop between refactorizations slows
+down with them (correlation 0.59 on main, 0.42 on the branch), so at least part of it comes
+from outside the program. The clock probe of the earlier entry could not show this: a chain
+of dependent multiplications measures latency, not throughput.
+
+* 18:50 :review:simd:issue271:
+Other points of the review. FMA without AVX2: pulp 0.22.2 then runs its scalar unit, not
+SSE (Arch::new tries V4, V3, scalar), and its mul_add is f64::mul_add or libm::fma, both
+fused; the unit test covers that unit. Interrupts: fronts of fewer than 8 columns did not
+poll before either. They ran in the unblocked kernel, which polls every 16 pivot steps, and
+take at most 14. plain_1x1_test and try_reject_1x1_frontal: new test on and next to every
+limit; it fails when a comparison in plain_1x1_test is loosened or null_pivot_tol is
+replaced by zero_tol.
