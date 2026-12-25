@@ -127,9 +127,12 @@ impl BlockLayout for Packed {
 #[derive(Debug)]
 pub(crate) struct ContribBlock<L: BlockLayout> {
     /// Global indices of the `n_delayed` delayed columns, so empty (no
-    /// allocation) for most blocks; followed by the trailing rows if the
-    /// block was built to carry them ([`Self::stores_trailing_rows`]).
+    /// allocation) for most blocks; followed by the trailing rows if
+    /// `stores_trailing_rows`.
     pub(crate) row_indices: Vec<u32>,
+    /// Whether `row_indices` holds the trailing rows as well, for a
+    /// factorization without static rows.
+    stores_trailing_rows: bool,
     /// The lower triangle in layout `L`. A remainder (a packed block
     /// whose non-delayed columns went into an accumulator) keeps only its
     /// first `n_delayed` columns.
@@ -184,6 +187,7 @@ impl<L: BlockLayout> ContribBlock<L> {
             .collect();
         Ok(Some(Self {
             row_indices,
+            stores_trailing_rows: store_trailing_rows,
             data: std::mem::take(&mut ff.contrib),
             dim,
             n_delayed: ff.n_delayed,
@@ -193,16 +197,15 @@ impl<L: BlockLayout> ContribBlock<L> {
         }))
     }
 
-    /// Whether `row_indices` holds the trailing rows as well.
-    #[inline]
-    fn stores_trailing_rows(&self) -> bool {
-        self.row_indices.len() == self.dim
-    }
-
     /// Where each of the block's rows lands in a parent, into `out`:
     /// `position_of(global row)`, delayed columns first. `static_trailing`
     /// is the trailing part of the child's static rows, read unless the
     /// block stores its own.
+    ///
+    /// A row the parent lacks (`usize::MAX`) narrows to `u32::MAX`, which is
+    /// no real position: positions stay below the matrix order, and that
+    /// fits a `u32` (`factorize::check_index_width`). Callers look for it
+    /// with [`require_rows`] before adding anything.
     #[inline]
     pub(crate) fn positions(
         &self,
@@ -216,7 +219,7 @@ impl<L: BlockLayout> ContribBlock<L> {
                 .iter()
                 .map(|&r| position_of(r as usize) as u32),
         );
-        if !self.stores_trailing_rows() {
+        if !self.stores_trailing_rows {
             out.extend(static_trailing.iter().map(|&r| position_of(r) as u32));
         }
     }
@@ -249,6 +252,20 @@ impl ContribBlock<Packed> {
             .truncate(packed_lower_len(self.dim, self.n_delayed));
         self.data.shrink_to_fit();
     }
+}
+
+/// An error if one of `positions` ([`ContribBlock::positions`]), those of
+/// rows of supernode `c`'s block, is missing from its parent `p`. A sound
+/// analysis never produces one; without the check [`extend_add`] would
+/// index out of bounds.
+#[inline]
+pub(crate) fn require_rows(positions: &[u32], c: usize, p: usize) -> Result<(), FeralError> {
+    if positions.contains(&u32::MAX) {
+        return Err(FeralError::InvalidInput(format!(
+            "assembly: a contribution row of supernode {c} is not a row of its parent {p}"
+        )));
+    }
+    Ok(())
 }
 
 /// Add columns `cols` of `block` into the lower triangle of the
@@ -532,11 +549,8 @@ fn absorb(
         |r| static_position(rows, sn.first_col, sn.ncol(), r).unwrap_or(usize::MAX),
         map,
     );
-    if map[block.n_delayed..].contains(&u32::MAX) {
-        return Err(FeralError::InvalidInput(format!(
-            "early assembly: a trailing row of supernode {c} is not a static row of its parent {p}"
-        )));
-    }
+    // Its delayed rows are not static rows of `p`; they stay behind.
+    require_rows(&map[block.n_delayed..], c, p)?;
     extend_add(
         &block,
         block.n_delayed..block.dim,
@@ -619,6 +633,7 @@ mod tests {
         let dim = rows.len();
         ContribBlock {
             row_indices: rows,
+            stores_trailing_rows: true,
             data: vec![value; packed_lower_len(dim, dim)],
             dim,
             n_delayed,
@@ -861,6 +876,7 @@ mod tests {
         let rows: Vec<u32> = (0..dim as u32).collect();
         let sq = ContribBlock::<Square> {
             row_indices: rows.clone(),
+            stores_trailing_rows: true,
             data: square,
             dim,
             n_delayed: 2,
@@ -901,6 +917,7 @@ mod tests {
         let full = packed(vec![3, 7, 9], 1, 1.0);
         let mut short = packed(vec![3, 7, 9], 1, 1.0);
         short.row_indices.truncate(1);
+        short.stores_trailing_rows = false;
         let mut out = vec![99; 5];
         for (block, rows) in [(&full, &trailing[..0]), (&short, &trailing[..])] {
             block.positions(rows, |r| r + 10, &mut out);

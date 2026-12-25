@@ -21,9 +21,12 @@
 
 use std::collections::BTreeSet;
 
-use feral::numeric::factorize::{factorize_multifrontal, NumericParams};
+use feral::numeric::factorize::{
+    factorize_multifrontal, factorize_multifrontal_parallel_with_workspace,
+    factorize_multifrontal_supernodal_with_workspace, FactorWorkspace, NumericParams,
+};
 use feral::symbolic::{symbolic_factorize, SupernodeParams, SymbolicFactorization};
-use feral::{BunchKaufmanParams, CscMatrix, ZeroPivotAction};
+use feral::{BunchKaufmanParams, CscMatrix, FeralError, ZeroPivotAction};
 
 fn ldlt_params() -> NumericParams {
     NumericParams::with_bk(BunchKaufmanParams {
@@ -328,4 +331,38 @@ fn static_matches_reference_kkt_saddle() {
 #[test]
 fn static_matches_reference_disjoint_tridiag() {
     assert_static_matches_reference(&disjoint_tridiag(24), "disjoint_tridiag_48");
+}
+
+/// Issue #267 review: a child row that its parent's front does not have is
+/// an error, not a panic and not a silently dropped contribution. A sound
+/// analysis cannot produce one, so this test damages the public row list.
+#[test]
+fn a_child_row_missing_from_the_parent_is_an_error() {
+    let m = poisson_2d_spd(30);
+    let mut sym = symbolic_factorize(&m, &SupernodeParams::default()).expect("symbolic");
+    // The first child with a row that can be swapped for a later one its
+    // parent lacks.
+    let (slot, row) = (0..sym.supernodes.len())
+        .flat_map(|p| sym.supernodes[p].children.iter().map(move |&c| (p, c)))
+        .find_map(|(p, c)| {
+            let (parent, child) = (sym.static_rows(p), sym.static_rows(c));
+            (child.len() > sym.supernodes[c].ncol()).then_some(())?;
+            let last = *child.last()?;
+            let row = (last + 1..sym.n).find(|r| !parent.contains(r))?;
+            Some((sym.static_row_offsets[c + 1] - 1, row))
+        })
+        .expect("a child whose last row can be damaged");
+    sym.static_row_flat[slot] = row;
+
+    let params = NumericParams::default();
+    let mut ws = FactorWorkspace::new();
+    let sequential = factorize_multifrontal_supernodal_with_workspace(&m, &sym, &params, &mut ws);
+    let parallel = factorize_multifrontal_parallel_with_workspace(&m, &sym, &params, &mut ws);
+    for (driver, result) in [("sequential", sequential), ("parallel", parallel)] {
+        assert!(
+            matches!(result, Err(FeralError::InvalidInput(_))),
+            "{driver}: {:?}",
+            result.map(|(_, inertia)| inertia)
+        );
+    }
 }

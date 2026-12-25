@@ -14,8 +14,10 @@ use feral::numeric::factorize::NumericParams;
 use feral::{CscMatrix, FactorStatus, Solver};
 
 struct Counting;
-/// Allocations of `u32` arrays: nothing else asks for 4-byte alignment in
-/// a numeric factorization's inner loop.
+/// Allocations with 4-byte alignment. Today only `u32` index arrays ask for
+/// it in a warm refactorization. The count cannot tell them from another
+/// 4-byte type: a per-front `Vec<f32>` or `Vec<(u32, u32)>` would fail this
+/// test too, without a row list being involved.
 static U32_ALLOCS: AtomicUsize = AtomicUsize::new(0);
 
 fn count(l: Layout) {

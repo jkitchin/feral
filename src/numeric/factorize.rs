@@ -7,7 +7,8 @@ use crate::dense::matrix::{grow_pooled_front, SymmetricMatrix};
 use crate::error::FeralError;
 use crate::inertia::Inertia;
 use crate::numeric::contrib::{
-    extend_add, Accumulator, Accumulators, AssemblyInputs, BlockLayout, ContribBlock, Packed,
+    extend_add, require_rows, Accumulator, Accumulators, AssemblyInputs, BlockLayout, ContribBlock,
+    Packed,
 };
 use crate::scaling::{
     check_scaled_matrix_finite, compute_scaling_dense_fast, compute_scaling_factors_checked,
@@ -3154,13 +3155,13 @@ fn factor_one_supernode<L: BlockLayout>(
                 frontal
             };
             assemble_children(
-                snode,
+                snode_idx,
                 symbolic,
                 contrib_blocks,
                 acc.absorbed,
                 ws,
                 &mut frontal,
-            );
+            )?;
             frontal
         }
         None => {
@@ -3190,7 +3191,7 @@ fn factor_one_supernode<L: BlockLayout>(
                 }
             }
             phase_timing::stop(&phase_timing::SCATTER_NS, _pt_sc);
-            assemble_children(snode, symbolic, contrib_blocks, 0, ws, &mut frontal);
+            assemble_children(snode_idx, symbolic, contrib_blocks, 0, ws, &mut frontal)?;
             frontal
         }
     };
@@ -3368,15 +3369,16 @@ fn factor_one_supernode<L: BlockLayout>(
 /// classic scheme would not, and the parent's own block would keep its
 /// capacity alive.
 fn assemble_children<L: BlockLayout>(
-    snode: &Supernode,
+    snode_idx: usize,
     symbolic: &SymbolicFactorization,
     contrib_blocks: &mut [Option<ContribBlock<L>>],
     absorbed: usize,
     ws: &mut FactorWorkspace,
     frontal: &mut SymmetricMatrix,
-) {
+) -> Result<(), FeralError> {
     let _pt_ea = phase_timing::start();
-    for (position, &child_idx) in snode.children.iter().enumerate() {
+    let children = &symbolic.supernodes[snode_idx].children;
+    for (position, &child_idx) in children.iter().enumerate() {
         if let Some(contrib) = contrib_blocks[child_idx].take() {
             let whole = position >= absorbed;
             let cols = if whole {
@@ -3390,6 +3392,7 @@ fn assemble_children<L: BlockLayout>(
                 |r| row_map[r],
                 &mut ws.positions,
             );
+            require_rows(&ws.positions, child_idx, snode_idx)?;
             extend_add(
                 &contrib,
                 0..cols,
@@ -3403,6 +3406,7 @@ fn assemble_children<L: BlockLayout>(
         }
     }
     phase_timing::stop(&phase_timing::EXTENDADD_NS, _pt_ea);
+    Ok(())
 }
 
 /// Factor a single true-leaf supernode that was pre-qualified for the
