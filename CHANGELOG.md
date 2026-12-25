@@ -7,7 +7,8 @@ All notable changes to FERAL will be documented in this file.
 ### Changed - MSRV 1.89 (#271)
 
 All crates now declare `rust-version = "1.89"` (was 1.85), the first version with
-stable AVX-512 intrinsics.
+stable AVX-512 intrinsics. Projects that depend on FERAL need Rust 1.89 or newer to
+build this version.
 
 ### Changed - AVX-512 in the front kernels (#271)
 

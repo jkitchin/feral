@@ -556,8 +556,8 @@ pub fn axpy2_minus_unroll4(dst: &mut [f64], src0: &[f64], alpha0: f64, src1: &[f
 // overhead is one relaxed atomic load + one branch (i.e. cheap
 // enough to keep the per-update dispatch model). When V3 is not
 // available (older x86_64 without AVX2/FMA) we fall back to
-// `pulp::Arch::new().dispatch(...)`, which selects the best Simd
-// flavor pulp can produce on the live machine (V2/SSE2/scalar).
+// `pulp::Arch::new().dispatch(...)`, which then runs pulp's scalar
+// unit (it does not consider SSE).
 //
 // On other architectures we go straight to `pulp::Arch::new().dispatch`
 // so the code path is universally available — only the wired-token

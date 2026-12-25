@@ -30,7 +30,9 @@ const NR: usize = 4;
 const WIDE_MIN_ROWS: usize = 64;
 
 /// Run a kernel on a front of `nrow` rows. Whether it fuses is up to the
-/// kernel; every vector unit chosen here can.
+/// kernel; every unit chosen here can. NEON, AVX2 and AVX-512 have the
+/// instructions, and an x86 CPU without AVX2 gets pulp's scalar unit (never
+/// SSE), whose `mul_add` is the fused one of the standard library or `libm`.
 #[inline(always)]
 fn dispatch<K: pulp::WithSimd>(nrow: usize, k: K) -> K::Output {
     if nrow >= WIDE_MIN_ROWS {
@@ -516,6 +518,7 @@ mod tests {
 
     #[derive(Clone, Copy, Debug)]
     enum Unit {
+        /// What x86 CPUs without AVX2 get.
         Scalar,
         Default,
         #[cfg(target_arch = "x86_64")]
@@ -545,6 +548,7 @@ mod tests {
         }
     }
 
+    /// The strict upper triangle is NaN: reading it as data would show.
     fn front(nrow: usize, seed: u64) -> Vec<f64> {
         let mut state = seed;
         let mut a: Vec<f64> = (0..nrow * nrow)
@@ -556,6 +560,7 @@ mod tests {
             })
             .collect();
         for j in 0..nrow {
+            a[j * nrow..j * nrow + j].fill(f64::NAN);
             a[j * nrow + j] += nrow as f64;
         }
         a

@@ -2302,7 +2302,11 @@ fn factor_frontal_in_place_with_scratch_impl(
                 &mut cached_maxfromm,
             )? {
                 PivotStepResult::Advanced(n) => k += n,
-                PivotStepResult::Pending => unreachable!("not asked to defer"),
+                PivotStepResult::Pending => {
+                    return Err(FeralError::InvalidInput(
+                        "internal error: a pivot step left its update pending unasked".to_string(),
+                    ));
+                }
                 PivotStepResult::Delayed => {
                     delay_swap_to_boundary(a, nrow, k, &mut ncol_eff, &mut perm);
                     // The column now at `k` changed; drop the stale
@@ -2729,7 +2733,9 @@ pub(crate) fn factor_frontal_blocked_with_layout(
             // from the kernels, and it is what makes one very wide cascade
             // front (issue #8) interruptible. Returning here drops the
             // scratch taken above, as the other early error returns do.
-            // Narrow fronts are left to the driver's poll between fronts.
+            // Fronts of fewer than `PANEL_MIN_NCOL` columns are left to the
+            // driver's poll between fronts, as before issue #271: they ran in
+            // the unblocked kernel and were done before its first poll.
             if ncol >= PANEL_MIN_NCOL && params.interrupt_triggered() {
                 return Err(FeralError::Interrupted {
                     stage: "numeric_front",
@@ -3309,7 +3315,9 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
 
 /// Test for a plain 1×1 pivot, given the pivot `d` and the largest entry
 /// below it: the Bunch-Kaufman search keeps the diagonal and
-/// `try_reject_1x1_frontal` accepts it unperturbed. False on NaN.
+/// `try_reject_1x1_frontal` accepts it unperturbed. False on NaN. It repeats
+/// the rules of that function; `issue271_plain_pivot_tests` holds the two
+/// together.
 fn plain_1x1_test(params: &BunchKaufmanParams) -> impl Fn(f64, f64) -> bool + '_ {
     move |d, below| {
         let abs = d.abs();
@@ -5528,6 +5536,9 @@ fn scalar_pivot_step(
 ///
 /// `ZeroPivotAction::Fail` short-circuits to `Err(NumericallyRankDeficient)`
 /// regardless of `may_delay`.
+///
+/// `plain_1x1_test` repeats the rules for accepting a pivot unperturbed. Change
+/// both together.
 #[allow(clippy::too_many_arguments)]
 fn try_reject_1x1_frontal(
     a: &mut [f64],
@@ -8299,5 +8310,97 @@ mod issue257_interrupt_tests {
             assert_eq!(a.inertia, b.inertia);
             assert_eq!((a.inertia.positive, a.inertia.negative), (60, 60));
         }
+    }
+}
+
+/// Issue #271: `plain_1x1_test` repeats the rules of `try_reject_1x1_frontal`,
+/// which is the oracle here.
+#[cfg(test)]
+mod issue271_plain_pivot_tests {
+    use super::*;
+
+    /// Whether `try_reject_1x1_frontal` accepts `d` without changing or
+    /// flagging anything.
+    fn accepted_as_is(d: f64, below: f64, may_delay: bool, p: &BunchKaufmanParams) -> bool {
+        let mut a = [d, below, f64::NAN, 1.0];
+        let (mut pos, mut neg, mut zero) = (0, 0, 0);
+        let (mut refine, mut tiny, mut fails) = (false, 0, 0);
+        let outcome = try_reject_1x1_frontal(
+            &mut a,
+            2,
+            0,
+            below,
+            may_delay,
+            p,
+            &mut pos,
+            &mut neg,
+            &mut zero,
+            &mut refine,
+            &mut tiny,
+            &mut fails,
+        );
+        matches!(outcome, Ok(PivotOutcome::Accepted))
+            && a[0].to_bits() == d.to_bits()
+            && (pos, neg) == (usize::from(d > 0.0), usize::from(d < 0.0))
+            && (zero, refine, tiny, fails) == (0, false, 0, 0)
+    }
+
+    /// Pivots on, just above and just below every limit, for options that make
+    /// each of the limits the deciding one.
+    #[test]
+    fn plain_test_agrees_with_try_reject() {
+        let (mut plain, mut not_plain, mut rejected_past_alpha) = (0, 0, 0);
+        for pivot_threshold in [0.0, 1e-8, 0.01, 0.9] {
+            for null_pivot_tol in [0.0, f64::EPSILON, 1e-10, 1e-3] {
+                for static_pivot_floor in [0.0, 1e-12, 1e-3, 2.0] {
+                    for on_zero_pivot in [
+                        ZeroPivotAction::ForceAccept,
+                        ZeroPivotAction::Fail,
+                        ZeroPivotAction::PerturbToEps { abs_floor: 1e-9 },
+                    ] {
+                        let p = BunchKaufmanParams {
+                            pivot_threshold,
+                            null_pivot_tol,
+                            static_pivot_floor,
+                            on_zero_pivot,
+                            ..Default::default()
+                        };
+                        let test = plain_1x1_test(&p);
+                        for below in [1e-300, 1e-14, 1e-9, 1e-3, 1.0, 1e5] {
+                            for limit in [
+                                0.0,
+                                p.alpha * below,
+                                pivot_threshold * below,
+                                null_pivot_tol,
+                                static_pivot_floor,
+                                p.zero_tol,
+                                1e-9,
+                                2.0 * below,
+                            ] {
+                                for abs in [limit, limit.next_up(), limit.next_down().max(0.0)] {
+                                    for (d, may_delay) in
+                                        [(abs, false), (abs, true), (-abs, false), (-abs, true)]
+                                    {
+                                        let past_alpha = abs >= p.alpha * below;
+                                        let as_is = accepted_as_is(d, below, may_delay, &p);
+                                        assert_eq!(
+                                            test(d, below),
+                                            past_alpha && as_is,
+                                            "d={d:e} below={below:e} delay={may_delay} {p:?}"
+                                        );
+                                        plain += usize::from(test(d, below));
+                                        not_plain += usize::from(!test(d, below));
+                                        rejected_past_alpha += usize::from(past_alpha && !as_is);
+                                    }
+                                }
+                            }
+                        }
+                        assert!(!test(f64::NAN, 1.0) && !test(1.0, f64::NAN) && !test(1.0, 0.0));
+                    }
+                }
+            }
+        }
+        let least = plain.min(not_plain).min(rejected_past_alpha);
+        assert!(least > 1000, "{plain} {not_plain} {rejected_past_alpha}");
     }
 }
