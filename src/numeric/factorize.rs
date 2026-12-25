@@ -7155,4 +7155,52 @@ mod tests {
         assert_eq!(sb, pb);
         assert!(serial.iter().all(|v| v.to_bits() != (-0.0f64).to_bits()));
     }
+
+    /// Issue #249, review of PR #272: `ParallelModel::running_bytes[0]`
+    /// bounds one worker whichever tasks it runs. Here one workspace runs
+    /// all three, dense blocks of 2x2 pivots whose orders grow by a few
+    /// rows, so the frontal pool ends at about twice its need and leaves
+    /// no room for the kernel scratch. The blocks are roots: no
+    /// contribution block adds slack to the bound.
+    #[test]
+    fn parallel_worker_bound_covers_the_kernel_scratch() {
+        let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
+        let mut at = 0;
+        for o in [300usize, 308, 316] {
+            for j in 0..o {
+                for i in j..o {
+                    r.push(at + i);
+                    c.push(at + j);
+                    v.push(match (i == j, i / 2 == j / 2) {
+                        (true, _) => 0.0,
+                        (_, true) => 4.0 * o as f64,
+                        _ => 1.0 + 0.1 * ((3 * i + j) % 5) as f64,
+                    });
+                }
+            }
+            at += o;
+        }
+        let m = CscMatrix::from_triplets(at, &r, &c, &v).unwrap();
+        let sym = crate::symbolic::symbolic_factorize_with_method(
+            &m,
+            &SupernodeParams::default(),
+            crate::symbolic::OrderingMethod::External((0..at).collect()),
+        )
+        .unwrap();
+        let rows: Vec<usize> = sym.supernodes.iter().map(|sn| sn.nrow).collect();
+        assert_eq!(rows, [300, 308, 316]);
+        let model = parallel_memory_model(&sym).expect("three seed tasks");
+
+        let mut ws = FactorWorkspace::new();
+        factorize_multifrontal_supernodal_with_workspace(&m, &sym, &make_params(), &mut ws)
+            .unwrap();
+        let held = ws.frontal_values.capacity() * std::mem::size_of::<f64>()
+            + ws.positions.capacity() * std::mem::size_of::<u32>()
+            + ws.factor_scratch.kernel_heap_bytes();
+        let charged = model.running_bytes[0] - model.worker_fixed_bytes;
+        assert!(
+            held <= charged,
+            "one worker holds {held} bytes, the model charges {charged}"
+        );
+    }
 }
