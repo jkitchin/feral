@@ -106,8 +106,13 @@ pub struct SupernodeParams {
     /// it affects are few but are the large fronts near the root. The root
     /// width cap and [`Self::merge_flop_budget`] still apply.
     ///
+    /// The rule only joins supernodes that the other rules leave, so no
+    /// column loses pivot candidates to it. In 0.28.0 it could prevent
+    /// size merges (issue #275).
+    ///
     /// `false` gives the merge rule of 0.27.0 and earlier, bit for bit.
-    /// See `dev/research/issue-266-zero-fill-merge.md`.
+    /// See `dev/research/issue-266-zero-fill-merge.md` and
+    /// `dev/research/issue-275-zero-fill-displaces-size-merges.md`.
     pub merge_zero_fill: bool,
 
     /// Phase 2.13b per-stage symbolic profiler. When `Some`, the
@@ -331,7 +336,8 @@ pub fn pick_amalgamation_strategy(etree: &EliminationTree) -> AmalgamationStrate
 ///    (i.e., same row structure minus the eliminated columns)
 /// 2. Size-based: both parent AND child have < nemin columns.
 ///
-/// FERAL adds a third (issue #266, `SupernodeParams::merge_zero_fill`):
+/// FERAL adds a third (issue #266, `SupernodeParams::merge_zero_fill`),
+/// applied to the groups the first two leave:
 /// 3. Zero fill: the child's contribution rows are exactly the parent's
 ///    rows, whatever the widths.
 ///
@@ -399,13 +405,17 @@ pub fn find_supernodes(
     // their parent in the column numbering), every desired merge
     // succeeds.
     let reverse = matches!(params.amalgamation_strategy, AmalgamationStrategy::Renumber);
-    let order: Box<dyn Iterator<Item = usize>> = if reverse {
-        Box::new((0..n_snodes).rev())
-    } else {
-        Box::new(0..n_snodes)
-    };
 
-    for s in order {
+    // The size rules run to completion before the zero-fill rule looks at
+    // the groups they leave (issue #275). In one pass, a zero-fill merge
+    // could widen a parent past `nemin` and so cost its other children, or
+    // the parent itself, a size merge. Those columns were then eliminated
+    // in a small front of their own, with fewer pivots to choose from.
+    let passes = if params.merge_zero_fill { 2 } else { 1 };
+    for visit in 0..passes * n_snodes {
+        let zero_fill_pass = visit >= n_snodes;
+        let k = visit % n_snodes;
+        let s = if reverse { n_snodes - 1 - k } else { k };
         let sp = snode_parent[s];
         if let Some(p) = sp {
             if find_root(s, &merged_into) != s {
@@ -467,12 +477,17 @@ pub fn find_supernodes(
             // 2. Size-based: both have < nemin columns
             let size_based = child_ncol < params.nemin && parent_ncol < params.nemin;
 
-            // 3. Zero fill (issue #266): the child's rows past its own
-            //    columns are always a subset of the parent group's rows,
-            //    so equal counts mean equal sets, and the merged front
-            //    holds no explicit zero.
-            let zero_fill =
-                params.merge_zero_fill && snode_nrow[root_s] - child_ncol == snode_nrow[root_p];
+            // 3. Zero fill (issue #266), in the second pass only: the
+            //    child's rows past its own columns are always a subset of
+            //    the parent group's rows, so equal counts mean equal sets,
+            //    and the merged front holds no explicit zero.
+            let zero_fill = snode_nrow[root_s] - child_ncol == snode_nrow[root_p];
+
+            let wanted = if zero_fill_pass {
+                zero_fill
+            } else {
+                trivial_chain || size_based
+            };
 
             // Phase B4 (issue #55): defensive root-supernode width cap.
             // On IPM-KKT matrices with a wide top-level Schur complement
@@ -524,7 +539,7 @@ pub fn find_supernodes(
                 }
             };
 
-            if (trivial_chain || size_based || zero_fill) && budget_ok && !root_cap_exceeded {
+            if wanted && budget_ok && !root_cap_exceeded {
                 merged_into[root_s] = Some(root_p);
                 // Transfer columns to parent and update first column.
                 // Adjacency invariant guarantees s_first < p_first,
@@ -814,6 +829,11 @@ pub(crate) fn predict_merges(
     let fund = find_fundamental_supernodes(etree, col_counts);
     let n_snodes = fund.snode_starts.len();
 
+    // Children to place next to their parent, as `(child, parent)`, and
+    // the parents that keep that place for a child merged by size.
+    let mut zero_fill_children: Vec<(usize, usize)> = Vec::new();
+    let mut has_size_child = vec![false; n_snodes];
+
     // For each fundamental supernode, decide whether it would merge
     // into its parent under the SSIDS size rule.
     for s in 0..n_snodes {
@@ -861,13 +881,24 @@ pub(crate) fn predict_merges(
             }
         };
 
-        if (trivial_chain || size_based || zero_fill) && budget_ok {
+        if (trivial_chain || size_based) && budget_ok {
             // Mark every column of this child supernode as "biased
             // late" — its subtree should be emitted adjacent to its
             // parent in the merge-biased postorder.
-            for b in bias.iter_mut().skip(s_first).take(child_ncol) {
-                *b = true;
-            }
+            bias[s_first..s_first + child_ncol].fill(true);
+            has_size_child[p] = true;
+        } else if zero_fill && budget_ok {
+            zero_fill_children.push((s, p));
+        }
+    }
+
+    // A zero-fill child must not take the place of a size merge (issue
+    // #275). It could not merge after one either: the parent then has the
+    // sibling's columns, which the child does not reach.
+    for (s, p) in zero_fill_children {
+        if !has_size_child[p] {
+            let first = fund.snode_starts[s];
+            bias[first..first + fund.snode_ncols[s]].fill(true);
         }
     }
 

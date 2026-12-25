@@ -1,5 +1,9 @@
 # Merge a child that adds no explicit zeros (issue #266)
 
+> Corrected by `issue-275-zero-fill-displaces-size-merges.md`. As released in
+> 0.28.0 the rule could prevent size merges, so "the pivot pool grows" below did
+> not hold, and the flop ratios under 1 in the table are those lost merges.
+
 ## The gap
 
 `find_supernodes` merges an adjacent child into its parent on one of two
