@@ -159,8 +159,11 @@ fn wide_star_peak_is_far_below_the_classic_scheme() {
         .map(|sn| sn.children.len())
         .max()
         .unwrap_or(0);
+    // Every group is a leaf front with the 96 shared rows below its four
+    // columns. The zero-fill rule (issue #266) merges the last one into the
+    // shared front, which then has 100 rows, so no second one fits exactly.
     assert!(
-        widest >= star.groups,
+        widest >= star.groups - 1,
         "fixture must be a wide star: widest supernode has {widest} children"
     );
     let [(off, off_factor), (planned, planned_factor)] = off_and_wide_parents(&matrix, &symbolic);

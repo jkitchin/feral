@@ -12,10 +12,14 @@ use common227::{synthetic_inertia, synthetic_kkt};
 use feral::ordering::elimination_tree::EliminationTree;
 use feral::sparse::csc::CscMatrix;
 use feral::symbolic::column_counts::column_counts;
-use feral::symbolic::supernode::{find_supernodes, AmalgamationStrategy, SupernodeParams};
-use feral::symbolic::{symbolic_factorize, SymbolicFactorization};
+use feral::symbolic::supernode::{
+    find_supernodes, AmalgamationStrategy, OrderingPreprocess, SupernodeParams,
+};
+use feral::symbolic::{
+    symbolic_factorize, symbolic_factorize_with_method, OrderingMethod, SymbolicFactorization,
+};
 use feral::{read_mtx, FactorStatus, NumericParams, Solver};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Pattern whose columns `cols` have the given rows below the diagonal.
 fn pattern(n: usize, cols: &[(usize, Vec<usize>)]) -> CscMatrix {
@@ -135,10 +139,7 @@ fn trapezoids(s: &SymbolicFactorization) -> usize {
         .sum()
 }
 
-/// With `nemin = 1` only structure-preserving merges are left, so the
-/// fronts hold exactly the entries of `L`: not one explicit zero.
-#[test]
-fn no_explicit_zeros_and_same_inertia_on_the_parity_corpus() {
+fn parity_files() -> Vec<PathBuf> {
     let mut files = Vec::new();
     for d in std::fs::read_dir(Path::new("tests/data/parity")).expect("parity") {
         let d = d.expect("entry").path();
@@ -152,8 +153,15 @@ fn no_explicit_zeros_and_same_inertia_on_the_parity_corpus() {
         }
     }
     assert!(files.len() > 50);
+    files
+}
+
+/// With `nemin = 1` only structure-preserving merges are left, so the
+/// fronts hold exactly the entries of `L`: not one explicit zero.
+#[test]
+fn no_explicit_zeros_and_same_inertia_on_the_parity_corpus() {
     let mut fewer = 0;
-    for f in files {
+    for f in parity_files() {
         let a = read_mtx(&f).and_then(|m| m.to_csc()).expect("read");
         let sym = |on| {
             symbolic_factorize(&a, &params(1, AmalgamationStrategy::Auto, on)).expect("symbolic")
@@ -164,6 +172,108 @@ fn no_explicit_zeros_and_same_inertia_on_the_parity_corpus() {
         fewer += usize::from(on.supernodes.len() < off.supernodes.len());
     }
     assert!(fewer > 0, "the rule never fired");
+}
+
+fn natural(n: usize) -> OrderingMethod {
+    OrderingMethod::External((0..n).collect())
+}
+
+/// Supernodes of the full analysis as sets of original columns, sorted.
+fn groups(m: &CscMatrix, p: &SupernodeParams) -> Vec<Vec<usize>> {
+    let s = symbolic_factorize(m, p).expect("symbolic");
+    let mut g: Vec<Vec<usize>> = s
+        .supernodes
+        .iter()
+        .map(|n| {
+            let mut cols = s.perm[n.first_col..n.first_col + n.ncol].to_vec();
+            cols.sort_unstable();
+            cols
+        })
+        .collect();
+    g.sort();
+    g
+}
+
+/// Issue #275. Parent P = columns 6,7 has two children: column 0 with row
+/// 6, and the block 1..=5 whose rows past itself are exactly {6,7}. With
+/// `nemin = 4` the size rule merges column 0 into P. Taking the block
+/// first makes P seven columns wide, so column 0 is left on its own.
+#[test]
+fn zero_fill_merge_does_not_cost_a_sibling_its_size_merge() {
+    let mut cols = vec![(0, vec![6]), (6, vec![7])];
+    for j in 1..6 {
+        cols.push((j, (j + 1..8).collect()));
+    }
+    let m = pattern(8, &cols);
+    for on in [false, true] {
+        let mut p = params(4, AmalgamationStrategy::Renumber, on);
+        p.preprocess = OrderingPreprocess::None;
+        let m = symbolic_factorize_with_method(&m, &p, natural(8)).expect("symbolic");
+        let mut got: Vec<(usize, usize)> = m.supernodes.iter().map(|s| (s.ncol, s.nrow)).collect();
+        got.sort_unstable();
+        assert_eq!(got, vec![(3, 3), (5, 7)], "rule on: {on}");
+    }
+}
+
+/// Issue #275, the same loss one level up. P = 5,6 has rows {5,6,7}; its
+/// children are column 0 with row 5, and Z = 1..=4 with rows {5,6,7} past
+/// itself. Q = 7,8,9 is the dense root. At `nemin = 4` the size rule merges
+/// P into Q. Taking Z into P first makes P six columns wide and keeps it
+/// out of Q. The merged root holds rows {5..=9}, two more than Z reaches,
+/// so Z stays apart; column 0 is not adjacent to P.
+#[test]
+fn zero_fill_merge_does_not_cost_a_parent_its_size_merge() {
+    let mut cols = vec![
+        (0, vec![5]),
+        (5, vec![6, 7]),
+        (6, vec![7]),
+        (7, vec![8, 9]),
+        (8, vec![9]),
+    ];
+    for j in 1..5 {
+        cols.push((j, (j + 1..8).collect()));
+    }
+    let m = pattern(10, &cols);
+    for s in STRATEGIES {
+        for on in [false, true] {
+            assert_eq!(
+                partition(&m, &params(4, s, on)),
+                vec![(0, 1, 2), (1, 4, 7), (5, 5, 5)],
+                "{s:?} rule on: {on}"
+            );
+        }
+    }
+}
+
+/// Issue #275: the rule may only add merges. Every supernode with the rule
+/// on is a union of supernodes of the 0.27.0 partition, which is the
+/// oracle here, so no pivot loses a candidate it had before.
+#[test]
+fn rule_only_coarsens_the_partition_on_the_parity_corpus() {
+    let mut changed = 0;
+    for f in parity_files() {
+        let a = read_mtx(&f).and_then(|m| m.to_csc()).expect("read");
+        for nemin in [1, 4, 8, 16, 32] {
+            for s in STRATEGIES {
+                let off = groups(&a, &params(nemin, s, false));
+                let on = groups(&a, &params(nemin, s, true));
+                let mut home = vec![usize::MAX; a.n];
+                for (k, g) in on.iter().enumerate() {
+                    for &c in g {
+                        home[c] = k;
+                    }
+                }
+                for g in &off {
+                    assert!(
+                        g.iter().all(|&c| home[c] == home[g[0]]),
+                        "{f:?} nemin {nemin} {s:?}: the rule split columns {g:?}"
+                    );
+                }
+                changed += usize::from(on.len() < off.len());
+            }
+        }
+    }
+    assert!(changed > 0, "the rule never fired");
 }
 
 /// Default on, sequential and parallel drivers, inertia by construction.

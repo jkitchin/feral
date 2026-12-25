@@ -8811,3 +8811,18 @@ in the two entries above means dev/journal/2026-12-20-03.org.
 - Supersedes the 2026-12-25 entry in `tried-and-rejected.md` on AVX-512 behind a
   cargo feature: that prototype kept the 8-row tile, and MSRV 1.89 removes the need
   for a feature.
+
+## 2026-12-25: the zero-fill rule runs after the size rules, still on by default (#275)
+
+- `find_supernodes` applies the zero-fill rule in a second pass over the groups
+  that the 0.27.0 rules leave; `predict_merges` gives a size merge the place next
+  to the parent. The partition with the rule on is a coarsening of the one with
+  it off, and a test on the parity corpus holds it to that.
+- This corrects the 2026-12-24 entry for #266: as released, the rule could
+  prevent size merges, and the claim that the pivot pool only grows was wrong.
+- Kept on by default. `pooling_rt2stp` is as reliable as with the rule off, no
+  status changes over POUNCE's 159 fixtures, and the full lattice still factors
+  in 0.64 (serial) and 0.66 (parallel) of the time.
+- `eigena2` in POUNCE is not evidence against the rule: with random orderings
+  it fails as often with the rule off (135 against 119 of 500). Evidence:
+  `dev/research/issue-275-zero-fill-displaces-size-merges.md`.

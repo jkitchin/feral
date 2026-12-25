@@ -1,0 +1,64 @@
+#+title: 2026-12-25 session 04: issue #275
+
+Entries of 20:56 were written together, after the measurements they report.
+
+* 20:56 :pounce:issue275:finding:
+Reproduced with POUNCE 42bbfd2 on FERAL c41d8b2 (150 starts of the issue): pooling_rt2stp
+149 solved with the rule off, 126 on; eigena2 150 and 54. Needs the issue's u32 change in
+crates/pounce-feral.
+
+* 20:56 :pounce:statistics:surprise:
+The 150 starts of eigena2 are not independent: no bounds, so mu_init does not enter the
+first 17 iterations. With x0 perturbed at random (200 starts) 108 solve off and 109 on. With
+random ordering ties 88 of 328 fail off and 97 of 328 on. The rule is not the cause there.
+Lesson: before reading failure counts of perturbed solves, check that the perturbation
+reaches the iterates, and also vary the ordering.
+
+* 20:56 :pounce:failed:
+First guess for pooling_rt2stp was the same lottery. Refuted: 30 families of starts gave
+0 of 240 unsolved off and 30 of 240 on, over 14 families, while 1000 random-ordering solves
+gave 1 with the rule on. Second guess, a symmetric start kept symmetric by a cleaner
+factorization: also wrong, no variables stay tied. What did show it: the iterates differ in
+the first digits by iteration 3, and the printed partitions differ at the root.
+
+* 20:56 :symbolic:issue275:cause:
+The zero-fill rule cost size merges. pooling_rt2stp ends in 18/21 + 4/4 with the rule off and
+1/2 + 21/21 in 0.28.0: the root got wider than nemin before the leaf's turn. First KKT:
+smallest pivot 4.0e-4 to 3.9e-7, max |L| 2.5e3 to 1.1e6. Same on CRESC100, CERI651A and the
+wide star of tests/wide_tree_memory.rs, where supernode counts went up.
+
+* 20:56 :symbolic:issue275:fix:
+Size rules first, zero-fill rule in a second pass, same priority in predict_merges. Tests
+first: two hand-worked patterns and "rule on is a coarsening of rule off" on the parity
+corpus, all three failing before. pooling_rt2stp 149 of 150 again; POUNCE's 318 fixture lines
+have no status change against rule off.
+
+* 20:56 :tests:surprise:
+wide_star_peak_is_far_below_the_classic_scheme failed after the fix: 1499 children, not
+>= 1500. One 4-column leaf merges into the shared front, as #266 meant. 0.28.0 passed only
+because it split that leaf into three fronts (1501 children). The check is now the exact
+number, 1499. The local gate script had missed the failure: that binary prints
+"check result", not "test result".
+
+* 20:56 :pounce:eigena2:finding:
+POUNCE looks at its pivot floor only when the negative count is wrong. About 50 pivots at
+1e-16 can give the right count by chance; then it takes a step of length 21. Calling such a
+factor singular as well: 0 of 500 fail, rule off or on. But total iterations over the
+fixtures go from 27,768 to 40,076, so it is a lead for POUNCE, not a fix.
+
+* 20:56 :benchmark:issue275:
+Rule on / off, fixed: full lattice 0.644 serial, 0.660 parallel (0.28.0: 0.679, 0.596);
+sparse lattice 0.971, 0.945; case13659pegase 0.991-0.992, 1.007-1.023; ACTIVSg25k 0.996,
+0.981. Nine pairs had suggested 1.09 on CRESC100 and 1.12 on 13659pegase; 601 and 25 pairs
+gave 1.007 and 0.99.
+
+* 21:00 :benchmark:session:
+bench --release: 2 matrices, inertia 2/2, residual 2/2, worst sparse 1.26e-16, as in
+session 03. Fix committed after 1190 tests passed.
+
+* 21:10 :review:issue275:
+Review of PR 276, no defect found. Taken: the wide-star check is a bound again (>= 1499, not
+= 1499), so that a later amalgamation rule does not break it; the changelog says 24 of 150
+failed, 23 at the iteration limit (the documents had 23 and 24 without saying what each
+counts). Open for the owner: rule on by default although eigena2 gets worse on perturbed
+starts. From the default start it solves in 27 iterations, as with the rule off.
