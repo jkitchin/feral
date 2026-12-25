@@ -12,9 +12,10 @@ All notable changes to FERAL will be documented in this file.
 - Extend-add maps a child's rows into the parent once per child, not once per
   entry, and adds the trailing columns without a row test or a swap.
 
-A warm `Solver::factor` takes 2-5% less time sequentially and 0-3% less on 4
-threads, on AC-OPF KKTs built from MATPOWER grids and on a 2D lattice. Factors
-are bit-identical. `WorkEstimate::numeric_peak_bytes` and the peaks built on it
+A warm `Solver::factor` takes 2-3% less time sequentially and about 1% less on
+4 threads, on AC-OPF KKTs from MATPOWER grids (77,000 unknowns and up) and a 2D
+lattice; a KKT of order 7,000 does not change measurably. Factors are
+bit-identical. `WorkEstimate::numeric_peak_bytes` and the peaks built on it
 drop by the size of the lists.
 
 ### Changed - less memory held between factorizations (#268)

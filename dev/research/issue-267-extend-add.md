@@ -35,27 +35,30 @@ stays an independent reference.
 x86_64, 4 cores, 2026-12-25, `diag_extend_add` (warm `Solver::factor`). The
 `case` matrices are AC-OPF KKTs from `scripts/gen_opf_kkt.py`: real grids,
 made-up values, not POUNCE dumps. `lattice350` is a 350 x 350 5-point lattice.
-Ratios are medians over interleaved process pairs, new / old. An A/A control
-gave 1.001 and 1.005.
+Ratios are medians over interleaved process pairs, new / old, with the number of
+pairs in brackets. Instructions are per warm sequential factor (callgrind).
 
-| matrix | n | supernodes | rows per block | sequential | 4 threads |
-|---|---:|---:|---:|---:|---:|
-| case300 | 7,093 | 1,244 | 4.5 | 0.974 | |
-| case2869pegase | 76,645 | 13,930 | 4.7 | 0.955 | 0.998 |
-| case13659pegase | 349,359 | 61,030 | 4.5 | 0.972 | 0.975 |
-| case_ACTIVSg25k | 560,889 | 97,565 | 5.1 | 0.977 | |
-| lattice350 | 122,500 | 21,721 | 10.7 | 0.958 | 0.966 |
+| matrix | n | supernodes | rows per block | instructions | sequential | 4 threads |
+|---|---:|---:|---:|---:|---:|---:|
+| case300 | 7,093 | 1,244 | 4.5 | 0.991 | 1.005 (40) | |
+| case2869pegase | 76,645 | 13,930 | 4.7 | 0.988 | 0.971 (24) | 0.994 (24) |
+| case13659pegase | 349,359 | 61,030 | 4.5 | | 0.981 (20) | 0.985 (20) |
+| case_ACTIVSg25k | 560,889 | 97,565 | 5.1 | | 0.977 (10) | |
+| lattice350 | 122,500 | 21,721 | 10.7 | 0.968 | 0.979 (16) | 0.986 (20) |
 
-An earlier run of V1 gave 0.960 to 0.972 sequential and 0.975 / 0.982 with 4
-threads on the same grids; single runs on this machine wander by 1-2%.
+These are from the final code, which also checks each child's rows against the
+parent (0.1 to 0.25% more instructions than without). A first round with 4 to 8
+pairs per matrix read 0.955 to 0.977 sequential, 0.974 on case300: too
+optimistic. This VM switches between two clock speeds about 25% apart, so a few
+pairs can be off by 2-3%.
 
 Extend-add's share of the factor time (clock reads included, about 50 ns per
 front): 3.7 -> 3.1% on case13659pegase, 5.3 -> 4.0% on case_ACTIVSg25k,
 7.2 -> 4.8% on lattice350. On case2869pegase its time did not change
 measurably (1.85 vs 1.90 ms).
 
-**V2 against V1**: 1.011, 1.008 and 1.014 on the first three grids, and the
-same extend-add time. `row_map` was filled for this very front just before, so
+**V2 against V1**: 1.011, 1.008 and 1.014 on the first three grids (6 pairs
+each, so read it as "not faster"), and the same extend-add time. `row_map` was filled for this very front just before, so
 the lookups hit the cache, and with four or five rows per block there are few
 of them. V2 would cost memory for nothing. Dropped.
 

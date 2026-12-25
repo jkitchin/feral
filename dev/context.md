@@ -1,6 +1,6 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-25T15:31:09Z
+Generated: 2026-12-25T16:35:18Z
 
 ## Latest Session
 File: dev/sessions/2026-12-25-01.md
@@ -17,11 +17,15 @@ Measure and fix the two per-front costs in #267.
   fails on the old code).
 - Extend-add maps a child's rows once per child and has a separate loop for
   trailing columns.
-- Warm factor time, new / old: 0.955-0.977 sequential on five matrices,
-  0.966-0.998 with 4 threads on three. A/A control 1.001 and 1.005.
+- Warm factor time, new / old, 10 to 40 pairs: 0.971-0.981 sequential on four
+  matrices of order 77,000 and up, 1.005 on case300; 0.985-0.994 with 4 threads
+  on three. The first commit message and the first PR text say 0.955-0.977,
+  from 4 to 8 pairs, which was too optimistic.
 - 67 of 67 factors bit-identical to c03ec8e, 18 of them with delayed pivots.
-- `cargo test --workspace --release`: 1469 passed, 0 failed (1467 on the base
-  commit). `cargo test` (debug): 1169 passed, 0 failed.
+- PR #272 review: a child row missing from its parent is now an `InvalidInput`
+  error (it panicked in the first version; the old code dropped the entry).
+- `cargo test --workspace --release`: 1470 passed, 0 failed (1467 on the base
+  commit). `cargo test` (debug): 1170 passed, 0 failed.
 - New: `scripts/gen_opf_kkt.py`, `diag_extend_add` in feral-diagnostics.
 
 ## Benchmark Results
@@ -42,17 +46,20 @@ Not comparable with earlier sessions.
 - Time this on real POUNCE dumps; the KKTs here have real grids but made-up
   values.
 - Run the full corpus bench before a release.
+- `parallel_model` counts no dense-kernel scratch per worker
+  (`kernel_scratch_bytes`), only the frontal pool at twice its largest front.
+  Predates this change; check whether `peak_bytes_parallel` can fall short.
 - Still open from the last session: whether to model delayed pivots in
   `peak_bytes`.
 ```
 
 ## Git Status
 ```
+9026b14 docs: research note, decision, journal and checkpoint for #267
 cd4ce27 tools: extend-add probe and AC-OPF KKT generator (#267)
 7a8da62 perf(assembly): contribution blocks carry no row list (#267)
 c03ec8e Merge pull request #270 from jkitchin/claude/adoring-fermat-ryutj6
 d434de8 docs: decision, journal and checkpoint for repeat peak_bytes (#268)
-8513504 fix(memory): peak_bytes also bounds repeat factorizations (#268)
 ```
 
 ## Test Status
@@ -71,11 +78,11 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
+test scaling::hungarian::tests::mc64_hungarian_no_quadratic_heap_realloc_regression ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 527 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.58s
+test result: ok. 527 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.29s
 
 ```
 

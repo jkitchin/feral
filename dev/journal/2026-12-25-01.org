@@ -25,3 +25,16 @@ drivers.
 * 15:30 :issue267:parity:
 67 of 67 factors bit-identical to c03ec8e (four grids, a lattice, 62 checked-in
 matrices), 18 with delayed pivots.
+
+* 16:20 :issue267:review:tests:
+PR #272 review: extend-add would panic on a child row the parent lacks, where the
+old code skipped it. Confirmed with a damaged =static_row_flat= (range start index
+out of range, =contrib.rs=). Both drivers now return =InvalidInput=. Also: the
+block records whether it stores its trailing rows, and two comments.
+
+* 16:45 :issue267:benchmark:correction:
+The 15:12 timings were too optimistic. With 40 pairs case300 went from 0.974 to
+0.996 (1.005 with the new check); with 10 to 24 pairs the larger matrices are at
+0.971-0.981 sequential and 0.985-0.994 with 4 threads. Instructions per factor:
+0.991 (case300), 0.988 (case2869pegase), 0.968 (lattice). The VM runs at two clock
+speeds about 25% apart, so 4 to 8 pairs are not enough here.
