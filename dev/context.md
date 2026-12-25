@@ -1,45 +1,51 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-25T18:08:46Z
+Generated: 2026-12-25T18:24:56Z
 
 ## Latest Session
-File: dev/sessions/2026-12-25-02.md
+File: dev/sessions/2026-12-25-03.md
 ```
-# Session 2026-12-25-02
+# Session 2026-12-25-03
 
 ## Goal
-Issue #271: refactorization of a positive definite condensed AC-OPF KKT
-(n = 674k) takes about twice as long as CHOLMOD.
+Issue #271, second part: a faster sparse solve, and MSRV 1.89 as the maintainer
+asked.
 
 ## Accomplished
-- Rebuilt the matrix from the public PGLib case78484 file
-  (`bench_271_condensed_acopf`): 81,321 supernodes and 1.260G for
-  sum (r-j)^2, against 81,653 and 1.29G in the issue. Values are synthetic, and
-  the case file is not vendored.
-- Runs of plain 1x1 pivots are eliminated, and the rest of the front updated, in
-  block kernels (`src/dense/front_kernel.rs`).
-- `sqd_mode` runs in blocks on the same kernels.
-- Extend-add maps a child's rows once; the matrix norm no longer waits on
-  its own stores.
-- Factor bits are unchanged: 555 digests over 69 in-repo matrices, the condensed
-  matrix in both modes, two indefinite AC-OPF KKTs.
-- Debug suite: 1175 passed, 0 failed, 23 ignored. Parity, golden, blocked and SQD
-  tests also pass on emulated aarch64. Rust 1.85 compiles the workspace.
+- Solve: fronts are prefetched when L has at least 16 MB
+  (`src/numeric/prefetch.rs`), and the forward sweep takes four columns at a time
+  (`src/dense/solve_kernel.rs`).
+- MSRV 1.85 -> 1.89 in every crate and in CI, with the 41 rewrites clippy then
+  asked for.
+- AVX-512 in the front kernels for fronts of 64 rows or more, with 24-row tiles;
+  the panel kernel handles eight vectors at a time on every CPU.
+- Fixed a subtraction overflow in `front_kernel.rs` that panicked in debug builds
+  (831 rows and 5 pivots, for example); release results were right.
+- Merged main (#267, #249) and opened
+  [PR 273](https://github.com/jkitchin/feral/pull/273). Its CI passes.
+- Bits unchanged: 555 factor digests and 138 solution digests over the in-repo
+  matrices.
+- Debug suite: 1183 passed, 0 failed, 23 ignored. `cargo +1.89 check --workspace
+  --all-targets --locked` passes. Kernel, assembly, parity and solve
+  tests pass on emulated aarch64 (217 tests).
 
 ## Benchmark Results
-Condensed matrix, one thread, ms per refactor. The VM's speed drifts by up to
-1.7x; compare minima.
+Worse than before: on matrices of a few unknowns a solve can take up to 4%
+longer (a 6x6, 0.15 us), and nine right-hand sides up to 7%; the averages over
+69 matrices are 9% and 3% faster.
 
-|                | median of runs | min |
-|----------------|----------------|-----|
-| before         | 538-827        | 521 |
-| after          | 322-442        | 317 |
-| `sqd` before   | 500-645        | 470 |
-| `sqd` after    | 280-638        | 275 |
-| CHOLMOD 5.2.0  | 362-488        | 360 |
+Condensed AC-OPF KKT (n = 674k), best ms in each of three interleaved rounds. The
+VM is noisy.
 
-The gap to CHOLMOD was 1.2-1.5x on this machine before the change, not the 2x of
-the issue.
+|                       | before the solve work | after   | CHOLMOD 5.2.0 |
+|-----------------------|-----------------------|---------|---------------|
+| solve                 | 91-112                | 64-72   | 74-93         |
+| contribution-block    | 100-118               | 83-90   |               |
+| same, parallel        | 60-66                 | 54-58   |               |
+| refined               | 782-882               | 670-718 |               |
+| 3 right-hand sides    | 195-229               | 171-183 |               |
+| 9 right-hand sides    | 275-310               | 275-280 |               |
+| refactorization       | 327-370               | 313-355 | 372-437       |
 
 ```
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
@@ -48,22 +54,16 @@ oracle timings, so no comparison with earlier sessions.
 ```
 
 ## Decisions Made
-- Plain 1x1 pivots run in block kernels; `front_kernel.rs` is a second pulp user
-  (dev/decisions.md).
-
-## Abandoned Approaches
-- AVX-512 kernels: 4%, Rust 1.89, and a pulp panic (dev/tried-and-rejected.md).
-
-## Next Session Should
+- MSRV 1.89; prefetch threshold; AVX-512 from 64 rows (dev/decisions.md).
 ```
 
 ## Git Status
 ```
+fff92b8 Merge main into the #271 branch
+7aa254e Merge pull request #272 from jkitchin/claude/nifty-bohr-um78xl
 e860856 perf(dense): AVX-512 and taller tiles in the front kernels (#271)
-a36dcc3 build: raise the MSRV to 1.89 (#271)
-e4f091a perf(numeric): prefetch the fronts ahead in sparse solves (#271)
-0b3e173 test(diagnostics): time and fingerprint every solve path (#271)
-434c6d3 docs: changelog, decision, journal and checkpoint for #271
+89cb402 docs: record the parallel memory bound fix (#249)
+f6f65fb fix(memory): count the kernel's pack buffers in the parallel bound (#249)
 ```
 
 ## Test Status
@@ -86,27 +86,30 @@ test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 533 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 5.47s
+test result: ok. 533 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 6.65s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-25-02.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-25-03.md)
 
-Condensed matrix, one thread, ms per refactor. The VM's speed drifts by up to
-1.7x; compare minima.
+Worse than before: on matrices of a few unknowns a solve can take up to 4%
+longer (a 6x6, 0.15 us), and nine right-hand sides up to 7%; the averages over
+69 matrices are 9% and 3% faster.
 
-|                | median of runs | min |
-|----------------|----------------|-----|
-| before         | 538-827        | 521 |
-| after          | 322-442        | 317 |
-| `sqd` before   | 500-645        | 470 |
-| `sqd` after    | 280-638        | 275 |
-| CHOLMOD 5.2.0  | 362-488        | 360 |
+Condensed AC-OPF KKT (n = 674k), best ms in each of three interleaved rounds. The
+VM is noisy.
 
-The gap to CHOLMOD was 1.2-1.5x on this machine before the change, not the 2x of
-the issue.
+|                       | before the solve work | after   | CHOLMOD 5.2.0 |
+|-----------------------|-----------------------|---------|---------------|
+| solve                 | 91-112                | 64-72   | 74-93         |
+| contribution-block    | 100-118               | 83-90   |               |
+| same, parallel        | 60-66                 | 54-58   |               |
+| refined               | 782-882               | 670-718 |               |
+| 3 right-hand sides    | 195-229               | 171-183 |               |
+| 9 right-hand sides    | 275-310               | 275-280 |               |
+| refactorization       | 327-370               | 313-355 | 372-437       |
 
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
 container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16. No
@@ -345,8 +348,5 @@ tests/mc64_scaling.rs
 tests/multi_rhs.rs
 tests/n2_static_pivot_scaling.rs
 tests/n3_parallel_profiler.rs
-tests/n4_mc64_retry_latch.rs
-tests/parallel_parity.rs
-tests/parity.rs
 
-(truncated from 372 lines to 350 line budget)
+(truncated from 375 lines to 350 line budget)

@@ -55,3 +55,18 @@ Kept main's version and dropped extend_add_consumed. main's memory model now cou
 exactly sized kernel buffers, so front_kernel's pack buffer reserves exactly too; new test
 scratch_does_not_outgrow_the_memory_model. Sessions renumbered: main has a 2026-12-25-01
 of its own, so the two #271 sessions are 02 and 03.
+
+* 18:23 :perf:issue271:avx512:finding:
+Whole processes that stay slow (best refactorization of the condensed KKT above 390 ms)
+are not caused by AVX-512. Unordered samples had 8 of 21 slow with it and 0 of 21 without;
+22 strictly alternating pairs had 3 and 8. Clock 540-550 Mloop/s in slow processes, 459-557
+in fast ones; memory 11.7-13.3 against 10.6-14.8 GB/s; no huge pages in either. Cause
+unknown, probably the VM. Best runs of 14 processes each, median 314 ms against 328, so
+AVX-512 stays on. The first version of the clock probe printed too few digits to tell.
+
+* 18:23 :benchmark:issue271:solve:
+Merged code (fff92b8) against the code before the solve work, three interleaved rounds,
+best ms: single 64-72 vs 91-112, contribution-block 83-90 vs 100-118, parallel 54-58 vs
+60-66, refined 670-718 vs 782-882, 3 rhs 171-183 vs 195-229, 9 rhs 275-280 vs 275-310.
+Refactorization 313-355 vs 327-370. CHOLMOD: solve 74-93, refactorization 372-437.
+CI on fff92b8: all jobs passed.

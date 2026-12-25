@@ -13,7 +13,7 @@ stable AVX-512 intrinsics.
 
 On CPUs that have it, fronts of 64 rows or more are factored with AVX-512. Dense
 fronts of 300 to 2048 rows take 27-34% less time than before, the condensed
-AC-OPF KKT below 5% less, and the uncondensed KKT of the same case 8% less
+AC-OPF KKT described below about 5% less, and the uncondensed KKT of the same case 8% less
 (measured on one Xeon). The panel kernel also got faster with AVX2, by up to 21%
 on fronts of 90 to 512 rows. Factors are bit-identical on every CPU.
 
@@ -35,6 +35,7 @@ the best refactorization time drops from 521 to 317 ms on one thread, against
 used to run unblocked, it drops from 470 to 275 ms. Single dense fronts of
 24 to 2048 rows are 1.8 to 3.2 times faster. Indefinite KKTs with small fronts and many 2x2 pivots do not
 change beyond noise. Factors are bit-identical.
+
 ### Changed - cheaper assembly of contribution blocks (#267)
 
 - A contribution block no longer allocates a list of its rows. They are the

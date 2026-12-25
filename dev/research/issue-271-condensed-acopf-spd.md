@@ -174,3 +174,12 @@ Alternating AVX2 and AVX-512 between refactorizations in one process, median of
 the paired ratios: 0.950 on the condensed KKT (58 each), 0.922 on the
 uncondensed one (20 each). One Xeon with two 512-bit units; CPUs that lower their
 clock for AVX-512 were not measured.
+
+Some processes stay slow for all their refactorizations (best run above 390 ms
+instead of 290-365). First samples pointed at AVX-512: 8 of 21 processes against
+0 of 21 with AVX2. Strictly alternating processes did not: 3 of 22 with
+AVX-512, 8 of 22 with AVX2 (11 and 8 of 43 in all). Core clock (a chain of
+dependent multiplications between refactorizations) and memory bandwidth are the
+same in slow and fast processes, and no huge pages are in use. The cause was not
+found; it is not the vector width. Median of the best runs of 14 processes each:
+314 ms with AVX-512, 328 with AVX2.
