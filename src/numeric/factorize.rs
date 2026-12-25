@@ -3269,7 +3269,13 @@ fn factor_one_supernode<L: BlockLayout>(
     let _pt_df = phase_timing::start();
     // The kernel writes the contribution block in the driver's layout.
     let mut ff = if params.sqd_mode {
-        factor_frontal_diagonal_with_layout(&mut frontal, eliminable, &params.bk, L::KERNEL)?
+        factor_frontal_diagonal_with_layout(
+            &mut frontal,
+            eliminable,
+            &params.bk,
+            &mut ws.factor_scratch,
+            L::KERNEL,
+        )?
     } else {
         factor_frontal_blocked_with_layout(
             &mut frontal,
@@ -3501,6 +3507,7 @@ fn factor_one_small_leaf(
             &mut frontal,
             expanded_ncol,
             &params.bk,
+            &mut ws.factor_scratch,
             Packed::KERNEL,
         )?
     } else {

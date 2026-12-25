@@ -3063,9 +3063,8 @@ pub fn factor_diagonal(
 /// `matrix.data` (column-major lower triangle) into `(L, D)` with
 /// purely diagonal `D`, leaving the trailing
 /// `(nrow - ncol) × (nrow - ncol)` Schur complement in the
-/// contribution block. The shared rank-1 trailing-update kernel
-/// `do_1x1_update` is reused unchanged — only the per-pivot driver
-/// differs (no `column_offdiag_max`, no `symmetric_row_offdiag_max`,
+/// contribution block. The update kernels are the Bunch-Kaufman path's —
+/// only the per-pivot driver differs (no `column_offdiag_max`, no `symmetric_row_offdiag_max`,
 /// no `try_reject_1x1_frontal`, no 2x2 branch).
 ///
 /// `may_delay` is implicitly `false` (the SQD-vs-delayed builder
@@ -3076,15 +3075,18 @@ pub fn factor_frontal_diagonal_in_place(
     ncol: usize,
     params: &BunchKaufmanParams,
 ) -> Result<FrontalFactors, FeralError> {
-    factor_frontal_diagonal_with_layout(matrix, ncol, params, ContribLayout::Square)
+    let mut scratch = FactorScratch::new();
+    factor_frontal_diagonal_with_layout(matrix, ncol, params, &mut scratch, ContribLayout::Square)
 }
 
 /// [`factor_frontal_diagonal_in_place`] returning
-/// [`FrontalFactors::contrib`] in `contrib_layout`.
+/// [`FrontalFactors::contrib`] in `contrib_layout`, with the buffers of
+/// `scratch` reused as in [`factor_frontal_blocked_with_layout`].
 pub(crate) fn factor_frontal_diagonal_with_layout(
     matrix: &mut crate::dense::matrix::SymmetricMatrix,
     ncol: usize,
     params: &BunchKaufmanParams,
+    scratch: &mut FactorScratch,
     contrib_layout: ContribLayout,
 ) -> Result<FrontalFactors, FeralError> {
     let nrow = matrix.n;
@@ -3105,7 +3107,13 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
             d_subdiag: Vec::new(),
             perm: (0..nrow as u32).collect(),
             perm_inv: (0..nrow as u32).collect(),
-            contrib: extract_contrib(&matrix.data, nrow, 0, contrib_layout, &mut None),
+            contrib: extract_contrib(
+                &matrix.data,
+                nrow,
+                0,
+                contrib_layout,
+                &mut scratch.contrib_pool,
+            ),
             contrib_dim: nrow,
             n_delayed: 0,
             inertia: Inertia {
@@ -3133,8 +3141,7 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
 
     // Diagonal-only BK substitute. For each pivot:
     //   1. d = a[k,k]; if |d| <= zero_tol, contract violated.
-    //   2. Rank-1 update the trailing block via the shared
-    //      `do_1x1_update` kernel (also scales L[:, k] by 1/d).
+    //   2. Scale L[:, k] by 1/d and update the later columns.
     //   3. Check the L-column growth bound (Gill-Saunders-Shinnerl
     //      1996): max_{i>k} |l_{ik}| <= 1/sqrt(EPS) ≈ 6.7e7. A
     //      violation means the diagonal pivot was too small relative
@@ -3142,36 +3149,77 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
     //      with SqdContractViolated rather than carry forward a
     //      back-error blow-up.
     //   4. Count inertia from the sign of d.
+    //
+    // Issue #271: in blocks, with the kernels of the plain 1×1 pivots of
+    // the Bunch-Kaufman path, bit-identical to the rank-1 loop (which the
+    // fronts too small for the kernels still run). The kernel tests step 3
+    // before it scales: rounding is monotone, so the largest |l| is the
+    // largest entry times |1/d|, rounded.
     let l_growth_bound = 1.0 / f64::EPSILON.sqrt();
-    for k in 0..ncol {
+    let violates =
+        |d: f64, below: f64| d.abs() <= params.zero_tol || below * (1.0 / d).abs() > l_growth_bound;
+    scratch.subdiag.clear();
+    scratch.subdiag.resize(ncol, 0.0);
+    let mut k = 0;
+    if nrow >= front_kernel::MIN_ROWS && packed_simd_enabled() {
+        let bs = params.block_size.clamp(1, front_kernel::MAX_PIVOTS);
+        scratch.d_panel.clear();
+        scratch.d_panel.resize(bs.min(ncol), 0.0);
+        while k < ncol {
+            let cap = bs.min(ncol - k);
+            let run = front_kernel::panel_run(
+                a,
+                nrow,
+                k,
+                0,
+                cap,
+                &mut scratch.d_panel,
+                usize::MAX,
+                fma,
+                |d, below| !violates(d, below),
+            );
+            if run.pivots < cap {
+                let column = k + run.pivots;
+                return Err(FeralError::SqdContractViolated {
+                    column,
+                    pivot: a[column * nrow + column],
+                });
+            }
+            pos += run.positive;
+            neg += run.negative;
+            apply_blocked_schur(
+                a,
+                nrow,
+                k,
+                cap,
+                k + cap,
+                &scratch.d_panel,
+                &scratch.subdiag,
+                fma,
+                params.intrafront_parallel,
+                Some(&mut scratch.pack_pool),
+            );
+            k += cap;
+        }
+    }
+    while k < ncol {
         let d = a[k * nrow + k];
-        if d.abs() <= params.zero_tol {
+        let below = a[k * nrow + k + 1..(k + 1) * nrow]
+            .iter()
+            .fold(0.0f64, |max, v| if v.abs() > max { v.abs() } else { max });
+        if violates(d, below) {
             return Err(FeralError::SqdContractViolated {
                 column: k,
                 pivot: d,
             });
         }
         do_1x1_update(a, nrow, k, fma);
-        // Post-update L-growth check: a[i, k] for i > k now holds l_{ik}.
-        let col_base = k * nrow;
-        let mut max_l: f64 = 0.0;
-        for i in (k + 1)..nrow {
-            let v = a[col_base + i].abs();
-            if v > max_l {
-                max_l = v;
-            }
-        }
-        if max_l > l_growth_bound {
-            return Err(FeralError::SqdContractViolated {
-                column: k,
-                pivot: d,
-            });
-        }
         if d > 0.0 {
             pos += 1;
         } else {
             neg += 1;
         }
+        k += 1;
     }
 
     // Extract L (nrow × ncol), D diagonal, and contribution block —
@@ -3179,21 +3227,16 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
     // so downstream consumers (solver, contribution-block assembler)
     // see no structural difference.
     let nelim = ncol;
-    let mut l = vec![0.0; nrow * nelim];
-    let mut d_diag = vec![0.0; nelim];
-    for j in 0..nelim {
-        d_diag[j] = a[j * nrow + j];
-        l[j * nrow + j] = 1.0;
-        for i in (j + 1)..nrow {
-            l[j * nrow + i] = a[j * nrow + i];
-        }
-    }
+    let l = take_unit_lower(&mut scratch.out.l, a, nrow, nelim, &scratch.subdiag);
+    let mut d_diag = std::mem::take(&mut scratch.out.d_diag);
+    d_diag.clear();
+    d_diag.extend((0..nelim).map(|j| a[j * nrow + j]));
 
     let cdim = nrow - nelim;
-    let contrib = extract_contrib(a, nrow, nelim, contrib_layout, &mut None);
+    let contrib = extract_contrib(a, nrow, nelim, contrib_layout, &mut scratch.contrib_pool);
 
-    let perm: Vec<u32> = (0..nrow as u32).collect();
-    let perm_inv = perm.clone();
+    let perm = take_iota(&mut scratch.out.perm, nrow);
+    let perm_inv = take_iota(&mut scratch.out.perm_inv, nrow);
 
     let mut needs_refinement = false;
     check_factor_exit(&l, &d_diag, &[], &mut needs_refinement)?;
@@ -3204,7 +3247,7 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
         nelim,
         l,
         d_diag,
-        d_subdiag: vec![0.0; nelim],
+        d_subdiag: take_zeroed_f64(&mut scratch.out.d_subdiag, nelim),
         perm,
         perm_inv,
         contrib,
@@ -8031,7 +8074,14 @@ mod contrib_layout_tests {
             }
             let run = |layout| {
                 let mut m = front(n, true);
-                factor_frontal_diagonal_with_layout(&mut m, ncol, &params, layout).unwrap()
+                factor_frontal_diagonal_with_layout(
+                    &mut m,
+                    ncol,
+                    &params,
+                    &mut FactorScratch::new(),
+                    layout,
+                )
+                .unwrap()
             };
             assert_layouts_agree(
                 &run(ContribLayout::Square),
