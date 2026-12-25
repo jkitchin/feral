@@ -6514,3 +6514,16 @@ gate it on a golden pivot test, not on fill.
   fill, so +11% to +31% was not acceptable. Replaced by taking the
   remaining column with the fewest live entries (counts kept in the
   update pass): 41,725 (+3.7%) at 0.5 with the same time gain.
+
+## 2026-12-25: AVX-512 kernels behind a cargo feature (issue #271)
+
+- Prototype: feature `avx512 = ["pulp/x86-v4"]`, dispatching the Schur and front
+  kernels to pulp's V4. All 555 digests unchanged. Condensed 78484-bus refactor,
+  three interleaved pairs, median 468/450/403 ms -> 384/541/378, best run 387 ->
+  371 ms (4%). Dense phase 242 -> 223 ms in the quietest pair.
+- Not kept: arithmetic is under a fifth of a refactorization now, so 4% was all
+  it gave, for a public feature that needs Rust 1.89 (MSRV is 1.85) and its own
+  CI job. The tile stayed 8x4, one 512-bit register per column; a larger tile was
+  not tried.
+- pulp 0.22.2 panics in `V4::mask_between_m64s(8, 8)` ("index out of bounds: the
+  len is 544 but the index is 544"). Do not ask it for an empty mask.

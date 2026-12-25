@@ -8737,3 +8737,18 @@ in the two entries above means dev/journal/2026-12-20-03.org.
 - Remaining limits: delayed pivots (a KKT with about 1,000 delays ran 9% over),
   the MC64 retry on singular input (two factors live), and a pattern change,
   which keeps the old pattern's workspace buffers.
+
+## 2026-12-25: plain 1x1 pivots run in block kernels (#271)
+
+- `src/dense/front_kernel.rs` eliminates a run of 1x1 pivots that need no swap,
+  rejection or perturbation in one call, and updates the rest of the front in
+  8x4 tiles. All other pivots keep their old code. Per element the operations and
+  their order are unchanged, so results are bit-identical; the scalar kernel
+  `factor_frontal` uses none of it and stays the oracle.
+- The kernels read and write whole vectors that can cross the diagonal, so the
+  strict upper triangle of a front is overwritten. It was already undefined.
+- pulp is now used in two files of `src/dense`, `schur_kernel.rs` and
+  `front_kernel.rs`. Extends the interface boundary of 2026-04-14: callers still
+  see no pulp type.
+- `sqd_mode` uses the same kernels in blocks. Its contract checks and the column
+  and pivot it reports are unchanged.

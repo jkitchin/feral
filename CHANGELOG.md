@@ -4,6 +4,16 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed - faster factorization of fronts with plain 1x1 pivots (#271)
+
+Fronts now eliminate runs of 1x1 pivots, and update the rest of the front, in
+block kernels. On a condensed AC-OPF KKT (positive definite, 674,574 unknowns)
+the best refactorization time drops from 521 to 317 ms on one thread, against
+360 ms for CHOLMOD 5.2.0 on the same machine. With `with_sqd_mode(true)`, which
+used to run unblocked, it drops from 470 to 275 ms. Single dense fronts of
+24 to 2048 rows are 1.8 to 3.2 times faster. Indefinite KKTs with small fronts and many 2x2 pivots do not
+change beyond noise. Factors are bit-identical.
+
 ### Changed - less memory held between factorizations (#268)
 
 - `Solver` and its permute cache each kept a copy of the input pattern
