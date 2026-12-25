@@ -4,6 +4,11 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed - MSRV 1.89 (#271)
+
+All crates now declare `rust-version = "1.89"` (was 1.85), the first version with
+stable AVX-512 intrinsics.
+
 ### Changed - faster sparse solves (#271)
 
 A solve on a large factor mostly waits for memory. The sweeps now prefetch the

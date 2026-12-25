@@ -42,14 +42,14 @@ pub(crate) fn kahip_nd_order(
     // structured KKTs before we hand the core to multilevel
     // partitioning, and its elimination order (leaves before their
     // owners) matches what AMD would do for the leaves anyway.
-    if let Some(reduced) = reduce_graph(pattern, 0.99, ReduceOptions::conservative())? {
-        if reduced.n < pattern.n {
-            stats.reduced_n = reduced.n;
-            let reduced_pat = CscPattern::new(reduced.n, &reduced.col_ptr, &reduced.row_idx)
-                .ok_or(OrderingError::MalformedInput)?;
-            let reduced_perm = kahip_nd_inner(&reduced_pat, opts, stats)?;
-            return expand_permutation(&reduced, &reduced_perm, pattern.n);
-        }
+    if let Some(reduced) = reduce_graph(pattern, 0.99, ReduceOptions::conservative())?
+        && reduced.n < pattern.n
+    {
+        stats.reduced_n = reduced.n;
+        let reduced_pat = CscPattern::new(reduced.n, &reduced.col_ptr, &reduced.row_idx)
+            .ok_or(OrderingError::MalformedInput)?;
+        let reduced_perm = kahip_nd_inner(&reduced_pat, opts, stats)?;
+        return expand_permutation(&reduced, &reduced_perm, pattern.n);
     }
 
     stats.reduced_n = pattern.n;

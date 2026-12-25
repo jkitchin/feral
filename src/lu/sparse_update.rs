@@ -806,10 +806,10 @@ impl SparseLu {
     /// (using its pre-update content `old_row`).
     fn unindex_above(&mut self, i: usize, old_row: &[(usize, f64)]) {
         for &(c, _) in old_row.iter() {
-            if c != i {
-                if let Ok(pos) = self.u_above[c].binary_search(&i) {
-                    self.u_above.remove(c, pos);
-                }
+            if c != i
+                && let Ok(pos) = self.u_above[c].binary_search(&i)
+            {
+                self.u_above.remove(c, pos);
             }
         }
     }
@@ -844,10 +844,10 @@ impl SparseLu {
 /// `u_rows` while the index is updated.
 fn index_above(u_above: &mut RowStore<usize>, i: usize, new_row: &[(usize, f64)]) {
     for &(c, _) in new_row.iter() {
-        if c != i {
-            if let Err(pos) = u_above[c].binary_search(&i) {
-                u_above.insert(c, pos, i);
-            }
+        if c != i
+            && let Err(pos) = u_above[c].binary_search(&i)
+        {
+            u_above.insert(c, pos, i);
         }
     }
 }
@@ -915,10 +915,10 @@ fn scatter_into(
 /// checked separately from the binary-searched tail.
 #[cfg(test)]
 fn get_col(row: &[(usize, f64)], c: usize) -> Option<f64> {
-    if let Some(&(dc, dv)) = row.first() {
-        if dc == c {
-            return Some(dv);
-        }
+    if let Some(&(dc, dv)) = row.first()
+        && dc == c
+    {
+        return Some(dv);
     }
     if row.len() <= 1 {
         return None;

@@ -34,11 +34,11 @@ fn csc_from_triplets(n: usize, triplets: &[(usize, usize, f64)]) -> CscMatrix {
         // Deduplicate (sum values for same row).
         let mut merged: Vec<(usize, f64)> = Vec::with_capacity(col.len());
         for (r, v) in col.drain(..) {
-            if let Some(last) = merged.last_mut() {
-                if last.0 == r {
-                    last.1 += v;
-                    continue;
-                }
+            if let Some(last) = merged.last_mut()
+                && last.0 == r
+            {
+                last.1 += v;
+                continue;
             }
             merged.push((r, v));
         }

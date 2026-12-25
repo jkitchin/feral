@@ -282,28 +282,28 @@ fn main() {
     }
 
     // --- CSV ---
-    if let Some(p) = &csv_path {
-        if let Ok(mut f) = std::fs::File::create(p) {
-            let mut hdr = String::from("family,n,nnz");
-            for (name, _) in METHODS {
-                hdr.push_str(&format!(",{name}_fill,{name}_nnzl,{name}_peakb,{name}_us"));
-            }
-            let _ = writeln!(f, "{hdr}");
-            for r in &recs {
-                let mut line = format!("{},{},{}", r.family, r.n, r.nnz);
-                for m in &r.per_method {
-                    match m {
-                        Some(m) => line.push_str(&format!(
-                            ",{},{},{},{}",
-                            m.fill, m.nnz_l, m.peak_bytes, m.time_us
-                        )),
-                        None => line.push_str(",,,,"),
-                    }
-                }
-                let _ = writeln!(f, "{line}");
-            }
-            eprintln!("wrote per-matrix CSV to {}", p.display());
+    if let Some(p) = &csv_path
+        && let Ok(mut f) = std::fs::File::create(p)
+    {
+        let mut hdr = String::from("family,n,nnz");
+        for (name, _) in METHODS {
+            hdr.push_str(&format!(",{name}_fill,{name}_nnzl,{name}_peakb,{name}_us"));
         }
+        let _ = writeln!(f, "{hdr}");
+        for r in &recs {
+            let mut line = format!("{},{},{}", r.family, r.n, r.nnz);
+            for m in &r.per_method {
+                match m {
+                    Some(m) => line.push_str(&format!(
+                        ",{},{},{},{}",
+                        m.fill, m.nnz_l, m.peak_bytes, m.time_us
+                    )),
+                    None => line.push_str(",,,,"),
+                }
+            }
+            let _ = writeln!(f, "{line}");
+        }
+        eprintln!("wrote per-matrix CSV to {}", p.display());
     }
 
     // --- aggregate ---

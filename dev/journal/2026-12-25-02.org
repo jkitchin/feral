@@ -23,3 +23,9 @@ CHOLMOD 65. All 138 solution digests unchanged.
 Kept y[j] in a register over a column in CscMatrix::symv (12% of a refined solve). Bits
 unchanged, but no gain: refined 651/670 ms without, 647/657 with. The matvec waits for
 memory too. Reverted.
+
+* 17:30 :msrv:issue271:decision:
+MSRV raised to 1.89 on the user's word. `cargo +1.89 check --workspace --all-targets
+--locked` passes, and so does the python crate. Clippy reported 41 newly allowed
+rewrites (26 let chains, 9 is_multiple_of, 6 as_chunks); applied with --fix and read
+through. 555 factor digests unchanged.

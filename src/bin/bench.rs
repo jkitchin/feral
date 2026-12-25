@@ -2066,10 +2066,10 @@ fn main() {
             });
         }
     }
-    if let Some(mut w) = dump_writer.take() {
-        if let Err(e) = w.flush() {
-            eprintln!("warning: CSV flush failed: {}", e);
-        }
+    if let Some(mut w) = dump_writer.take()
+        && let Err(e) = w.flush()
+    {
+        eprintln!("warning: CSV flush failed: {}", e);
     }
 
     // Streaming bench: parse-failed matrices were counted in sp_total but

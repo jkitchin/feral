@@ -98,10 +98,10 @@ fn main() {
     println!("  min_pivot_mag : {:?}", solver.min_pivot_magnitude());
     println!("  max_pivot_mag : {:?}", solver.max_pivot_magnitude());
     println!("  min_diagonal  : {:?}", solver.min_diagonal());
-    if let (Some(lo), Some(hi)) = (solver.min_pivot_magnitude(), solver.max_pivot_magnitude()) {
-        if lo > 0.0 {
-            println!("  pivot spread  : {:.3e}", hi / lo);
-        }
+    if let (Some(lo), Some(hi)) = (solver.min_pivot_magnitude(), solver.max_pivot_magnitude())
+        && lo > 0.0
+    {
+        println!("  pivot spread  : {:.3e}", hi / lo);
     }
 
     if !matches!(

@@ -1475,39 +1475,37 @@ pub fn factor(
         // / :3779) and fall back to a 1×1 pivot when it fails. No-op at the
         // default `static_pivot_floor == 0` (perturbation never fires), so
         // the BK 2×2 path is byte-identical there.
-        if params.static_pivot_floor > 0.0 {
-            if let Some((pd11, pd22)) =
+        if params.static_pivot_floor > 0.0
+            && let Some((pd11, pd22)) =
                 perturb_2x2_to_floor(d11_v, d21_v, d22_v, params.static_pivot_floor)
-            {
-                if ssids_det_floor_fail(pd11, d21_v, pd22) {
-                    match params.on_zero_pivot {
-                        ZeroPivotAction::Fail => {
-                            return Err(FeralError::NumericallyRankDeficient);
-                        }
-                        ZeroPivotAction::ForceAccept | ZeroPivotAction::PerturbToEps { .. } => {
-                            needs_refinement = true;
-                        }
-                    }
-                    let (ng, nr) = do_1x1_pivot(
-                        &mut a,
-                        n,
-                        k,
-                        gamma0,
-                        params,
-                        &mut pos,
-                        &mut neg,
-                        &mut zero,
-                        &mut needs_refinement,
-                        &mut n_tiny,
-                        &mut n_threshold_fail_accepts,
-                    )?;
-                    fused_gamma0 = ng;
-                    fused_r = nr;
-                    have_fused = k + 1 < n;
-                    k += 1;
-                    continue;
+            && ssids_det_floor_fail(pd11, d21_v, pd22)
+        {
+            match params.on_zero_pivot {
+                ZeroPivotAction::Fail => {
+                    return Err(FeralError::NumericallyRankDeficient);
+                }
+                ZeroPivotAction::ForceAccept | ZeroPivotAction::PerturbToEps { .. } => {
+                    needs_refinement = true;
                 }
             }
+            let (ng, nr) = do_1x1_pivot(
+                &mut a,
+                n,
+                k,
+                gamma0,
+                params,
+                &mut pos,
+                &mut neg,
+                &mut zero,
+                &mut needs_refinement,
+                &mut n_tiny,
+                &mut n_threshold_fail_accepts,
+            )?;
+            fused_gamma0 = ng;
+            fused_r = nr;
+            have_fused = k + 1 < n;
+            k += 1;
+            continue;
         }
 
         let (ng, nr) = do_2x2_pivot(
@@ -5013,58 +5011,56 @@ fn scalar_pivot_step(
     // gamma0 is `max_{i>k} |a[i,k]|` — for the in-place column-k
     // factor, MAXFROMM captured exactly this set after pivot k-1.
     // Bit-identical to the full-scan BK 1×1 path that follows.
-    if use_maxfromm {
-        if let Some(mf) = cached {
-            let akk = a[k * nrow + k].abs();
-            // Issue #123: a cached `mf == 0.0` (all-zero trailing column, e.g.
-            // exact fp cancellation from duplicate columns) is a cache MISS, not
-            // a hit. The gate `akk >= alpha * mf` is unconditionally true at
-            // `mf == 0.0` (`0 ≥ 0`), which would route a zero column through the
-            // rook-rescue path — but Plain's full scan hits `gamma0 == 0.0` and
-            // takes the dedicated zero-column branch (`count_1x1_inertia` +
-            // identity L column, below). Those differ under `may_delay` (Delayed
-            // vs counted-in-place) and `ForceAccept` (D zeroed vs tiny value
-            // kept), breaking the documented Plain/Maxfromm bit-parity. Falling
-            // through re-scans and lands in the same zero-column branch — the
-            // cache only ever accelerates the common nonzero case.
-            if mf != 0.0 && akk >= alpha * mf {
-                let outcome = try_reject_1x1_with_rook_rescue(
-                    a,
-                    nrow,
-                    ncol,
-                    k,
-                    mf,
-                    may_delay,
-                    allow_rook,
-                    params,
-                    perm,
-                    pos,
-                    neg,
-                    zero,
-                    needs_refinement,
-                    n_rook_rescues,
-                    n_tiny,
-                    n_threshold_fail_accepts,
-                    &[],
-                )?;
-                return finish_1x1_outcome(
-                    outcome,
-                    a,
-                    nrow,
-                    k,
-                    subdiag,
-                    pos,
-                    neg,
-                    zero,
-                    params.fma,
-                    defer,
-                    Some(cached_maxfromm),
-                );
-            }
-            // Diagonal too small relative to cached MAXFROMM — fall
-            // through to full scan. `cached_maxfromm` is already
-            // cleared (we `.take()`d it above).
+    if use_maxfromm && let Some(mf) = cached {
+        let akk = a[k * nrow + k].abs();
+        // Issue #123: a cached `mf == 0.0` (all-zero trailing column, e.g.
+        // exact fp cancellation from duplicate columns) is a cache MISS, not
+        // a hit. The gate `akk >= alpha * mf` is unconditionally true at
+        // `mf == 0.0` (`0 ≥ 0`), which would route a zero column through the
+        // rook-rescue path — but Plain's full scan hits `gamma0 == 0.0` and
+        // takes the dedicated zero-column branch (`count_1x1_inertia` +
+        // identity L column, below). Those differ under `may_delay` (Delayed
+        // vs counted-in-place) and `ForceAccept` (D zeroed vs tiny value
+        // kept), breaking the documented Plain/Maxfromm bit-parity. Falling
+        // through re-scans and lands in the same zero-column branch — the
+        // cache only ever accelerates the common nonzero case.
+        if mf != 0.0 && akk >= alpha * mf {
+            let outcome = try_reject_1x1_with_rook_rescue(
+                a,
+                nrow,
+                ncol,
+                k,
+                mf,
+                may_delay,
+                allow_rook,
+                params,
+                perm,
+                pos,
+                neg,
+                zero,
+                needs_refinement,
+                n_rook_rescues,
+                n_tiny,
+                n_threshold_fail_accepts,
+                &[],
+            )?;
+            return finish_1x1_outcome(
+                outcome,
+                a,
+                nrow,
+                k,
+                subdiag,
+                pos,
+                neg,
+                zero,
+                params.fma,
+                defer,
+                Some(cached_maxfromm),
+            );
         }
+        // Diagonal too small relative to cached MAXFROMM — fall
+        // through to full scan. `cached_maxfromm` is already
+        // cleared (we `.take()`d it above).
     }
 
     // Find max |A[i,k]| for i in (k, ncol) — restricted to fully-summed rows

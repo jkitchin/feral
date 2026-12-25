@@ -158,10 +158,10 @@ fn main() {
     println!("raw matrix min |A_ii| (before factor):");
     for p in 6..=14u32 {
         let path = PathBuf::from(format!("{}/near_singular_eps_{}.mtx", stem, p));
-        if let Ok(mtx) = read_mtx(&path) {
-            if let Ok(csc) = mtx.to_csc() {
-                println!("  p={:>2}: min|A_ii| = {:.3e}", p, min_abs_diag(&csc));
-            }
+        if let Ok(mtx) = read_mtx(&path)
+            && let Ok(csc) = mtx.to_csc()
+        {
+            println!("  p={:>2}: min|A_ii| = {:.3e}", p, min_abs_diag(&csc));
         }
     }
 

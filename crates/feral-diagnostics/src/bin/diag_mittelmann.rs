@@ -240,50 +240,49 @@ fn run_one(mtx_path: &Path, agg: &mut Aggregate, verbose: bool, max_n: usize) ->
 
     // Residual gate (only when the sidecar provides a finite RHS).
     let mut residual_rel = f64::NAN;
-    if let Some(ref sc) = sidecar {
-        if let Some(rhs) = sc.finite_rhs() {
-            if rhs.len() == csc.n {
-                match solve_sparse_refined(&csc, &factors, &rhs) {
-                    Ok(x) => {
-                        let mut ax = vec![0.0; csc.n];
-                        csc.symv(&x, &mut ax);
-                        let mut r2 = 0.0;
-                        let mut b2 = 0.0;
-                        for i in 0..csc.n {
-                            let r = ax[i] - rhs[i];
-                            r2 += r * r;
-                            b2 += rhs[i] * rhs[i];
-                        }
-                        residual_rel = if b2 > 0.0 {
-                            (r2 / b2).sqrt()
-                        } else {
-                            r2.sqrt()
-                        };
-                        agg.residuals.push(residual_rel);
-                        if residual_rel > agg.worst_residual {
-                            agg.worst_residual = residual_rel;
-                            agg.worst_residual_name = name.clone();
-                        }
-                        let tol = (csc.n as f64) * f64::EPSILON * 1e6;
-                        if !(residual_rel.is_finite() && residual_rel <= tol) {
-                            agg.n_residual_fail += 1;
-                            pr.residual_fail = true;
-                            if verbose {
-                                println!(
-                                    "    {:30}  RES_FAIL  rel_res={:.3e} tol={:.3e}",
-                                    name, residual_rel, tol
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        agg.n_num_err += 1;
-                        if verbose {
-                            println!("    {:30}  SOLVE_ERR  {}", name, e);
-                        }
-                        return pr;
+    if let Some(ref sc) = sidecar
+        && let Some(rhs) = sc.finite_rhs()
+        && rhs.len() == csc.n
+    {
+        match solve_sparse_refined(&csc, &factors, &rhs) {
+            Ok(x) => {
+                let mut ax = vec![0.0; csc.n];
+                csc.symv(&x, &mut ax);
+                let mut r2 = 0.0;
+                let mut b2 = 0.0;
+                for i in 0..csc.n {
+                    let r = ax[i] - rhs[i];
+                    r2 += r * r;
+                    b2 += rhs[i] * rhs[i];
+                }
+                residual_rel = if b2 > 0.0 {
+                    (r2 / b2).sqrt()
+                } else {
+                    r2.sqrt()
+                };
+                agg.residuals.push(residual_rel);
+                if residual_rel > agg.worst_residual {
+                    agg.worst_residual = residual_rel;
+                    agg.worst_residual_name = name.clone();
+                }
+                let tol = (csc.n as f64) * f64::EPSILON * 1e6;
+                if !(residual_rel.is_finite() && residual_rel <= tol) {
+                    agg.n_residual_fail += 1;
+                    pr.residual_fail = true;
+                    if verbose {
+                        println!(
+                            "    {:30}  RES_FAIL  rel_res={:.3e} tol={:.3e}",
+                            name, residual_rel, tol
+                        );
                     }
                 }
+            }
+            Err(e) => {
+                agg.n_num_err += 1;
+                if verbose {
+                    println!("    {:30}  SOLVE_ERR  {}", name, e);
+                }
+                return pr;
             }
         }
     }

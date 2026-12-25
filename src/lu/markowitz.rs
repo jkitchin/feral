@@ -861,10 +861,10 @@ pub(super) fn markowitz_factor(
                 }
                 continue;
             }
-            if let Some((bc, _, _, _)) = best {
-                if c.saturating_sub(1) * minr.saturating_sub(1) > bc {
-                    break;
-                }
+            if let Some((bc, _, _, _)) = best
+                && c.saturating_sub(1) * minr.saturating_sub(1) > bc
+            {
+                break;
             }
             cheap.pop();
             heap_cnt[j] -= 1;

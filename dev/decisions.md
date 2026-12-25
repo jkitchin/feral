@@ -8752,3 +8752,12 @@ in the two entries above means dev/journal/2026-12-20-03.org.
   see no pulp type.
 - `sqd_mode` uses the same kernels in blocks. Its contract checks and the column
   and pivot it reports are unchanged.
+
+## 2026-12-25: MSRV 1.89 (#271)
+
+- Every crate declares `rust-version = "1.89"` and the CI `msrv` job checks that
+  version. Chosen by the user, to allow AVX-512 kernels without a cargo feature:
+  their intrinsics are stable since 1.89. Supersedes MSRV 1.85 of 2026-11-19.
+- Clippy follows the declared version, so 41 places moved to `let` chains,
+  `is_multiple_of` and `as_chunks`, by its own fixes. No behavior change: factor
+  digests of all in-repo matrices are unchanged.

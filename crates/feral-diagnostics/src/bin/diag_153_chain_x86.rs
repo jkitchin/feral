@@ -366,14 +366,13 @@ fn main() {
             let mut best: Option<feral::ProfileReport> = None;
             for _ in 0..if count == 0 { 21 } else { count } {
                 factor(&mut p, &m, &inertia);
-                if let Some(r) = p.profile_report() {
-                    if best
+                if let Some(r) = p.profile_report()
+                    && best
                         .as_ref()
                         .map(|b| r.total_us < b.total_us)
                         .unwrap_or(true)
-                    {
-                        best = Some(r);
-                    }
+                {
+                    best = Some(r);
                 }
             }
             if let Some(r) = best {

@@ -9,7 +9,7 @@ quotient-graph algorithm of Amestoy, Davis and Duff (1996, 2004).
   the pinned oracle fixture suite.
 - **License:** MIT
 - **Dependencies:** none in the runtime library.
-- **MSRV:** stable Rust, edition 2021. No `unsafe`.
+- **MSRV:** Rust 1.89, edition 2024. No `unsafe`.
 
 ## What AMD does
 

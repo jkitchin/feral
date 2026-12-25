@@ -8,7 +8,7 @@ from the published papers.
 - **License:** MIT
 - **Dependencies:** `feral-ordering-core`, `feral-amd` (small-leaf
   base case), `feral-metis` (multilevel coarsening plumbing).
-- **MSRV:** stable Rust, edition 2021. No `unsafe`.
+- **MSRV:** Rust 1.89, edition 2024. No `unsafe`.
 
 ## What KaHIP does
 

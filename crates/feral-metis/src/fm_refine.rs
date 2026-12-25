@@ -99,7 +99,7 @@ pub fn refine_bisection(
         let mut pops = 0usize;
         while let Some((_, Reverse(v), stamp)) = heap.pop() {
             pops += 1;
-            if pops % HEAP_POLL_STRIDE == 0 && feral_ordering_core::interrupt::poll() {
+            if pops.is_multiple_of(HEAP_POLL_STRIDE) && feral_ordering_core::interrupt::poll() {
                 break;
             }
             let vu = v as usize;
@@ -393,7 +393,7 @@ pub fn refine_separator_fm(
         let mut pops = 0usize;
         while let Some((key, Reverse(v))) = heap.pop() {
             pops += 1;
-            if pops % HEAP_POLL_STRIDE == 0 && feral_ordering_core::interrupt::poll() {
+            if pops.is_multiple_of(HEAP_POLL_STRIDE) && feral_ordering_core::interrupt::poll() {
                 break;
             }
             if labels[v] != PART_SEP || moved[v] {
@@ -808,7 +808,7 @@ mod tests {
             .map(|k| {
                 let r = (k as usize) / 4;
                 let c = (k as usize) % 4;
-                if (r + c) % 2 == 0 {
+                if (r + c).is_multiple_of(2) {
                     PART_A
                 } else {
                     PART_B

@@ -213,11 +213,11 @@ impl BandGraph {
             for k in lo..hi {
                 let u = graph.adjncy[k] as usize;
                 let w = graph.adjwgt[k];
-                if let Some(&su) = sub_of_orig.get(u) {
-                    if su >= 0 {
-                        adj[sv as usize].push((su, w));
-                        continue;
-                    }
+                if let Some(&su) = sub_of_orig.get(u)
+                    && su >= 0
+                {
+                    adj[sv as usize].push((su, w));
+                    continue;
                 }
                 // u is out-of-band: route to its anchor.
                 if labels[u] == PART_A {
@@ -322,7 +322,7 @@ fn refine_band(
         let mut pops = 0usize;
         while let Some((_, Reverse(v), stamp)) = heap.pop() {
             pops += 1;
-            if pops % HEAP_POLL_STRIDE == 0 && feral_ordering_core::interrupt::poll() {
+            if pops.is_multiple_of(HEAP_POLL_STRIDE) && feral_ordering_core::interrupt::poll() {
                 break;
             }
             let vu = v as usize;

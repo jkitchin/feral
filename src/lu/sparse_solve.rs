@@ -439,12 +439,12 @@ impl SparseLu {
     /// the rows the solution depends on rather than on all `m`; see
     /// [`SparseLu::usolve_over`].
     fn usolve(&self, s: &mut [f64], rw: &mut ReachWork) -> Result<(), FeralError> {
-        if let Some(cap) = self.reach_cap(rw) {
-            if self.u_reach(s, rw, cap) {
-                let res = self.usolve_over(s, rw.list.iter().copied());
-                rw.list.clear();
-                return res;
-            }
+        if let Some(cap) = self.reach_cap(rw)
+            && self.u_reach(s, rw, cap)
+        {
+            let res = self.usolve_over(s, rw.list.iter().copied());
+            rw.list.clear();
+            return res;
         }
         // Dense back-substitution in `uperm` order: process positions by
         // *decreasing* triangular rank. Each row's pivot is its diagonal entry
@@ -569,19 +569,19 @@ impl SparseLu {
     /// Back solve `Lᵀ v = s` (`Lᵀ` unit upper), in place. Reach-limited when
     /// [`LuParams::hyper_sparse_max_density`] admits it (issue #161B).
     fn lt_solve(&self, s: &mut [f64], rw: &mut ReachWork) {
-        if let Some(cap) = self.reach_cap(rw) {
-            if self.lt_reach(s, rw, cap) {
-                for &k in rw.list.iter() {
-                    let mut acc = s[k];
-                    let (lo, hi) = (self.l_col_ptr[k], self.l_col_ptr[k + 1]);
-                    for idx in lo..hi {
-                        acc -= self.l_val[idx] * s[self.l_row_idx[idx]];
-                    }
-                    s[k] = acc;
+        if let Some(cap) = self.reach_cap(rw)
+            && self.lt_reach(s, rw, cap)
+        {
+            for &k in rw.list.iter() {
+                let mut acc = s[k];
+                let (lo, hi) = (self.l_col_ptr[k], self.l_col_ptr[k + 1]);
+                for idx in lo..hi {
+                    acc -= self.l_val[idx] * s[self.l_row_idx[idx]];
                 }
-                rw.list.clear();
-                return;
+                s[k] = acc;
             }
+            rw.list.clear();
+            return;
         }
         for k in (0..self.m).rev() {
             let mut acc = s[k];

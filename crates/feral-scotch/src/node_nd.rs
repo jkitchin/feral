@@ -53,14 +53,14 @@ pub(crate) fn scotch_nd_order(
     let n = graph.nvtxs as usize;
 
     // -- Top-level graph compression.
-    if opts.compress {
-        if let Some(cg) = compress_graph(&graph, opts.compress_ratio) {
-            stats.n_compressed_out = (n - cg.graph.nvtxs as usize) as u32;
-            let mut sub_iperm: Vec<i32> = vec![-1; cg.graph.nvtxs as usize];
-            let mut rng = SplitMix::new(opts.seed);
-            run_top(&cg.graph, &mut sub_iperm, opts, &mut rng, stats)?;
-            return expand_perm(&cg.vertex_map, &sub_iperm, n);
-        }
+    if opts.compress
+        && let Some(cg) = compress_graph(&graph, opts.compress_ratio)
+    {
+        stats.n_compressed_out = (n - cg.graph.nvtxs as usize) as u32;
+        let mut sub_iperm: Vec<i32> = vec![-1; cg.graph.nvtxs as usize];
+        let mut rng = SplitMix::new(opts.seed);
+        run_top(&cg.graph, &mut sub_iperm, opts, &mut rng, stats)?;
+        return expand_perm(&cg.vertex_map, &sub_iperm, n);
     }
 
     let mut iperm: Vec<i32> = vec![-1; n];

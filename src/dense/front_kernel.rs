@@ -93,17 +93,15 @@ fn update_column<S: pulp::Simd, const FMA: bool>(
 
     let (cells, _) = S::as_mut_simd_f64s(&mut dst[body..]);
     let mut at = body;
-    let mut blocks = cells.chunks_exact_mut(4);
-    for block in &mut blocks {
-        let mut acc = [block[0], block[1], block[2], block[3]];
-        fold_column::<S, FMA, 4>(simd, &mut acc, src, at, w, offsets);
-        block.copy_from_slice(&acc);
-        for x in acc {
+    let (blocks, rest) = cells.as_chunks_mut::<4>();
+    for block in blocks {
+        fold_column::<S, FMA, 4>(simd, block, src, at, w, offsets);
+        for &x in &*block {
             max = simd.max_f64s(simd.abs_f64s(x), max);
         }
         at += 4 * lanes;
     }
-    for cell in blocks.into_remainder() {
+    for cell in rest {
         let mut acc = [*cell];
         fold_column::<S, FMA, 1>(simd, &mut acc, src, at, w, offsets);
         *cell = acc[0];
@@ -275,7 +273,7 @@ fn fold_tile<S: pulp::Simd, const FMA: bool, const N: usize>(
     source: Source<'_>,
     b: &[f64],
 ) {
-    for (q, b) in b.chunks_exact(NR).enumerate() {
+    for (q, b) in b.as_chunks::<NR>().0.iter().enumerate() {
         let (l, _) = S::as_simd_f64s(&source.rows[q * source.stride..][..MR]);
         for (t, &bj) in tile.iter_mut().zip(b) {
             let (t, _) = S::as_mut_simd_f64s(&mut t[..]);
@@ -313,7 +311,14 @@ impl<const FMA: bool> TrailingUpdate<'_, FMA> {
     fn columns<S: pulp::Simd, const N: usize>(&mut self, simd: S, col: usize) {
         let nrow = self.nrow;
         let n_elim = self.d_panel.len();
-        for (q, (b, &d)) in self.b.chunks_exact_mut(NR).zip(self.d_panel).enumerate() {
+        for (q, (b, &d)) in self
+            .b
+            .as_chunks_mut::<NR>()
+            .0
+            .iter_mut()
+            .zip(self.d_panel)
+            .enumerate()
+        {
             let l = &self.head[(self.first_col + q) * nrow + col..][..N];
             for (b, &l) in b.iter_mut().zip(l) {
                 *b = l * d;
@@ -393,7 +398,7 @@ pub(crate) fn trailing_update(
     b: &mut Vec<f64>,
 ) {
     let n_elim = d_panel.len();
-    assert!(nrow >= MIN_ROWS && block.len() % nrow == 0);
+    assert!(nrow >= MIN_ROWS && block.len().is_multiple_of(nrow));
     assert!(first_col + n_elim <= col_start && col_start + block.len() / nrow <= nrow);
     if b.len() < n_elim * NR {
         b.resize(n_elim * NR, 0.0);
@@ -409,7 +414,7 @@ pub(crate) fn trailing_update(
         }
         for (t, tile) in packed[..len].chunks_exact_mut(n_elim * MR).enumerate() {
             let at = nrow - (t + 1) * MR;
-            for (q, out) in tile.chunks_exact_mut(MR).enumerate() {
+            for (q, out) in tile.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
                 out.copy_from_slice(&head[(first_col + q) * nrow + at..][..MR]);
             }
         }

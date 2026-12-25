@@ -518,10 +518,10 @@ fn contrib_offsets(nodes: &[NodeFactors]) -> Vec<usize> {
 fn build_children(node_parents: &[Option<usize>], n_nodes: usize) -> Vec<Vec<usize>> {
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
     for (c, p) in node_parents.iter().enumerate() {
-        if let Some(p) = p {
-            if *p < n_nodes {
-                children[*p].push(c);
-            }
+        if let Some(p) = p
+            && *p < n_nodes
+        {
+            children[*p].push(c);
         }
     }
     // node_parents is filled by ascending child index, so each list is

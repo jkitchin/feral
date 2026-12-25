@@ -68,15 +68,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("{a}: factor failed mid-loop: {status:?}");
                 break;
             }
-            if let Some(report) = solver.profile_report() {
-                if report.total_us > 0 && wall_us < best {
-                    best = wall_us;
-                    keep = [
-                        report.prologue_us,
-                        report.prologue_breakdown.scaling_us,
-                        report.prologue_breakdown.permute_us,
-                    ];
-                }
+            if let Some(report) = solver.profile_report()
+                && report.total_us > 0
+                && wall_us < best
+            {
+                best = wall_us;
+                keep = [
+                    report.prologue_us,
+                    report.prologue_breakdown.scaling_us,
+                    report.prologue_breakdown.permute_us,
+                ];
             }
         }
         if best == u64::MAX {

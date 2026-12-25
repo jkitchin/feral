@@ -107,10 +107,10 @@ fn numeric_params() -> NumericParams {
 fn parse_reps() -> usize {
     let args: Vec<String> = std::env::args().collect();
     for w in args.windows(2) {
-        if w[0] == "--reps" {
-            if let Ok(n) = w[1].parse::<usize>() {
-                return n.max(1);
-            }
+        if w[0] == "--reps"
+            && let Ok(n) = w[1].parse::<usize>()
+        {
+            return n.max(1);
         }
     }
     3
