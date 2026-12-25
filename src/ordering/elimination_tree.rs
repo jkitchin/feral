@@ -139,10 +139,10 @@ impl EliminationTree {
         // before its parent, so parent's `first` folds in children.
         let mut first = post_of.clone();
         for &node in post {
-            if let Some(p) = self.parent[node] {
-                if first[node] < first[p] {
-                    first[p] = first[node];
-                }
+            if let Some(p) = self.parent[node]
+                && first[node] < first[p]
+            {
+                first[p] = first[node];
             }
         }
         first

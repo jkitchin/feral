@@ -4,6 +4,39 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed - MSRV 1.89 (#271)
+
+All crates now declare `rust-version = "1.89"` (was 1.85), the first version with
+stable AVX-512 intrinsics. Projects that depend on FERAL need Rust 1.89 or newer to
+build this version.
+
+### Changed - AVX-512 in the front kernels (#271)
+
+On CPUs that have it, fronts of 64 rows or more are factored with AVX-512. Dense
+fronts of 300 to 2048 rows take 27-34% less time than before, the condensed
+AC-OPF KKT described below about 5% less, and the uncondensed KKT of the same case 8% less
+(measured on one Xeon). The panel kernel also got faster with AVX2, by up to 21%
+on fronts of 90 to 512 rows. Factors are bit-identical on every CPU.
+
+### Changed - faster sparse solves (#271)
+
+A solve on a large factor mostly waits for memory. The sweeps now prefetch the
+fronts ahead when L has at least 16 MB, and the forward sweep eliminates four
+columns at a time. On the condensed AC-OPF KKT below, a solve takes 62 instead of
+88 ms, about as long as CHOLMOD's, and a refined solve 570 instead of 690 ms.
+Factors that fit in the cache solve 9% faster on average over the in-repo
+matrices. Solutions are bit-identical.
+
+### Changed - faster factorization of fronts with plain 1x1 pivots (#271)
+
+Fronts now eliminate runs of 1x1 pivots, and update the rest of the front, in
+block kernels. On a condensed AC-OPF KKT (positive definite, 674,574 unknowns)
+the best refactorization time drops from 521 to 317 ms on one thread, against
+360 ms for CHOLMOD 5.2.0 on the same machine. With `with_sqd_mode(true)`, which
+used to run unblocked, it drops from 470 to 275 ms. Single dense fronts of
+24 to 2048 rows are 1.8 to 3.2 times faster. Indefinite KKTs with small fronts and many 2x2 pivots do not
+change beyond noise. Factors are bit-identical.
+
 ### Changed - cheaper assembly of contribution blocks (#267)
 
 - A contribution block no longer allocates a list of its rows. They are the

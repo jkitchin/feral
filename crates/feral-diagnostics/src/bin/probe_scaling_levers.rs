@@ -1115,10 +1115,10 @@ fn decision_table() {
                     lose += 1
                 }
             }
-            if let Some(rev) = &revs[i] {
-                if route(rev, a_sym, b_sym) == r {
-                    inv += 1;
-                }
+            if let Some(rev) = &revs[i]
+                && route(rev, a_sym, b_sym) == r
+            {
+                inv += 1;
             }
         }
         println!(

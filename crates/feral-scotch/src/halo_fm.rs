@@ -83,7 +83,7 @@ pub fn halo_fm_refine(
         let mut pops = 0usize;
         while let Some((_, Reverse(v), stamp)) = heap.pop() {
             pops += 1;
-            if pops % HEAP_POLL_STRIDE == 0 && feral_ordering_core::interrupt::poll() {
+            if pops.is_multiple_of(HEAP_POLL_STRIDE) && feral_ordering_core::interrupt::poll() {
                 break;
             }
             let vu = v as usize;

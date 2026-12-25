@@ -8764,3 +8764,50 @@ in the two entries above means dev/journal/2026-12-20-03.org.
 - Consequence: a parallel `Solver` just inside its `max_factor_bytes` budget may
   now run the sequential driver.
 - Extends the 2026-11-24 entry on #249.
+
+## 2026-12-25: plain 1x1 pivots run in block kernels (#271)
+
+- `src/dense/front_kernel.rs` eliminates a run of 1x1 pivots that need no swap,
+  rejection or perturbation in one call, and updates the rest of the front in
+  8x4 tiles. All other pivots keep their old code. Per element the operations and
+  their order are unchanged, so results are bit-identical; the scalar kernel
+  `factor_frontal` uses none of it and stays the oracle.
+- The kernels read and write whole vectors that can cross the diagonal, so the
+  strict upper triangle of a front is overwritten. It was already undefined.
+- pulp is now used in two files of `src/dense`, `schur_kernel.rs` and
+  `front_kernel.rs`. Extends the interface boundary of 2026-04-14: callers still
+  see no pulp type.
+- `sqd_mode` uses the same kernels in blocks. Its contract checks and the column
+  and pivot it reports are unchanged.
+
+## 2026-12-25: MSRV 1.89 (#271)
+
+- Every crate declares `rust-version = "1.89"` and the CI `msrv` job checks that
+  version. Chosen by the user, to allow AVX-512 kernels without a cargo feature:
+  their intrinsics are stable since 1.89. Supersedes MSRV 1.85 of 2026-11-19.
+- Clippy follows the declared version, so 41 places moved to `let` chains,
+  `is_multiple_of` and `as_chunks`, by its own fixes. No behavior change: factor
+  digests of all in-repo matrices are unchanged.
+
+## 2026-12-25: large factors are prefetched in the solve (#271)
+
+- Every solve core asks for the fronts ahead when L has at least 16 MB
+  (`src/numeric/prefetch.rs`). The threshold is a constant, not derived from
+  the host's cache; it affects speed only, never bits.
+- L stays one allocation per front. A contiguous copy sped solves up less and cost
+  85-93 ms per factorization of the condensed AC-OPF KKT.
+- The backward sweep keeps its ordered scalar sums, so solution bits do not
+  change. Vector sums would help large fronts that fit in the cache.
+
+## 2026-12-25: AVX-512 on by default in the front kernels (#271)
+
+- pulp's `x86-v4` feature is always on. `front_kernel.rs` uses AVX-512, detected at
+  run time, for fronts of 64 rows or more; smaller ones are up to 11% (25 ns) slower
+  with it. Tiles have 24 rows with 8 lanes, 8 rows otherwise. Bits depend on
+  neither.
+- `schur_kernel.rs` (2x2 pivots, packed tiles) and `solve_kernel.rs` stay on AVX2.
+  Their tiles hold one vector per column, which AVX-512 does not speed up, and
+  they are about 5% of an indefinite refactorization.
+- Supersedes the 2026-12-25 entry in `tried-and-rejected.md` on AVX-512 behind a
+  cargo feature: that prototype kept the 8-row tile, and MSRV 1.89 removes the need
+  for a feature.

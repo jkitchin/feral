@@ -6,7 +6,7 @@ quotient-graph framework of Amestoy (1999).
 
 - **License:** MIT
 - **Dependencies:** `feral-ordering-core` only.
-- **MSRV:** stable Rust, edition 2021. No `unsafe`.
+- **MSRV:** Rust 1.89, edition 2024. No `unsafe`.
 
 ## What AMF does
 

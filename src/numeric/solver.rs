@@ -1732,12 +1732,12 @@ impl Solver {
             // Adopt the winner's symbolic analysis. Safe because the
             // probe factored this exact matrix, so its cached pattern
             // and fingerprint describe `matrix`.
-            if let Some(p) = probes.into_iter().nth(w).flatten() {
-                if p.last_symbolic.is_some() {
-                    self.last_symbolic = p.last_symbolic;
-                    self.last_pattern = p.last_pattern;
-                    self.last_pattern_fingerprint = p.last_pattern_fingerprint;
-                }
+            if let Some(p) = probes.into_iter().nth(w).flatten()
+                && p.last_symbolic.is_some()
+            {
+                self.last_symbolic = p.last_symbolic;
+                self.last_pattern = p.last_pattern;
+                self.last_pattern_fingerprint = p.last_pattern_fingerprint;
             }
         }
     }
@@ -1997,15 +1997,15 @@ impl Solver {
                     report.trials[j].adopted = true;
                     let old_origin =
                         std::mem::replace(&mut self.reanalysis_state.incumbent_origin, new.origin);
-                    if let Some(mut old) = self.last_symbolic.replace(new.sym) {
-                        if old.resolved_preprocess == OrderingPreprocess::LdltCompress {
-                            old.cached_mc64 = None;
-                            stored.push(StoredAnalysis {
-                                sym: old,
-                                origin: old_origin,
-                                predicted: inc_pred,
-                            });
-                        }
+                    if let Some(mut old) = self.last_symbolic.replace(new.sym)
+                        && old.resolved_preprocess == OrderingPreprocess::LdltCompress
+                    {
+                        old.cached_mc64 = None;
+                        stored.push(StoredAnalysis {
+                            sym: old,
+                            origin: old_origin,
+                            predicted: inc_pred,
+                        });
                     }
                     self.last_factors = Some(f);
                     self.last_inertia = Some(i);
@@ -2032,10 +2032,10 @@ impl Solver {
         }
         // A value-dependent fresh analysis that was not adopted is kept as
         // a candidate for a later event.
-        if let Some(f) = fresh {
-            if f.sym.resolved_preprocess == OrderingPreprocess::LdltCompress {
-                stored.push(f);
-            }
+        if let Some(f) = fresh
+            && f.sym.resolved_preprocess == OrderingPreprocess::LdltCompress
+        {
+            stored.push(f);
         }
         while stored.len() > p.max_stored {
             stored.remove(0);
@@ -2375,10 +2375,10 @@ impl Solver {
         // resolved strategy directly — mirrors MUMPS ICNTL(7) / SSIDS
         // `options%ordering`: decide once at first call, persist for
         // every refactor on the cached structure.
-        if matches!(effective_params.scaling, ScalingStrategy::Auto) {
-            if let Some(picked) = &self.auto_picked_strategy {
-                effective_params.scaling = picked.clone();
-            }
+        if matches!(effective_params.scaling, ScalingStrategy::Auto)
+            && let Some(picked) = &self.auto_picked_strategy
+        {
+            effective_params.scaling = picked.clone();
         }
 
         // Step 3.8: Track B2 — value-bounded MC64 scaling cache. When
@@ -2816,38 +2816,37 @@ impl Solver {
                 // escalation latch survives the recursive re-factor).
                 if !self.ordering_escalated
                     && self.snode_params.preprocess == crate::symbolic::OrderingPreprocess::Auto
+                    && let Some(limit) = self.ordering_escalation_growth
                 {
-                    if let Some(limit) = self.ordering_escalation_growth {
-                        // Issue #237: the O(1) preprocess test runs first
-                        // and the pivot extent is computed in one pass
-                        // (it was two: min and max each walked every
-                        // node's D, ~6 ms per call at 80k supernodes).
-                        // All three conditions are pure, so the order
-                        // changes no outcome.
-                        let dropped_compress = self.last_symbolic.as_ref().is_some_and(|s| {
-                            s.resolved_preprocess == crate::symbolic::OrderingPreprocess::None
-                        });
-                        let growth = if dropped_compress {
-                            match self
-                                .last_factors
-                                .as_ref()
-                                .and_then(|f| f.pivot_magnitude_extent())
-                            {
-                                Some((mn, mx)) if mn > 0.0 => mx / mn,
-                                _ => 0.0,
-                            }
-                        } else {
-                            0.0
-                        };
-                        if dropped_compress
-                            && growth > limit
-                            && crate::symbolic::pick_ordering_preprocess(matrix)
-                                == crate::symbolic::OrderingPreprocess::LdltCompress
+                    // Issue #237: the O(1) preprocess test runs first
+                    // and the pivot extent is computed in one pass
+                    // (it was two: min and max each walked every
+                    // node's D, ~6 ms per call at 80k supernodes).
+                    // All three conditions are pure, so the order
+                    // changes no outcome.
+                    let dropped_compress = self.last_symbolic.as_ref().is_some_and(|s| {
+                        s.resolved_preprocess == crate::symbolic::OrderingPreprocess::None
+                    });
+                    let growth = if dropped_compress {
+                        match self
+                            .last_factors
+                            .as_ref()
+                            .and_then(|f| f.pivot_magnitude_extent())
                         {
-                            self.ordering_escalated = true;
-                            self.last_symbolic = None;
-                            return self.factor_impl(matrix, check_inertia, Some(pattern_reused));
+                            Some((mn, mx)) if mn > 0.0 => mx / mn,
+                            _ => 0.0,
                         }
+                    } else {
+                        0.0
+                    };
+                    if dropped_compress
+                        && growth > limit
+                        && crate::symbolic::pick_ordering_preprocess(matrix)
+                            == crate::symbolic::OrderingPreprocess::LdltCompress
+                    {
+                        self.ordering_escalated = true;
+                        self.last_symbolic = None;
+                        return self.factor_impl(matrix, check_inertia, Some(pattern_reused));
                     }
                 }
                 // Issue #227: re-analysis events on the stored factor. Under
@@ -3276,14 +3275,14 @@ impl Solver {
             Some(_) => self.rung_before.take(),
             None => None,
         };
-        if let (Some(before), Some(now)) = (judged, now) {
-            if now.worse_than(&before, self.numeric_params.bk.pivot_threshold) {
-                if let Some(start) = self.ladder_start.take() {
-                    self.numeric_params.bk.pivot_threshold = start;
-                }
-                self.quality_level = QualityLevel::Exhausted;
-                return false;
+        if let (Some(before), Some(now)) = (judged, now)
+            && now.worse_than(&before, self.numeric_params.bk.pivot_threshold)
+        {
+            if let Some(start) = self.ladder_start.take() {
+                self.numeric_params.bk.pivot_threshold = start;
             }
+            self.quality_level = QualityLevel::Exhausted;
+            return false;
         }
 
         match self.quality_level {
@@ -6107,17 +6106,17 @@ mod tests {
                         break;
                     }
                 };
-                if let Some(first) = csc_iters.first() {
-                    if PatternFingerprint::of(first) != PatternFingerprint::of(&csc) {
-                        eprintln!(
-                            "[{}] SKIP: pattern drift between {} and {}",
-                            fam,
-                            snaps[0].display(),
-                            p.display()
-                        );
-                        pattern_drift = true;
-                        break;
-                    }
+                if let Some(first) = csc_iters.first()
+                    && PatternFingerprint::of(first) != PatternFingerprint::of(&csc)
+                {
+                    eprintln!(
+                        "[{}] SKIP: pattern drift between {} and {}",
+                        fam,
+                        snaps[0].display(),
+                        p.display()
+                    );
+                    pattern_drift = true;
+                    break;
                 }
                 csc_iters.push(csc);
             }

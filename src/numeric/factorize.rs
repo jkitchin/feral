@@ -1882,10 +1882,11 @@ impl FactorWorkspace {
     /// this cache in the same driver call may be passed: nothing else
     /// touches `permute_cache` between the permute and the restore.
     fn restore_permuted(&mut self, permuted: CscMatrix) {
-        if let Some(c) = self.permute_cache.as_mut() {
-            if c.permuted.is_none() && permuted.n == c.input_n {
-                c.permuted = Some(permuted);
-            }
+        if let Some(c) = self.permute_cache.as_mut()
+            && c.permuted.is_none()
+            && permuted.n == c.input_n
+        {
+            c.permuted = Some(permuted);
         }
     }
 
@@ -2066,14 +2067,14 @@ pub fn dense_fast_factor_with_workspace(
     // dense-native KR iteration over `sym`; other strategies use
     // the sparse `compute_scaling` path.
     let (scaling, scaling_info) = compute_scaling_dense_fast(matrix, &sym, &params.scaling)?;
-    if params.warn_partial_singular {
-        if let crate::scaling::ScalingInfo::PartialSingular { n_unmatched } = &scaling_info {
-            eprintln!(
-                "warning: MC64 matching left {} of {} variables unmatched; \
+    if params.warn_partial_singular
+        && let crate::scaling::ScalingInfo::PartialSingular { n_unmatched } = &scaling_info
+    {
+        eprintln!(
+            "warning: MC64 matching left {} of {} variables unmatched; \
                  scaling is identity on those rows/columns",
-                n_unmatched, n
-            );
-        }
+            n_unmatched, n
+        );
     }
 
     // Apply D · A · D in place on the dense buffer.
@@ -2572,14 +2573,14 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
     // layer to reject. The stderr breadcrumb is opt-in (#43): default
     // off so feral stays quiet as a library; the same fact is always
     // available structurally via `Solver::scaling_info()`.
-    if params.warn_partial_singular {
-        if let crate::scaling::ScalingInfo::PartialSingular { n_unmatched } = &scaling_info {
-            eprintln!(
-                "warning: MC64 matching left {} of {} variables unmatched; \
+    if params.warn_partial_singular
+        && let crate::scaling::ScalingInfo::PartialSingular { n_unmatched } = &scaling_info
+    {
+        eprintln!(
+            "warning: MC64 matching left {} of {} variables unmatched; \
                  scaling is identity on those rows/columns",
-                n_unmatched, n
-            );
-        }
+            n_unmatched, n
+        );
     }
     // Pivot-order cache of `scaling_user`: for each pivot index k,
     // `scaling_pivot_order[k] == scaling_user[symbolic.perm[k]]`.
@@ -2712,71 +2713,69 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
             if params.bk.interrupt_triggered() {
                 break 'snodes Err(FeralError::Interrupted { stage: "numeric" });
             }
-            if use_small_leaf {
-                if let Some(gid) = symbolic.snode_group[snode_idx] {
-                    let group = &symbolic.small_leaf_groups[gid];
-                    debug_assert_eq!(
-                        group.members.first(),
-                        Some(&snode_idx),
-                        "group members must start at current snode_idx"
-                    );
-                    for (i, &m) in group.members.iter().enumerate() {
-                        let t_snode = params.profiler.as_ref().map(|_| Instant::now());
-                        let recycled = ws.take_recycled(m);
-                        let node = match factor_one_small_leaf(
-                            m,
-                            // Issue #268: the analysis leaves `member_rows`
-                            // empty; a leaf's static rows are the same list.
-                            match group.member_rows.get(i) {
-                                Some(rows) => rows,
-                                None => symbolic.static_rows(m),
-                            },
-                            symbolic,
-                            &permuted,
-                            &scaling_pivot_order,
-                            &is_root,
-                            params,
-                            ws,
-                            &mut contrib_blocks,
-                            full_pattern.is_some(),
-                            recycled,
-                        ) {
-                            Ok(node) => node,
-                            Err(e) => break 'snodes Err(e),
-                        };
-                        if let Err(e) = accumulators.deposit(&mut contrib_blocks, m, &inputs) {
-                            break 'snodes Err(e);
-                        }
-                        if let (Some(arc), Some(t)) = (params.profiler.as_ref(), t_snode) {
-                            let snode = &symbolic.supernodes[m];
-                            let timing = SupernodeTiming {
-                                snode_idx: m,
-                                nrow: snode.nrow,
-                                ncol: snode.ncol,
-                                ns: t.elapsed().as_nanos() as u64,
-                                // Phase breakdown is not instrumented on the
-                                // small-leaf batch path (`factor_one_small_leaf`).
-                                assembly_ns: 0,
-                                densefactor_ns: 0,
-                                panelfactor_ns: 0,
-                                schur_ns: 0,
-                                scalartail_ns: 0,
-                            };
-                            if let Ok(mut prof) = arc.lock() {
-                                prof.timings.push(timing);
-                            }
-                        }
-                        total_inertia.positive += node.inertia.positive;
-                        total_inertia.negative += node.inertia.negative;
-                        total_inertia.zero += node.inertia.zero;
-                        if node.frontal_factors.needs_refinement {
-                            needs_refinement = true;
-                        }
-                        node_factors.push(node);
+            if use_small_leaf && let Some(gid) = symbolic.snode_group[snode_idx] {
+                let group = &symbolic.small_leaf_groups[gid];
+                debug_assert_eq!(
+                    group.members.first(),
+                    Some(&snode_idx),
+                    "group members must start at current snode_idx"
+                );
+                for (i, &m) in group.members.iter().enumerate() {
+                    let t_snode = params.profiler.as_ref().map(|_| Instant::now());
+                    let recycled = ws.take_recycled(m);
+                    let node = match factor_one_small_leaf(
+                        m,
+                        // Issue #268: the analysis leaves `member_rows`
+                        // empty; a leaf's static rows are the same list.
+                        match group.member_rows.get(i) {
+                            Some(rows) => rows,
+                            None => symbolic.static_rows(m),
+                        },
+                        symbolic,
+                        &permuted,
+                        &scaling_pivot_order,
+                        &is_root,
+                        params,
+                        ws,
+                        &mut contrib_blocks,
+                        full_pattern.is_some(),
+                        recycled,
+                    ) {
+                        Ok(node) => node,
+                        Err(e) => break 'snodes Err(e),
+                    };
+                    if let Err(e) = accumulators.deposit(&mut contrib_blocks, m, &inputs) {
+                        break 'snodes Err(e);
                     }
-                    snode_idx += group.members.len();
-                    continue;
+                    if let (Some(arc), Some(t)) = (params.profiler.as_ref(), t_snode) {
+                        let snode = &symbolic.supernodes[m];
+                        let timing = SupernodeTiming {
+                            snode_idx: m,
+                            nrow: snode.nrow,
+                            ncol: snode.ncol,
+                            ns: t.elapsed().as_nanos() as u64,
+                            // Phase breakdown is not instrumented on the
+                            // small-leaf batch path (`factor_one_small_leaf`).
+                            assembly_ns: 0,
+                            densefactor_ns: 0,
+                            panelfactor_ns: 0,
+                            schur_ns: 0,
+                            scalartail_ns: 0,
+                        };
+                        if let Ok(mut prof) = arc.lock() {
+                            prof.timings.push(timing);
+                        }
+                    }
+                    total_inertia.positive += node.inertia.positive;
+                    total_inertia.negative += node.inertia.negative;
+                    total_inertia.zero += node.inertia.zero;
+                    if node.frontal_factors.needs_refinement {
+                        needs_refinement = true;
+                    }
+                    node_factors.push(node);
                 }
+                snode_idx += group.members.len();
+                continue;
             }
 
             let t_snode = params.profiler.as_ref().map(|_| Instant::now());
@@ -2872,15 +2871,15 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
         total_inertia,
     ));
 
-    if let Some(arc) = params.profiler.as_ref() {
-        if let Ok(mut prof) = arc.lock() {
-            prof.prologue_us = prologue_us.unwrap_or(0);
-            prof.prologue_breakdown = bd;
-            prof.epilogue_us = t_epilogue
-                .map(|t| t.elapsed().as_micros() as u64)
-                .unwrap_or(0);
-            prof.total_us = t_total.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
-        }
+    if let Some(arc) = params.profiler.as_ref()
+        && let Ok(mut prof) = arc.lock()
+    {
+        prof.prologue_us = prologue_us.unwrap_or(0);
+        prof.prologue_breakdown = bd;
+        prof.epilogue_us = t_epilogue
+            .map(|t| t.elapsed().as_micros() as u64)
+            .unwrap_or(0);
+        prof.total_us = t_total.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
     }
 
     result
@@ -3280,7 +3279,13 @@ fn factor_one_supernode<L: BlockLayout>(
     let _pt_df = phase_timing::start();
     // The kernel writes the contribution block in the driver's layout.
     let mut ff = if params.sqd_mode {
-        factor_frontal_diagonal_with_layout(&mut frontal, eliminable, &params.bk, L::KERNEL)?
+        factor_frontal_diagonal_with_layout(
+            &mut frontal,
+            eliminable,
+            &params.bk,
+            &mut ws.factor_scratch,
+            L::KERNEL,
+        )?
     } else {
         factor_frontal_blocked_with_layout(
             &mut frontal,
@@ -3532,6 +3537,7 @@ fn factor_one_small_leaf(
             &mut frontal,
             expanded_ncol,
             &params.bk,
+            &mut ws.factor_scratch,
             Packed::KERNEL,
         )?
     } else {
@@ -3845,14 +3851,14 @@ pub fn factorize_multifrontal_supernodal_parallel_with_workspace(
     let t_phase = telemetry.map(|_| std::time::Instant::now());
     let (scaling_user, scaling_info) =
         compute_scaling_factors_checked(matrix, &params.scaling, symbolic.cached_mc64.as_ref())?;
-    if params.warn_partial_singular {
-        if let crate::scaling::ScalingInfo::PartialSingular { n_unmatched } = &scaling_info {
-            eprintln!(
-                "warning: MC64 matching left {} of {} variables unmatched; \
+    if params.warn_partial_singular
+        && let crate::scaling::ScalingInfo::PartialSingular { n_unmatched } = &scaling_info
+    {
+        eprintln!(
+            "warning: MC64 matching left {} of {} variables unmatched; \
                  scaling is identity on those rows/columns",
-                n_unmatched, n
-            );
-        }
+            n_unmatched, n
+        );
     }
     let scaling_pivot_order: Vec<f64> =
         symbolic.perm.iter().map(|&old| scaling_user[old]).collect();
@@ -4247,12 +4253,12 @@ fn build_task_plan(symbolic: &SymbolicFactorization, min_seeds: usize) -> Option
     let mut parent_task: Vec<Option<usize>> = vec![None; n_snodes];
     let mut task_pending_init = vec![0usize; n_snodes];
     for i in 0..n_snodes {
-        if task_root[i] {
-            if let Some(p) = parents[i] {
-                let pt = owner[p];
-                parent_task[i] = Some(pt);
-                task_pending_init[pt] += 1;
-            }
+        if task_root[i]
+            && let Some(p) = parents[i]
+        {
+            let pt = owner[p];
+            parent_task[i] = Some(pt);
+            task_pending_init[pt] += 1;
         }
     }
     let seeds: Vec<usize> = (0..n_snodes)
@@ -4700,14 +4706,21 @@ fn scaled_matrix_infnorm(permuted: &CscMatrix, scaling: &[f64]) -> f64 {
     let mut row_sum = vec![0.0_f64; n];
     for j in 0..n {
         let s_j = scaling[j];
-        for k in permuted.col_ptr[j]..permuted.col_ptr[j + 1] {
-            let i = permuted.row_idx[k];
-            let m = (permuted.values[k] * scaling[i] * s_j).abs();
-            row_sum[i] += m;
+        // Row `j` is summed in a local: through `row_sum[j]` every addition
+        // waited for the store before it (issue #271). Same order of sums.
+        let mut own = row_sum[j];
+        let entries = permuted.col_ptr[j]..permuted.col_ptr[j + 1];
+        for (&i, &v) in permuted.row_idx[entries.clone()]
+            .iter()
+            .zip(&permuted.values[entries])
+        {
+            let m = (v * scaling[i] * s_j).abs();
+            own += m;
             if i != j {
-                row_sum[j] += m;
+                row_sum[i] += m;
             }
         }
+        row_sum[j] = own;
     }
     row_sum.into_iter().fold(0.0_f64, |acc, r| {
         if r.is_nan() {
@@ -4938,28 +4951,26 @@ fn permute_csc_values_with_cache(
     // comparison always run: the Solver's check covers the pattern, not
     // the ordering.
     debug_assert!(input_pattern.as_ref().is_none_or(|p| p.matches(matrix)));
-    if pattern_reused_hint {
-        if let Some(c) = cache.as_mut() {
-            if c.permuted.is_some()
-                && c.input_n == n
-                && c.input_nnz == nnz
-                && c.route.len() == nnz
-                && (input_pattern
-                    .as_ref()
-                    .is_some_and(|p| Arc::ptr_eq(p, &c.input_pattern))
-                    || c.input_pattern.matches(matrix))
-                && c.input_perm_inv.as_slice() == perm_inv
-            {
-                // Equal pattern in another allocation (the Solver dropped
-                // and rebuilt its analysis): keep only the Solver's.
-                if let Some(p) = input_pattern.as_ref() {
-                    c.input_pattern = Arc::clone(p);
-                }
-                if let Some(mut permuted) = c.permuted.take() {
-                    write_permuted_values(&c.route, &matrix.values, &mut permuted.values);
-                    return Ok((permuted, 0));
-                }
-            }
+    if pattern_reused_hint
+        && let Some(c) = cache.as_mut()
+        && c.permuted.is_some()
+        && c.input_n == n
+        && c.input_nnz == nnz
+        && c.route.len() == nnz
+        && (input_pattern
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(p, &c.input_pattern))
+            || c.input_pattern.matches(matrix))
+        && c.input_perm_inv.as_slice() == perm_inv
+    {
+        // Equal pattern in another allocation (the Solver dropped
+        // and rebuilt its analysis): keep only the Solver's.
+        if let Some(p) = input_pattern.as_ref() {
+            c.input_pattern = Arc::clone(p);
+        }
+        if let Some(mut permuted) = c.permuted.take() {
+            write_permuted_values(&c.route, &matrix.values, &mut permuted.values);
+            return Ok((permuted, 0));
         }
     }
 

@@ -143,14 +143,14 @@ fn factor_under(csc: &CscMatrix, strat: ScalingStrategy, rhs: &Option<Vec<f64>>)
                 inertia.positive, inertia.negative, inertia.zero
             );
             println!("    scaling_info {:?}", factors.scaling_info);
-            if let Some(b) = rhs {
-                if b.len() == csc.n {
-                    match solve_sparse_refined(csc, &factors, b) {
-                        Ok(x) => {
-                            println!("    rel_res     {:.3e}", rel_res_2norm(csc, &x, b));
-                        }
-                        Err(e) => println!("    solve FAILED: {:?}", e),
+            if let Some(b) = rhs
+                && b.len() == csc.n
+            {
+                match solve_sparse_refined(csc, &factors, b) {
+                    Ok(x) => {
+                        println!("    rel_res     {:.3e}", rel_res_2norm(csc, &x, b));
                     }
+                    Err(e) => println!("    solve FAILED: {:?}", e),
                 }
             }
         }

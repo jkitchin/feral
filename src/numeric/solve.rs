@@ -1,6 +1,8 @@
 #![allow(clippy::needless_range_loop)]
 use super::condition::{estimate_inverse_norm_1, matrix_norm_1};
 use super::factorize::{NodeFactors, SparseFactors};
+use super::prefetch::Prefetch;
+use crate::dense::solve_kernel;
 use crate::error::FeralError;
 use crate::scaling::ScalingInfo;
 use crate::sparse::csc::CscMatrix;
@@ -146,6 +148,7 @@ pub(super) struct SolveWorkspace {
     /// Scaled RHS storage when MC64 scaling is active, length `n`.
     /// Empty when no scaling is applied (the `solve_sparse` fast path).
     scaled_rhs: Vec<f64>,
+    prefetch: Prefetch,
 }
 
 impl SolveWorkspace {
@@ -153,12 +156,11 @@ impl SolveWorkspace {
         #[cfg(test)]
         SOLVE_WORKSPACE_BUILDS.with(|c| c.set(c.get() + 1));
         let n = factors.n;
-        let max_nrow = factors
-            .node_factors
-            .iter()
-            .map(|node| node.frontal_factors.nrow)
-            .max()
-            .unwrap_or(0);
+        // One pass: on factors of tiny fronts it is a visible part of a solve.
+        let (max_nrow, entries) = factors.node_factors.iter().fold((0, 0), |(m, e), node| {
+            let ff = &node.frontal_factors;
+            (ff.nrow.max(m), e + ff.l.len())
+        });
         let scaled_rhs_len = if matches!(factors.scaling_info, ScalingInfo::NotApplied) {
             0
         } else {
@@ -168,6 +170,7 @@ impl SolveWorkspace {
             y: vec![0.0; n],
             w: vec![0.0; max_nrow],
             scaled_rhs: vec![0.0; scaled_rhs_len],
+            prefetch: Prefetch::for_entries(entries),
         }
     }
 }
@@ -248,7 +251,14 @@ fn solve_sparse_into_ws_unchecked(
         rhs
     };
 
-    solve_sparse_core_into(factors, rhs_for_core, x_out, &mut ws.y, &mut ws.w);
+    solve_sparse_core_into(
+        factors,
+        rhs_for_core,
+        x_out,
+        &mut ws.y,
+        &mut ws.w,
+        ws.prefetch,
+    );
 
     // Post-scale the solution with the same vector (not its inverse;
     // see the docstring math above).
@@ -310,6 +320,7 @@ fn solve_sparse_core_into(
     x_out: &mut [f64],
     y_buf: &mut [f64],
     w_buf: &mut [f64],
+    prefetch: Prefetch,
 ) {
     let n = factors.n;
     let y = &mut y_buf[..n];
@@ -326,7 +337,9 @@ fn solve_sparse_core_into(
     // larger when the kernel delayed pivots to an ancestor). `ff.l` is
     // sized `nrow × nelim`, so bounding the outer loop by `ncol` would
     // read past the end of L on any node that delayed columns.
-    for node in &factors.node_factors {
+    let nodes = &factors.node_factors;
+    for (idx, node) in nodes.iter().enumerate() {
+        prefetch.fronts_ahead(|d| nodes.get(idx + d));
         let ff = &node.frontal_factors;
         let nelim = ff.nelim;
         let nrow = ff.nrow;
@@ -342,13 +355,7 @@ fn solve_sparse_core_into(
             w[i] = y[node.pivot_row(i)];
         }
 
-        // L-solve: for each eliminated column j, update rows below
-        for j in 0..nelim {
-            let w_j = w[j];
-            for i in (j + 1)..nrow {
-                w[i] -= ff.l[j * nrow + i] * w_j;
-            }
-        }
+        solve_kernel::forward(&ff.l, nelim, w);
 
         // D-block solve, fused into the forward pass (issue #126). A
         // node's eliminated rows (0..nelim) are final once its forward-sub
@@ -398,7 +405,8 @@ fn solve_sparse_core_into(
     // `nelim` for the same reason as the forward sweep: L has `nelim`
     // columns and indexing by `ncol` would walk past the end on nodes
     // that delayed pivots.
-    for node in factors.node_factors.iter().rev() {
+    for (idx, node) in nodes.iter().enumerate().rev() {
+        prefetch.fronts_ahead(|d| idx.checked_sub(d).map(|i| &nodes[i]));
         let ff = &node.frontal_factors;
         let nelim = ff.nelim;
         let nrow = ff.nrow;
@@ -412,17 +420,10 @@ fn solve_sparse_core_into(
             w[i] = y[node.pivot_row(i)];
         }
 
-        // L^T-solve: for each eliminated column j (reverse order)
-        for j in (0..nelim).rev() {
-            let mut sum = 0.0;
-            for i in (j + 1)..nrow {
-                sum += ff.l[j * nrow + i] * w[i];
-            }
-            w[j] -= sum;
-        }
+        solve_kernel::backward(&ff.l, nelim, w);
 
-        // Undo BK permutation and scatter back
-        for i in 0..nrow {
+        // Undo BK permutation and scatter back the rows that changed.
+        for i in 0..nelim {
             y[node.pivot_row(i)] = w[i];
         }
     }
@@ -517,10 +518,10 @@ fn contrib_offsets(nodes: &[NodeFactors]) -> Vec<usize> {
 fn build_children(node_parents: &[Option<usize>], n_nodes: usize) -> Vec<Vec<usize>> {
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
     for (c, p) in node_parents.iter().enumerate() {
-        if let Some(p) = p {
-            if *p < n_nodes {
-                children[*p].push(c);
-            }
+        if let Some(p) = p
+            && *p < n_nodes
+        {
+            children[*p].push(c);
         }
     }
     // node_parents is filled by ascending child index, so each list is
@@ -592,12 +593,7 @@ fn cb_forward_front<'c>(
 
     // L-solve over all rows (uses pre-D eliminated values), then D-solve
     // on the eliminated rows only — mirrors solve_sparse_core_into.
-    for j in 0..nelim {
-        let w_j = w[j];
-        for i in (j + 1)..nrow {
-            w[i] -= ff.l[j * nrow + i] * w_j;
-        }
-    }
+    solve_kernel::forward(&ff.l, nelim, w);
     dsolve_single(w, ff, nelim);
 
     // Eliminated finals -> y (disjoint rows across fronts).
@@ -631,13 +627,7 @@ fn cb_backward_front(node: &NodeFactors, y: &[SharedF64], w: &mut [f64]) {
     for i in 0..nrow {
         w[i] = y[node.pivot_row(i)].get();
     }
-    for j in (0..nelim).rev() {
-        let mut sum = 0.0;
-        for i in (j + 1)..nrow {
-            sum += ff.l[j * nrow + i] * w[i];
-        }
-        w[j] -= sum;
-    }
+    solve_kernel::backward(&ff.l, nelim, w);
     // Only the eliminated rows changed; scatter just those (separators are
     // read-only, so this keeps concurrent fronts' writes disjoint).
     for i in 0..nelim {
@@ -654,6 +644,7 @@ fn cb_backward_front(node: &NodeFactors, y: &[SharedF64], w: &mut [f64]) {
 /// the flat contribution buffer laid out by `offsets` (see
 /// [`contrib_offsets`]); its contents on entry are irrelevant, because
 /// every front overwrites its whole block before its parent reads it.
+#[allow(clippy::too_many_arguments)]
 fn cb_run_serial(
     nodes: &[NodeFactors],
     children: &[Vec<usize>],
@@ -662,10 +653,12 @@ fn cb_run_serial(
     w: &mut [f64],
     contribs: &mut [f64],
     offsets: &[usize],
+    prefetch: Prefetch,
 ) {
     // Forward: postorder (node_factors order lists children before
     // parents), so every child's contribution is ready at its parent.
     for idx in 0..nodes.len() {
+        prefetch.fronts_ahead(|d| nodes.get(idx + d));
         // Children precede parents, so every child block lies wholly
         // before this front's own.
         let (done, rest) = contribs.split_at_mut(offsets[idx]);
@@ -681,7 +674,8 @@ fn cb_run_serial(
         );
     }
     // Backward: reverse postorder (parents before children).
-    for node in nodes.iter().rev() {
+    for (idx, node) in nodes.iter().enumerate().rev() {
+        prefetch.fronts_ahead(|d| idx.checked_sub(d).map(|i| &nodes[i]));
         cb_backward_front(node, y, w);
     }
 }
@@ -769,6 +763,7 @@ fn cb_run_parallel(
     contribs: &mut [f64],
     offsets: &[usize],
     y: &[SharedF64],
+    prefetch: Prefetch,
 ) {
     use std::sync::atomic::AtomicUsize;
     debug_assert_eq!(offsets.last().copied(), Some(contribs.len()));
@@ -792,6 +787,7 @@ fn cb_run_parallel(
             scratch,
             y,
             num_threads,
+            prefetch,
         };
         rayon::scope(|scope| {
             for &t in &plan.fwd_seeds {
@@ -812,6 +808,7 @@ fn cb_run_parallel(
             scratch,
             y,
             num_threads,
+            prefetch,
         };
         rayon::scope(|scope| {
             for &t in &plan.bwd_seeds {
@@ -1188,6 +1185,7 @@ struct CbCtx<'a> {
     scratch: &'a [std::sync::Mutex<CbScratch>],
     y: &'a [SharedF64],
     num_threads: usize,
+    prefetch: Prefetch,
 }
 
 /// Pick a per-worker scratch slot: the rayon worker index, or the extra
@@ -1215,7 +1213,10 @@ fn cb_fwd_task<'a>(
             // (owned is ascending = postorder), so every child's
             // contribution — light (in `owned`, already processed) or a
             // task-root child (done via the pending gate) — is ready.
-            for &j in &ctx.plan.owned[t] {
+            let owned = &ctx.plan.owned[t];
+            for (pos, &j) in owned.iter().enumerate() {
+                ctx.prefetch
+                    .fronts_ahead(|d| owned.get(pos + d).map(|&i| &ctx.nodes[i]));
                 // SAFETY: `offsets` is non-decreasing and ends at the
                 // buffer length, so every block is in bounds and blocks
                 // are pairwise disjoint. Front `j` is owned by this task
@@ -1270,7 +1271,10 @@ fn cb_bwd_task<'a>(scope: &rayon::Scope<'a>, t: usize, ctx: &CbCtx<'a>) {
             let mut sc = ctx.scratch[slot].lock().unwrap_or_else(|p| p.into_inner());
             // Root-down within the owned subtree: descending idx = reverse
             // postorder (parents before children).
-            for &j in ctx.plan.owned[t].iter().rev() {
+            let owned = &ctx.plan.owned[t];
+            for (pos, &j) in owned.iter().enumerate().rev() {
+                ctx.prefetch
+                    .fronts_ahead(|d| pos.checked_sub(d).map(|p| &ctx.nodes[owned[p]]));
                 cb_backward_front(&ctx.nodes[j], ctx.y, &mut sc.w);
             }
         }
@@ -1305,6 +1309,7 @@ pub(crate) struct CbSolveWorkspace {
     par_scratch: Vec<std::sync::Mutex<CbScratch>>,
     // `cb_tree_is_ordered` for `factors.node_parents`.
     tree_ordered: bool,
+    prefetch: Prefetch,
 }
 
 impl CbSolveWorkspace {
@@ -1348,6 +1353,7 @@ impl CbSolveWorkspace {
             contrib_offsets,
             par_scratch: Vec::new(),
             tree_ordered: cb_tree_is_ordered(&factors.node_parents, n_nodes),
+            prefetch: Prefetch::for_nodes(nodes),
         }
     }
 
@@ -1420,6 +1426,7 @@ impl CbSolveWorkspace {
                 &mut self.contribs,
                 &self.contrib_offsets,
                 &self.y,
+                self.prefetch,
             );
         } else {
             cb_run_serial(
@@ -1430,6 +1437,7 @@ impl CbSolveWorkspace {
                 &mut self.w,
                 &mut self.contribs,
                 &self.contrib_offsets,
+                self.prefetch,
             );
         }
 
@@ -1724,7 +1732,10 @@ fn solve_sparse_core_many_into(
 
     // Phase 1+2: Forward substitution and D-block solve, fused into a
     // single postorder pass (postorder).
-    for node in &factors.node_factors {
+    let nodes = &factors.node_factors;
+    let prefetch = Prefetch::for_nodes(nodes);
+    for (idx, node) in nodes.iter().enumerate() {
+        prefetch.fronts_ahead(|d| nodes.get(idx + d));
         let ff = &node.frontal_factors;
         let nelim = ff.nelim;
         let nrow = ff.nrow;
@@ -1767,7 +1778,8 @@ fn solve_sparse_core_many_into(
 
     // Phase 3: Backward substitution (reverse postorder).
     let acc = &mut acc_buf[..nrhs];
-    for node in factors.node_factors.iter().rev() {
+    for (idx, node) in nodes.iter().enumerate().rev() {
+        prefetch.fronts_ahead(|d| idx.checked_sub(d).map(|i| &nodes[i]));
         let ff = &node.frontal_factors;
         let nelim = ff.nelim;
         let nrow = ff.nrow;
@@ -1790,7 +1802,8 @@ fn solve_sparse_core_many_into(
             back_rank1(w, &ff.l, nrow, nelim, nrhs, acc);
         }
 
-        for i in 0..nrow {
+        // Only the eliminated rows changed.
+        for i in 0..nelim {
             let dst = node.pivot_row(i) * nrhs;
             y[dst..dst + nrhs].copy_from_slice(&w[i * nrhs..(i + 1) * nrhs]);
         }

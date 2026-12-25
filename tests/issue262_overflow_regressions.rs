@@ -83,7 +83,7 @@ fn sparse_refinement_survives_an_overflowing_residual() {
         // Columns alternate b and b/4 (x = 1 and 1/4): one that overflows
         // must not spoil its neighbours, per column or in the panel.
         for nrhs in [1usize, 2, 16] {
-            let w = |k: usize| if k % 2 == 0 { 1.0 } else { 0.25 };
+            let w = |k: usize| if k.is_multiple_of(2) { 1.0 } else { 0.25 };
             let b: Vec<f64> = (0..3 * nrhs).map(|i| S * w(i / 3)).collect();
             for (what, x) in [
                 ("Solver", s.solve_many_refined(&a, &b, nrhs)),

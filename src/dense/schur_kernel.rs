@@ -345,7 +345,7 @@ pub fn axpy2_minus_direct(dst: &mut [f64], src0: &[f64], alpha0: f64, src1: &[f6
 // through `dispatch_nofma` so existing bit-exactness invariants
 // hold for all callers that haven't opted in.
 #[inline(always)]
-fn dispatch_fma<K: pulp::WithSimd>(k: K) -> K::Output {
+pub(super) fn dispatch_fma<K: pulp::WithSimd>(k: K) -> K::Output {
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is a baseline feature on aarch64/ARMv8;
@@ -556,8 +556,8 @@ pub fn axpy2_minus_unroll4(dst: &mut [f64], src0: &[f64], alpha0: f64, src1: &[f
 // overhead is one relaxed atomic load + one branch (i.e. cheap
 // enough to keep the per-update dispatch model). When V3 is not
 // available (older x86_64 without AVX2/FMA) we fall back to
-// `pulp::Arch::new().dispatch(...)`, which selects the best Simd
-// flavor pulp can produce on the live machine (V2/SSE2/scalar).
+// `pulp::Arch::new().dispatch(...)`, which then runs pulp's scalar
+// unit (it does not consider SSE).
 //
 // On other architectures we go straight to `pulp::Arch::new().dispatch`
 // so the code path is universally available — only the wired-token
@@ -568,7 +568,7 @@ pub fn axpy2_minus_unroll4(dst: &mut [f64], src0: &[f64], alpha0: f64, src1: &[f
 // (or `mul + add + sub` for the rank-2 form) and never `mul_add`,
 // matching `naive_axpy_minus` / `naive_axpy2_minus`.
 #[inline(always)]
-fn dispatch_nofma<K: pulp::WithSimd>(k: K) -> K::Output {
+pub(super) fn dispatch_nofma<K: pulp::WithSimd>(k: K) -> K::Output {
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is a baseline feature on aarch64/ARMv8.
@@ -591,6 +591,18 @@ fn dispatch_nofma<K: pulp::WithSimd>(k: K) -> K::Output {
     {
         pulp::Arch::new().dispatch(k)
     }
+}
+
+/// [`dispatch_nofma`], but with AVX-512 where the CPU has it. For kernels that
+/// keep enough independent vectors in flight to gain from it; the others here
+/// do not.
+#[inline(always)]
+pub(super) fn dispatch_wide<K: pulp::WithSimd>(k: K) -> K::Output {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = pulp::x86::V4::try_new() {
+        return pulp::Simd::vectorize(v4, k);
+    }
+    dispatch_nofma(k)
 }
 
 #[allow(dead_code)]

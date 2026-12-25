@@ -912,10 +912,10 @@ fn kernel(
                     }
                 }
                 searched += 1;
-                if let Some((bc, _, _, _)) = best {
-                    if bc <= floor || searched >= max_search {
-                        break 'levels;
-                    }
+                if let Some((bc, _, _, _)) = best
+                    && (bc <= floor || searched >= max_search)
+                {
+                    break 'levels;
                 }
                 j = col_lists.next[jj];
             }
@@ -945,18 +945,18 @@ fn kernel(
                     }
                 }
                 searched += 1;
-                if let Some((bc, _, _, _)) = best {
-                    if bc <= floor || searched >= max_search {
-                        break 'levels;
-                    }
+                if let Some((bc, _, _, _)) = best
+                    && (bc <= floor || searched >= max_search)
+                {
+                    break 'levels;
                 }
                 i = row_lists.next[ii];
             }
             // Everything at the next level costs at least c^2.
-            if let Some((bc, _, _, _)) = best {
-                if bc <= (c * c) as u64 {
-                    break;
-                }
+            if let Some((bc, _, _, _)) = best
+                && bc <= (c * c) as u64
+            {
+                break;
             }
         }
 

@@ -336,11 +336,11 @@ fn walk_fronts(sym: &SymbolicFactorization, prev: Option<&FrontWalk>) -> FrontWa
         // Assembly: the front and every child's block are live.
         peak = peak.max(stored + live + front_cap * VB + held(pool));
         for &c in &sn.children {
-            if let Some(child) = sns.get(c) {
-                if packed_len(child) > 0 {
-                    live -= cap_of[c] * VB;
-                    pool = Some(cap_of[c]);
-                }
+            if let Some(child) = sns.get(c)
+                && packed_len(child) > 0
+            {
+                live -= cap_of[c] * VB;
+                pool = Some(cap_of[c]);
             }
         }
         if prev.is_none() {

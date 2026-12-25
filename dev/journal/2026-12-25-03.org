@@ -1,0 +1,94 @@
+* 16:46 :perf:issue271:solve:finding:
+The solve on the condensed AC-OPF matrix is bound by memory latency. Reading the
+171 MB of L once takes 24-31 ms of a 45-60 ms sweep. L is one allocation per front
+(2.1 KB on average), and the backward sweep visits them in descending order, which
+defeats the hardware prefetcher. In a prototype, prefetching the fronts ahead takes
+forward 46 -> 27 and backward 58 -> 33 ms. Vectorized backward sums add nothing on top
+(40-41 ms either way), so the summation order stays and solution bits with it.
+Copying L into one block helped less (30-33 / 45-48 ms) and costs 90 ms per factor.
+
+* 17:14 :perf:issue271:solve:finding:
+Prefetching always on made small matrices slower: up to 1.55x over 69 in-repo
+matrices (MUONSINE_0027), and nine right-hand sides 1.3-1.6x on 5-point grids of any
+size. Now it needs 16 MB of L. What was left (11-20% on matrices of tiny fronts) was the
+new forward kernel; inlining a column loop, a const-generic sweep without the prefetch
+branch and a single workspace pass did not fix it. A row-by-row loop below 32 entries did.
+Result over the 69 matrices: single geomean 0.910, worst 1.041 (a 6x6, 0.15 us), nine
+right-hand sides 0.974, worst 1.073. Condensed AC-OPF, best of 7 in two rounds, before ->
+after: single 88-103 -> 61-62 ms, contribution-block 92-107 -> 76-79, parallel 55-59 ->
+51-52, refined 690-816 -> 570-599, 3 rhs 183-216 -> 158-159, 9 rhs 251-302 -> 241-246.
+CHOLMOD 65. All 138 solution digests unchanged.
+
+* 17:14 :perf:issue271:solve:failed:
+Kept y[j] in a register over a column in CscMatrix::symv (12% of a refined solve). Bits
+unchanged, but no gain: refined 651/670 ms without, 647/657 with. The matvec waits for
+memory too. Reverted.
+
+* 17:30 :msrv:issue271:decision:
+MSRV raised to 1.89 on the user's word. `cargo +1.89 check --workspace --all-targets
+--locked` passes, and so does the python crate. Clippy reported 41 newly allowed
+rewrites (26 let chains, 9 is_multiple_of, 6 as_chunks); applied with --fix and read
+through. 555 factor digests unchanged.
+
+* 17:47 :perf:issue271:avx512:simd:finding:
+AVX-512 needs more vectors in flight than the 8x4 tile has. With 24-row tiles and eight
+vectors at a time in the panel, dense fronts take 0.66-0.75 of the AVX2 time from 300
+rows on (0.85-1.03 with the 8-row tile of the first prototype). Tiny fronts were 7-11%
+slower, so it starts at 64 rows; below that times are unchanged (8x3 0.268 us, 24x13
+1.04 us both ways). Separate processes could not resolve the condensed KKT (medians
+303-527 against 331-407 ms), alternating in one process could: 0.950 (58 pairs), and
+0.922 on the uncondensed KKT (20 pairs). 555 factor digests unchanged.
+
+* 17:54 :bug:issue271:simd:finding:
+The debug suite failed once with the 24-row tile: issue268_retained_memory,
+"attempt to subtract with overflow" in front_kernel.rs. The test for a packed tile
+computed nrow - (t + 1) * R, which is negative for a top tile that would start above row
+0. Release builds wrapped, the comparison was false, and the tile was read in place, as
+intended, so no result was wrong. 7df9a87 has it too, for a front of 831 rows and 5
+pivots, say; shown with a probe test on that code. Fixed by adding instead of
+subtracting. Both shapes are in the unit test, which failed before the fix.
+
+* 18:08 :merge:issue267:issue271:
+Merged main (#267, #249) into the branch for PR 273. main had made the same
+extend-add change: each child row looked up once, trailing columns added straight down.
+Kept main's version and dropped extend_add_consumed. main's memory model now counts on
+exactly sized kernel buffers, so front_kernel's pack buffer reserves exactly too; new test
+scratch_does_not_outgrow_the_memory_model. Sessions renumbered: main has a 2026-12-25-01
+of its own, so the two #271 sessions are 02 and 03.
+
+* 18:23 :perf:issue271:avx512:finding:
+Whole processes that stay slow (best refactorization of the condensed KKT above 390 ms)
+are not caused by AVX-512. Unordered samples had 8 of 21 slow with it and 0 of 21 without;
+22 strictly alternating pairs had 3 and 8. Clock 540-550 Mloop/s in slow processes, 459-557
+in fast ones; memory 11.7-13.3 against 10.6-14.8 GB/s; no huge pages in either. Cause
+unknown, probably the VM. Best runs of 14 processes each, median 314 ms against 328, so
+AVX-512 stays on. The first version of the clock probe printed too few digits to tell.
+
+* 18:23 :benchmark:issue271:solve:
+Merged code (fff92b8) against the code before the solve work, three interleaved rounds,
+best ms: single 64-72 vs 91-112, contribution-block 83-90 vs 100-118, parallel 54-58 vs
+60-66, refined 670-718 vs 782-882, 3 rhs 171-183 vs 195-229, 9 rhs 275-280 vs 275-310.
+Refactorization 313-355 vs 327-370. CHOLMOD: solve 74-93, refactorization 372-437.
+CI on fff92b8: all jobs passed.
+
+* 18:50 :review:perf:issue271:finding:
+Review of PR 273 asked whether main has processes that stay slow too. It does. Best
+refactorization of the condensed KKT, alternating processes: main (7aa254e) 483-532 ms and
+5 of 28 at 567-782; branch 284-322 and 7 of 28 at 343-461. Above 1.3 times the median: one
+on main, five on the branch. The first 16 pairs alone (1 slow
+on main, 5 on the branch) had suggested the branch. Twelve runs without address
+randomization were all fast, with the stack shifted in steps of 16 bytes, so it is not
+stack alignment. Phases in a steadily slow process: panel, schur and scalar tail 1.4 times, L
+and block extraction 1.15 times. A register-only FMA loop between refactorizations slows
+down with them (correlation 0.59 on main, 0.42 on the branch), so at least part of it comes
+from outside the program. The clock probe of the earlier entry could not show this: a chain
+of dependent multiplications measures latency, not throughput.
+
+* 18:50 :review:simd:issue271:
+Other points of the review. FMA without AVX2: pulp 0.22.2 then runs its scalar unit, not
+SSE (Arch::new tries V4, V3, scalar), and its mul_add is f64::mul_add or libm::fma, both
+fused; the unit test covers that unit. Interrupts: fronts of fewer than 8 columns did not
+poll before either. They ran in the unblocked kernel, which polls every 16 pivot steps, and
+take at most 14. plain_1x1_test and try_reject_1x1_frontal: new test on and next to every
+limit; it fails when a comparison in plain_1x1_test is loosened or null_pivot_tol is
+replaced by zero_tol.

@@ -2091,10 +2091,10 @@ fn symbolic_finish(prefix: SymbolicPrefix) -> SymbolicFactorization {
         record_stage(prof, "static_row_indices", t);
     }
 
-    if let (Some(arc), Some(t)) = (prof, t_total) {
-        if let Ok(mut p) = arc.lock() {
-            p.set_total(t.elapsed().as_micros() as u64);
-        }
+    if let (Some(arc), Some(t)) = (prof, t_total)
+        && let Ok(mut p) = arc.lock()
+    {
+        p.set_total(t.elapsed().as_micros() as u64);
     }
 
     let mut sym = SymbolicFactorization {
@@ -2146,12 +2146,11 @@ fn finish_and_copy(
 ) -> SymbolicFactorization {
     let used = prefix.effective_params.symbolic_profiler.clone();
     let sym = symbolic_finish(prefix);
-    if let (Some(shared), Some(used)) = (shared, used.as_ref()) {
-        if !std::sync::Arc::ptr_eq(shared, used) {
-            if let (Ok(u), Ok(mut s)) = (used.lock(), shared.lock()) {
-                *s = u.clone();
-            }
-        }
+    if let (Some(shared), Some(used)) = (shared, used.as_ref())
+        && !std::sync::Arc::ptr_eq(shared, used)
+        && let (Ok(u), Ok(mut s)) = (used.lock(), shared.lock())
+    {
+        *s = u.clone();
     }
     sym
 }

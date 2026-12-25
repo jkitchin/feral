@@ -1,69 +1,69 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-25T17:36:39Z
+Generated: 2026-12-25T18:54:35Z
 
 ## Latest Session
-File: dev/sessions/2026-12-25-01.md
+File: dev/sessions/2026-12-25-03.md
 ```
-# Session 2026-12-25-01
+# Session 2026-12-25-03
 
 ## Goal
-Measure and fix the two per-front costs in #267.
+Issue #271, second part: a faster sparse solve, and MSRV 1.89 as the maintainer
+asked.
 
 ## Accomplished
-- Contribution blocks store only the columns they delay; trailing rows are read
-  from the analysis. No list is allocated for a block without delays (719 -> 0
-  per-block lists on a 60 x 60 grid, `tests/issue267_block_row_lists.rs`, which
-  fails on the old code).
-- Extend-add maps a child's rows once per child and has a separate loop for
-  trailing columns.
-- Warm factor time, new / old, 10 to 40 pairs: 0.971-0.981 sequential on four
-  matrices of order 77,000 and up, 1.005 on case300; 0.985-0.994 with 4 threads
-  on three. The first commit message and the first PR text say 0.955-0.977,
-  from 4 to 8 pairs, which was too optimistic.
-- 67 of 67 factors bit-identical to c03ec8e, 18 of them with delayed pivots.
-- PR #272 review: a child row missing from its parent is now an `InvalidInput`
-  error (it panicked in the first version; the old code dropped the entry).
-- `peak_bytes_parallel` fell below the measured peak, by up to 13% with 40
-  threads on one wide front, and `peak_bytes` by up to 1.3% on fronts growing by
-  a few rows. Both came from the dense kernel's pack buffers. Fixed; the parallel
-  figure rises 0.3-0.7% at 4 threads on the grid KKTs, 3.3% on the lattice
-  (`dev/research/issue-249-memory-gap.md`, addendum 2026-12-25).
-- `cargo test --workspace --release`: 1471 passed, 0 failed (1467 on the base
-  commit). `cargo test` (debug): 1171 passed, 0 failed.
-- New: `scripts/gen_opf_kkt.py`, `diag_extend_add` in feral-diagnostics.
+- Solve: fronts are prefetched when L has at least 16 MB
+  (`src/numeric/prefetch.rs`), and the forward sweep takes four columns at a time
+  (`src/dense/solve_kernel.rs`).
+- MSRV 1.85 -> 1.89 in every crate and in CI, with the 41 rewrites clippy then
+  asked for.
+- AVX-512 in the front kernels for fronts of 64 rows or more, with 24-row tiles;
+  the panel kernel handles eight vectors at a time on every CPU.
+- Fixed a subtraction overflow in `front_kernel.rs` that panicked in debug builds
+  (831 rows and 5 pivots, for example); release results were right.
+- Merged main (#267, #249) and opened
+  [PR 273](https://github.com/jkitchin/feral/pull/273). Its CI passes.
+- Bits unchanged: 555 factor digests and 138 solution digests over the in-repo
+  matrices.
+- Debug suite: 1184 passed, 0 failed, 23 ignored. `cargo +1.89 check --workspace
+  --all-targets --locked` passes. Kernel, assembly, parity and solve
+  tests pass on emulated aarch64 (217 tests).
+
+- PR 273 review: processes that stay slow occur on main as well (5 of 28, against
+  7 of 28 on the branch) and look like load on the host. A test now holds
+  `plain_1x1_test` to the rules of `try_reject_1x1_frontal`; the front-kernel test
+  fills the strict upper triangle with NaN; an `unreachable!` became an error.
 
 ## Benchmark Results
+Worse than before: on matrices of a few unknowns a solve can take up to 4%
+longer (a 6x6, 0.15 us), and nine right-hand sides up to 7%; the averages over
+69 matrices are 9% and 3% faster.
+
+Condensed AC-OPF KKT (n = 674k), best ms in each of three interleaved rounds. The
+VM is noisy.
+
+|                       | before the solve work | after   | CHOLMOD 5.2.0 |
+|-----------------------|-----------------------|---------|---------------|
+| solve                 | 91-112                | 64-72   | 74-93         |
+| contribution-block    | 100-118               | 83-90   |               |
+| same, parallel        | 60-66                 | 54-58   |               |
+| refined               | 782-882               | 670-718 |               |
+| 3 right-hand sides    | 195-229               | 171-183 |               |
+| 9 right-hand sides    | 275-310               | 275-280 |               |
+| refactorization       | 327-370               | 313-355 | 372-437       |
+
 ```
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
-container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16.
-Not comparable with earlier sessions.
-```
-
-## Decisions Made
-- Contribution blocks carry delayed columns only (dev/decisions.md).
-- The parallel memory bound counts pack buffers, and pooled kernel buffers grow
-  exactly (dev/decisions.md).
-
-## Abandoned Approaches
-- Child-to-parent positions stored in the analysis: not faster
-  (dev/tried-and-rejected.md).
-- Charging pack buffers at twice their size: broke an existing cap and loosened
-  `peak_bytes` everywhere (dev/tried-and-rejected.md).
-
-## Next Session Should
-- Time this on real POUNCE dumps; the KKTs here have real grids but made-up
-  values.
-- Run the full corpus bench before a release.
+container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16. No
 ```
 
 ## Git Status
 ```
-8b83d4d docs: correct the #267 timings
-24b68fb fix(assembly): report a child row the parent lacks (#267 review)
-9026b14 docs: research note, decision, journal and checkpoint for #267
-cd4ce27 tools: extend-add probe and AC-OPF KKT generator (#267)
-7a8da62 perf(assembly): contribution blocks carry no row list (#267)
+816648b test(dense): hold the plain-pivot test to try_reject_1x1_frontal (#271)
+a8a931e docs: checkpoint for the #271 solve work and the AVX-512 check
+fff92b8 Merge main into the #271 branch
+7aa254e Merge pull request #272 from jkitchin/claude/nifty-bohr-um78xl
+e860856 perf(dense): AVX-512 and taller tiles in the front kernels (#271)
 ```
 
 ## Test Status
@@ -82,77 +82,94 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test symbolic::tests::autorace_shared_mc64_selection_matches_independent_arms ... ok
+test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 528 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.69s
+test result: ok. 534 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 5.77s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-25-01.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-25-03.md)
+
+Worse than before: on matrices of a few unknowns a solve can take up to 4%
+longer (a 6x6, 0.15 us), and nine right-hand sides up to 7%; the averages over
+69 matrices are 9% and 3% faster.
+
+Condensed AC-OPF KKT (n = 674k), best ms in each of three interleaved rounds. The
+VM is noisy.
+
+|                       | before the solve work | after   | CHOLMOD 5.2.0 |
+|-----------------------|-----------------------|---------|---------------|
+| solve                 | 91-112                | 64-72   | 74-93         |
+| contribution-block    | 100-118               | 83-90   |               |
+| same, parallel        | 60-66                 | 54-58   |               |
+| refined               | 782-882               | 670-718 |               |
+| 3 right-hand sides    | 195-229               | 171-183 |               |
+| 9 right-hand sides    | 275-310               | 275-280 |               |
+| refactorization       | 327-370               | 313-355 | 372-437       |
 
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
-container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16.
-Not comparable with earlier sessions.
+container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16. No
+oracle timings, so no comparison with earlier sessions.
 
 ```
 
 ## Recent Decisions
-- Remaining limits: delayed pivots (a KKT with about 1,000 delays ran 9% over),
-  the MC64 retry on singular input (two factors live), and a pattern change,
-  which keeps the old pattern's workspace buffers.
 
-## 2026-12-25: contribution blocks carry delayed columns only (#267)
+- Every crate declares `rust-version = "1.89"` and the CI `msrv` job checks that
+  version. Chosen by the user, to allow AVX-512 kernels without a cargo feature:
+  their intrinsics are stable since 1.89. Supersedes MSRV 1.85 of 2026-11-19.
+- Clippy follows the declared version, so 41 places moved to `let` chains,
+  `is_multiple_of` and `as_chunks`, by its own fixes. No behavior change: factor
+  digests of all in-repo matrices are unchanged.
 
-- `ContribBlock::row_indices` holds the block's delayed columns. Its trailing
-  rows are read from the child's static rows (`static_trailing_rows`), so a
-  block without delays allocates no list. With `use_static_row_indices = false`
-  (or an analysis without static rows) blocks still store all their rows, which
-  keeps that path an independent reference.
-- `extend_add` takes a list of positions, one per block row, and a column
-  range. It relies on trailing rows ascending in every parent layout, and on
-  every block row being in the parent; the accumulator path skips delayed
-  columns by range instead of by a "missing" marker.
-- The memory model drops the lists and counts the position scratch.
-- No child-to-parent maps in the analysis: measured, not faster
-  (`dev/research/issue-267-extend-add.md`).
+## 2026-12-25: large factors are prefetched in the solve (#271)
 
-## 2026-12-25: the parallel memory bound counts pack buffers (#249, PR #272 review)
+- Every solve core asks for the fronts ahead when L has at least 16 MB
+  (`src/numeric/prefetch.rs`). The threshold is a constant, not derived from
+  the host's cache; it affects speed only, never bits.
+- L stays one allocation per front. A contiguous copy sped solves up less and cost
+  85-93 ms per factorization of the condensed AC-OPF KKT.
+- The backward sweep keeps its ordered scalar sums, so solution bits do not
+  change. Vector sums would help large fronts that fit in the cache.
 
-- `running_bytes` charges each task the dense kernel's scratch, and
-  `peak_bytes_parallel` adds one set of pack buffers per worker when the largest
-  front is wide enough for its trailing update to be split across the pool.
-- The kernel's pooled buffers grow to the size asked for, not by `Vec` doubling.
-  The model already charged that size, so `peak_bytes` stays the same and becomes
-  a bound on fronts that grow by a few rows.
-- Consequence: a parallel `Solver` just inside its `max_factor_bytes` budget may
-  now run the sequential driver.
-- Extends the 2026-11-24 entry on #249.
+## 2026-12-25: AVX-512 on by default in the front kernels (#271)
+
+- pulp's `x86-v4` feature is always on. `front_kernel.rs` uses AVX-512, detected at
+  run time, for fronts of 64 rows or more; smaller ones are up to 11% (25 ns) slower
+  with it. Tiles have 24 rows with 8 lanes, 8 rows otherwise. Bits depend on
+  neither.
+- `schur_kernel.rs` (2x2 pivots, packed tiles) and `solve_kernel.rs` stay on AVX2.
+  Their tiles hold one vector per column, which AVX-512 does not speed up, and
+  they are about 5% of an indefinite refactorization.
+- Supersedes the 2026-12-25 entry in `tried-and-rejected.md` on AVX-512 behind a
+  cargo feature: that prototype kept the 8-row tile, and MSRV 1.89 removes the need
+  for a feature.
 
 ## Recent Tried-and-Rejected
-- Stored each block row's position in the parent's static layout
-  (`Vec<u32>`, 4 bytes per block row) and let extend-add read it directly when
-  neither the child nor its siblings delayed a pivot. Factors bit-identical.
-- Not faster than filling a scratch list through `row_map` once per child:
-  sequential warm refactor 1.011 (case300), 1.008 (case2869pegase) and 1.014
-  (case13659pegase) times that version, extend-add 8.64-8.71 against
-  8.51-8.56 ms on the last. `row_map` was written for the same front just
-  before, so the lookups are cached, and OPF blocks have 4-5 rows.
-- Would need `row_map` gone altogether (a stored position per matrix entry
-  too) to save anything. Not tried.
+  CI job. The tile stayed 8x4, one 512-bit register per column; a larger tile was
+  not tried.
+- pulp 0.22.2 panics in `V4::mask_between_m64s(8, 8)` ("index out of bounds: the
+  len is 544 but the index is 544"). Do not ask it for an empty mask.
 
-## 2026-12-25: charging pack buffers at twice their size (issue #249)
+## 2026-12-25: prefetching in every sparse solve, whatever its size (issue #271)
 
-- First fix for buffers that `Vec` growth had doubled: charge
-  `2 * (3 * 64 + 1) * nrow` values in `kernel_scratch_bytes`. It bounded the
-  measured peak, but failed `peak_bytes_is_the_largest_of_its_documented_stages`
-  (`tests/issue204_work_estimate.rs`: numeric peak 429044 over its cap), and
-  passing it would have meant raising that cap.
-- Also raised `peak_bytes` on every matrix for a case few hit (11.00 MB against
-  10.18 on the one-wide-front test). Replaced by growing the buffers exactly.
+- Without a size threshold, small factors got slower: 1.55x on MUONSINE_0027 (47 KB
+  of L), and 1.3-1.6x for nine right-hand sides on 5-point grids up to 97 MB in the
+  first set of runs. Replaced by a threshold of 16 MB of L.
+- Not better than the plain loops on fronts of a few entries: inlining a column-wise
+  loop, a const-generic sweep without the prefetch test, one pass less over
+  the nodes (all still 1.11-1.21x on CHWIRUT1_0000 and MUONSINE_0027). A row-wise loop
+  was.
+
+## 2026-12-25: matvec with the column sum in a register (issue #271)
+
+- `CscMatrix::symv` is 12% of a refined solve on the condensed AC-OPF KKT. Keeping
+  `y[j]` out of memory over a column left the bits alone and gained nothing:
+  refined 651 and 670 ms without, 647 and 657 ms with it. Reverted.
 
 ## Source Files
 ```
@@ -165,11 +182,13 @@ src/capi.rs
 src/dense/block_ldlt32.rs
 src/dense/equilibrate.rs
 src/dense/factor.rs
+src/dense/front_kernel.rs
 src/dense/matrix.rs
 src/dense/mod.rs
 src/dense/rook.rs
 src/dense/schur_kernel.rs
 src/dense/solve.rs
+src/dense/solve_kernel.rs
 src/env.rs
 src/error.rs
 src/inertia.rs
@@ -199,6 +218,7 @@ src/numeric/contrib.rs
 src/numeric/factorize.rs
 src/numeric/memory_model.rs
 src/numeric/mod.rs
+src/numeric/prefetch.rs
 src/numeric/reanalysis.rs
 src/numeric/solve.rs
 src/numeric/solver.rs
@@ -280,6 +300,7 @@ tests/issue262_scaled_matrix_finite.rs
 tests/issue266_zero_fill_merge.rs
 tests/issue267_block_row_lists.rs
 tests/issue268_retained_memory.rs
+tests/issue271_front_fast_paths.rs
 tests/issue52_stats.rs
 tests/issue64_arrow_ordering.rs
 tests/issue65_mc64_fallback.rs
@@ -327,26 +348,5 @@ tests/mc64_scaling.rs
 tests/multi_rhs.rs
 tests/n2_static_pivot_scaling.rs
 tests/n3_parallel_profiler.rs
-tests/n4_mc64_retry_latch.rs
-tests/parallel_parity.rs
-tests/parity.rs
-tests/pivot_rejection.rs
-tests/pounce710_refine_cap_nrhs2.rs
-tests/pounce_interface.rs
-tests/profiler_smoke.rs
-tests/property_tests.rs
-tests/refined_solve_core_stability.rs
-tests/rook_rescue.rs
-tests/rook_rescue_kkt.rs
-tests/small_leaf_parity.rs
-tests/solver_with_ordering.rs
-tests/sparse_postorder.rs
-tests/sparse_refined.rs
-tests/sqd_fast_path.rs
-tests/static_assembly_maps.rs
-tests/stress_tests.rs
-tests/symbolic_profiler.rs
-tests/task_plan_parity.rs
-tests/threshold_consistency.rs
 
-(truncated from 354 lines to 350 line budget)
+(truncated from 375 lines to 350 line budget)

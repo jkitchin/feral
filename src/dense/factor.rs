@@ -12,7 +12,7 @@ use crate::inertia::Inertia;
 // autovectorized scalar loop could not. The kernel itself dispatches
 // per-arch (NEON on aarch64, AVX2 on x86_64-v3, scalar fallback
 // elsewhere); see commit 18194807.
-use crate::dense::schur_kernel;
+use crate::dense::{front_kernel, schur_kernel};
 
 /// Phase 2.4.1c triage flag. When set to `true`, `factor_frontal_blocked`
 /// delegates to the scalar `factor_frontal` unconditionally. Used by
@@ -393,6 +393,33 @@ fn take_zeroed_f64(buf: &mut Vec<f64>, len: usize) -> Vec<f64> {
     v.clear();
     v.resize(len, 0.0);
     v
+}
+
+/// Take `buf` and return it as the `nrow x nelim` unit lower trapezoidal
+/// factor held in the first `nelim` columns of the factored front `a`
+/// (capacity reused). `subdiag[j] != 0` marks a 2x2 pivot at `(j, j + 1)`,
+/// whose off-diagonal entry belongs to D. Every entry is written once.
+fn take_unit_lower(
+    buf: &mut Vec<f64>,
+    a: &[f64],
+    nrow: usize,
+    nelim: usize,
+    subdiag: &[f64],
+) -> Vec<f64> {
+    let mut l = std::mem::take(buf);
+    l.clear();
+    l.reserve(nrow * nelim);
+    for (j, column) in a.chunks_exact(nrow).take(nelim).enumerate() {
+        l.resize(j * nrow + j, 0.0);
+        l.push(1.0);
+        let mut from = j + 1;
+        if from < nelim && subdiag[j] != 0.0 {
+            l.push(0.0);
+            from += 1;
+        }
+        l.extend_from_slice(&column[from..]);
+    }
+    l
 }
 
 /// Take `buf` and return it as `vec![0usize; len]` (capacity reused).
@@ -1497,39 +1524,37 @@ pub fn factor(
         // / :3779) and fall back to a 1×1 pivot when it fails. No-op at the
         // default `static_pivot_floor == 0` (perturbation never fires), so
         // the BK 2×2 path is byte-identical there.
-        if params.static_pivot_floor > 0.0 {
-            if let Some((pd11, pd22)) =
+        if params.static_pivot_floor > 0.0
+            && let Some((pd11, pd22)) =
                 perturb_2x2_to_floor(d11_v, d21_v, d22_v, params.static_pivot_floor)
-            {
-                if ssids_det_floor_fail(pd11, d21_v, pd22) {
-                    match params.on_zero_pivot {
-                        ZeroPivotAction::Fail => {
-                            return Err(FeralError::NumericallyRankDeficient);
-                        }
-                        ZeroPivotAction::ForceAccept | ZeroPivotAction::PerturbToEps { .. } => {
-                            needs_refinement = true;
-                        }
-                    }
-                    let (ng, nr) = do_1x1_pivot(
-                        &mut a,
-                        n,
-                        k,
-                        gamma0,
-                        params,
-                        &mut pos,
-                        &mut neg,
-                        &mut zero,
-                        &mut needs_refinement,
-                        &mut n_tiny,
-                        &mut n_threshold_fail_accepts,
-                    )?;
-                    fused_gamma0 = ng;
-                    fused_r = nr;
-                    have_fused = k + 1 < n;
-                    k += 1;
-                    continue;
+            && ssids_det_floor_fail(pd11, d21_v, pd22)
+        {
+            match params.on_zero_pivot {
+                ZeroPivotAction::Fail => {
+                    return Err(FeralError::NumericallyRankDeficient);
+                }
+                ZeroPivotAction::ForceAccept | ZeroPivotAction::PerturbToEps { .. } => {
+                    needs_refinement = true;
                 }
             }
+            let (ng, nr) = do_1x1_pivot(
+                &mut a,
+                n,
+                k,
+                gamma0,
+                params,
+                &mut pos,
+                &mut neg,
+                &mut zero,
+                &mut needs_refinement,
+                &mut n_tiny,
+                &mut n_threshold_fail_accepts,
+            )?;
+            fused_gamma0 = ng;
+            fused_r = nr;
+            have_fused = k + 1 < n;
+            k += 1;
+            continue;
         }
 
         let (ng, nr) = do_2x2_pivot(
@@ -1796,6 +1821,10 @@ enum PivotOutcome {
 enum PivotStepResult {
     /// Eliminated `n` columns (1 for a 1×1 pivot, 2 for a 2×2 block).
     Advanced(usize),
+    /// Eliminated one column with a 1×1 pivot `d != 0` and scaled it. Its
+    /// update of the later columns is left to the caller, who asked for that
+    /// (issue #271).
+    Pending,
     /// Pivot was delayed (SSIDS-style); caller breaks the loop.
     Delayed,
 }
@@ -2259,6 +2288,7 @@ fn factor_frontal_in_place_with_scratch_impl(
                 k,
                 loop_may_delay,
                 allow_rook,
+                false,
                 params,
                 &mut perm,
                 subdiag,
@@ -2272,6 +2302,11 @@ fn factor_frontal_in_place_with_scratch_impl(
                 &mut cached_maxfromm,
             )? {
                 PivotStepResult::Advanced(n) => k += n,
+                PivotStepResult::Pending => {
+                    return Err(FeralError::InvalidInput(
+                        "internal error: a pivot step left its update pending unasked".to_string(),
+                    ));
+                }
                 PivotStepResult::Delayed => {
                     delay_swap_to_boundary(a, nrow, k, &mut ncol_eff, &mut perm);
                     // The column now at `k` changed; drop the stale
@@ -2602,7 +2637,10 @@ pub(crate) fn factor_frontal_blocked_with_layout(
     // the entire elimination range when `ncol <= params.block_size`.
     const PANEL_MIN_NCOL: usize = 8;
     let bs = params.block_size.min(ncol);
-    if bs < 2 || ncol < PANEL_MIN_NCOL {
+    // Issue #271: the run kernel makes the loop below the faster one for
+    // narrow fronts too. They never enter the panel, only its scalar tail.
+    let run_kernel = nrow >= front_kernel::MIN_ROWS && packed_simd_enabled();
+    if params.block_size < 2 || (ncol < PANEL_MIN_NCOL && !run_kernel) {
         // Issue #13: route the scalar fallback through the in-place,
         // scratch-pooled variant. The public `factor_frontal` entry
         // would re-validate `matrix.data` (a redundant NaN/Inf scan)
@@ -2659,6 +2697,11 @@ pub(crate) fn factor_frontal_blocked_with_layout(
     let mut cached_maxfromm: Option<f64> = None;
 
     let mut k = 0;
+    // Issue #271: 1 if the update of the pivot at `k - 1`, taken by a scalar
+    // step, is still to be applied. The next panel starts with it
+    // (`d_panel[0]`), so a pivot the panel hands over, a swap for example,
+    // costs no pass over the trailing columns of its own.
+    let mut pending = 0;
     // Fine-grained delayed pivoting (Track A2 / Fix 1) — see the plain
     // driver and `delay_swap_to_boundary`. The eligible elimination
     // range is [k, ncol_eff); a delayed pivot is swapped out to the
@@ -2690,7 +2733,10 @@ pub(crate) fn factor_frontal_blocked_with_layout(
             // from the kernels, and it is what makes one very wide cascade
             // front (issue #8) interruptible. Returning here drops the
             // scratch taken above, as the other early error returns do.
-            if params.interrupt_triggered() {
+            // Fronts of fewer than `PANEL_MIN_NCOL` columns are left to the
+            // driver's poll between fronts, as before issue #271: they ran in
+            // the unblocked kernel and were done before its first poll.
+            if ncol >= PANEL_MIN_NCOL && params.interrupt_triggered() {
                 return Err(FeralError::Interrupted {
                     stage: "numeric_front",
                 });
@@ -2705,8 +2751,52 @@ pub(crate) fn factor_frontal_blocked_with_layout(
                 // Scalar tail: process remaining pivots one at a time.
                 // Reborrow `a` (a `&mut [f64]`) so the same binding can be
                 // passed across multiple call sites.
-                diag_inc(&panel_diag::SCALAR_TAIL_STEPS);
                 let _pt = phase_timing::start();
+                // Issue #271: eliminate the plain 1×1 pivots at the front of
+                // the tail together, and leave the column that stops them,
+                // with their updates applied, to the scalar step. Zero
+                // multipliers are kept, as in `do_1x1_update`.
+                if run_kernel && !force_inline {
+                    let first = k - pending;
+                    let cap = bs.min(remaining + pending);
+                    let run = front_kernel::panel_run(
+                        &mut *a,
+                        nrow,
+                        first,
+                        pending,
+                        cap,
+                        &mut *d_panel,
+                        usize::MAX,
+                        params.fma,
+                        plain_1x1_test(params),
+                    );
+                    let done = run.pivots == cap;
+                    if run.pivots > 0 {
+                        pos += run.positive;
+                        neg += run.negative;
+                        cached_maxfromm = None;
+                        apply_blocked_schur(
+                            &mut *a,
+                            nrow,
+                            first,
+                            run.pivots,
+                            first + run.pivots + usize::from(!done),
+                            &*d_panel,
+                            &*subdiag,
+                            params.fma,
+                            params.intrafront_parallel,
+                            Some(&mut pack_pool),
+                        );
+                        diag_add(&panel_diag::PIVOTS_INLINE, (run.pivots - pending) as u64);
+                        k = first + run.pivots;
+                        pending = 0;
+                    }
+                    if done {
+                        phase_timing::stop(&phase_timing::SCALARTAIL_NS, _pt);
+                        continue;
+                    }
+                }
+                diag_inc(&panel_diag::SCALAR_TAIL_STEPS);
                 let step = scalar_pivot_step(
                     &mut *a,
                     nrow,
@@ -2714,6 +2804,7 @@ pub(crate) fn factor_frontal_blocked_with_layout(
                     k,
                     loop_may_delay,
                     !force_inline,
+                    run_kernel && !force_inline && k + 1 < ncol_eff,
                     params,
                     &mut perm,
                     &mut *subdiag,
@@ -2732,6 +2823,12 @@ pub(crate) fn factor_frontal_blocked_with_layout(
                         diag_add(&panel_diag::PIVOTS_SCALAR, n as u64);
                         k += n;
                     }
+                    PivotStepResult::Pending => {
+                        diag_add(&panel_diag::PIVOTS_SCALAR, 1);
+                        d_panel[0] = a[k * nrow + k];
+                        k += 1;
+                        pending = 1;
+                    }
                     PivotStepResult::Delayed => {
                         delay_swap_to_boundary(&mut *a, nrow, k, &mut ncol_eff, &mut perm);
                         cached_maxfromm = None;
@@ -2744,7 +2841,8 @@ pub(crate) fn factor_frontal_blocked_with_layout(
             // last partial panel never peeks past column `ncol - 1`. Without
             // this clamp, when `ncol % bs != 0` the last panel call would
             // read/write columns in the contribution-block region.
-            let panel_cap = bs.min(remaining);
+            let first = k - pending;
+            let panel_cap = bs.min(remaining + pending);
             // The panel rewrites column `k` and beyond; any cached MAXFROMM
             // from a prior scalar fallback no longer describes the post-panel
             // column. Clear so the next scalar step falls back to a full
@@ -2755,7 +2853,8 @@ pub(crate) fn factor_frontal_blocked_with_layout(
                 &mut *a,
                 nrow,
                 ncol_eff,
-                k,
+                first,
+                pending,
                 panel_cap,
                 loop_may_delay,
                 params,
@@ -2772,27 +2871,27 @@ pub(crate) fn factor_frontal_blocked_with_layout(
             )?;
             phase_timing::stop(&phase_timing::PANELFACTOR_NS, _pt);
             // On ScalarFallback and Delayed the panel peek-ahead'd column
-            // `k+n_elim` (applied pivots 0..n_elim-1 to it) before deciding
+            // `first+n_elim` (applied pivots 0..n_elim-1 to it) before deciding
             // it could not pivot. In scalar semantics that column's state at
             // break time already matches what pivots 0..n_elim-1 produce via
             // eager updates, so `apply_blocked_schur` must skip it to avoid
-            // a double rank-1 update. On Full the column at `k+n_elim` was
+            // a double rank-1 update. On Full the column at `first+n_elim` was
             // not peek-ahead'd, so the deferred update starts there normally.
             let j_start = match status {
-                PanelStatus::Full => k + n_elim,
-                PanelStatus::ScalarFallback | PanelStatus::Delayed => k + n_elim + 1,
+                PanelStatus::Full => first + n_elim,
+                PanelStatus::ScalarFallback | PanelStatus::Delayed => first + n_elim + 1,
                 // Phase A (dev/plans/dense-kernel-blas3.md): the no-swap
                 // 2×2 inline path peek-ahead'd col+1 before bailing, so
-                // BOTH col=k+n_elim and col+1=k+n_elim+1 already carry the
+                // BOTH col=first+n_elim and col+1=first+n_elim+1 already carry the
                 // deferred updates from pivots 0..n_elim-1. Skip them
                 // both to avoid a double rank-1 update.
-                PanelStatus::ScalarFallbackPeekedNext => k + n_elim + 2,
+                PanelStatus::ScalarFallbackPeekedNext => first + n_elim + 2,
             };
             let _pt = phase_timing::start();
             apply_blocked_schur(
                 &mut *a,
                 nrow,
-                k,
+                first,
                 n_elim,
                 j_start,
                 &*d_panel,
@@ -2802,10 +2901,11 @@ pub(crate) fn factor_frontal_blocked_with_layout(
                 Some(&mut pack_pool),
             );
             phase_timing::stop(&phase_timing::SCHUR_NS, _pt);
-            k += n_elim;
+            k = first + n_elim;
 
             // Phase B-1.5 attribution: count panel outcome and committed pivots.
-            diag_add(&panel_diag::PIVOTS_INLINE, n_elim as u64);
+            diag_add(&panel_diag::PIVOTS_INLINE, (n_elim - pending) as u64);
+            pending = 0;
             match status {
                 PanelStatus::Full => diag_inc(&panel_diag::PANEL_FULL),
                 PanelStatus::ScalarFallback | PanelStatus::ScalarFallbackPeekedNext => {
@@ -2828,6 +2928,7 @@ pub(crate) fn factor_frontal_blocked_with_layout(
                         k,
                         loop_may_delay,
                         !force_inline,
+                        run_kernel && !force_inline && k + 1 < ncol_eff,
                         params,
                         &mut perm,
                         &mut *subdiag,
@@ -2843,6 +2944,12 @@ pub(crate) fn factor_frontal_blocked_with_layout(
                         PivotStepResult::Advanced(n) => {
                             diag_add(&panel_diag::PIVOTS_SCALAR, n as u64);
                             k += n;
+                        }
+                        PivotStepResult::Pending => {
+                            diag_add(&panel_diag::PIVOTS_SCALAR, 1);
+                            d_panel[0] = a[k * nrow + k];
+                            k += 1;
+                            pending = 1;
                         }
                         PivotStepResult::Delayed => {
                             delay_swap_to_boundary(&mut *a, nrow, k, &mut ncol_eff, &mut perm);
@@ -2878,29 +2985,10 @@ pub(crate) fn factor_frontal_blocked_with_layout(
 
     // Extract L, D, contrib — identical logic to `factor_frontal`.
     let _pt_lx = phase_timing::start();
-    let mut l = take_zeroed_f64(&mut scratch.out.l, nrow * nelim);
-    let mut d_diag = take_zeroed_f64(&mut scratch.out.d_diag, nelim);
-
-    let mut j = 0;
-    while j < nelim {
-        d_diag[j] = a[j * nrow + j];
-        l[j * nrow + j] = 1.0;
-
-        if j + 1 < nelim && subdiag[j] != 0.0 {
-            d_diag[j + 1] = a[(j + 1) * nrow + (j + 1)];
-            l[(j + 1) * nrow + (j + 1)] = 1.0;
-            for i in (j + 2)..nrow {
-                l[j * nrow + i] = a[j * nrow + i];
-                l[(j + 1) * nrow + i] = a[(j + 1) * nrow + i];
-            }
-            j += 2;
-        } else {
-            for i in (j + 1)..nrow {
-                l[j * nrow + i] = a[j * nrow + i];
-            }
-            j += 1;
-        }
-    }
+    let l = take_unit_lower(&mut scratch.out.l, a, nrow, nelim, subdiag);
+    let mut d_diag = std::mem::take(&mut scratch.out.d_diag);
+    d_diag.clear();
+    d_diag.extend((0..nelim).map(|j| a[j * nrow + j]));
     phase_timing::stop(&phase_timing::LEXTRACT_NS, _pt_lx);
 
     // Issue #56 Lever B: single write per cell, see `extract_contrib`.
@@ -3025,9 +3113,8 @@ pub fn factor_diagonal(
 /// `matrix.data` (column-major lower triangle) into `(L, D)` with
 /// purely diagonal `D`, leaving the trailing
 /// `(nrow - ncol) × (nrow - ncol)` Schur complement in the
-/// contribution block. The shared rank-1 trailing-update kernel
-/// `do_1x1_update` is reused unchanged — only the per-pivot driver
-/// differs (no `column_offdiag_max`, no `symmetric_row_offdiag_max`,
+/// contribution block. The update kernels are the Bunch-Kaufman path's —
+/// only the per-pivot driver differs (no `column_offdiag_max`, no `symmetric_row_offdiag_max`,
 /// no `try_reject_1x1_frontal`, no 2x2 branch).
 ///
 /// `may_delay` is implicitly `false` (the SQD-vs-delayed builder
@@ -3038,15 +3125,18 @@ pub fn factor_frontal_diagonal_in_place(
     ncol: usize,
     params: &BunchKaufmanParams,
 ) -> Result<FrontalFactors, FeralError> {
-    factor_frontal_diagonal_with_layout(matrix, ncol, params, ContribLayout::Square)
+    let mut scratch = FactorScratch::new();
+    factor_frontal_diagonal_with_layout(matrix, ncol, params, &mut scratch, ContribLayout::Square)
 }
 
 /// [`factor_frontal_diagonal_in_place`] returning
-/// [`FrontalFactors::contrib`] in `contrib_layout`.
+/// [`FrontalFactors::contrib`] in `contrib_layout`, with the buffers of
+/// `scratch` reused as in [`factor_frontal_blocked_with_layout`].
 pub(crate) fn factor_frontal_diagonal_with_layout(
     matrix: &mut crate::dense::matrix::SymmetricMatrix,
     ncol: usize,
     params: &BunchKaufmanParams,
+    scratch: &mut FactorScratch,
     contrib_layout: ContribLayout,
 ) -> Result<FrontalFactors, FeralError> {
     let nrow = matrix.n;
@@ -3067,7 +3157,13 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
             d_subdiag: Vec::new(),
             perm: (0..nrow as u32).collect(),
             perm_inv: (0..nrow as u32).collect(),
-            contrib: extract_contrib(&matrix.data, nrow, 0, contrib_layout, &mut None),
+            contrib: extract_contrib(
+                &matrix.data,
+                nrow,
+                0,
+                contrib_layout,
+                &mut scratch.contrib_pool,
+            ),
             contrib_dim: nrow,
             n_delayed: 0,
             inertia: Inertia {
@@ -3095,8 +3191,7 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
 
     // Diagonal-only BK substitute. For each pivot:
     //   1. d = a[k,k]; if |d| <= zero_tol, contract violated.
-    //   2. Rank-1 update the trailing block via the shared
-    //      `do_1x1_update` kernel (also scales L[:, k] by 1/d).
+    //   2. Scale L[:, k] by 1/d and update the later columns.
     //   3. Check the L-column growth bound (Gill-Saunders-Shinnerl
     //      1996): max_{i>k} |l_{ik}| <= 1/sqrt(EPS) ≈ 6.7e7. A
     //      violation means the diagonal pivot was too small relative
@@ -3104,36 +3199,77 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
     //      with SqdContractViolated rather than carry forward a
     //      back-error blow-up.
     //   4. Count inertia from the sign of d.
+    //
+    // Issue #271: in blocks, with the kernels of the plain 1×1 pivots of
+    // the Bunch-Kaufman path, bit-identical to the rank-1 loop (which the
+    // fronts too small for the kernels still run). The kernel tests step 3
+    // before it scales: rounding is monotone, so the largest |l| is the
+    // largest entry times |1/d|, rounded.
     let l_growth_bound = 1.0 / f64::EPSILON.sqrt();
-    for k in 0..ncol {
+    let violates =
+        |d: f64, below: f64| d.abs() <= params.zero_tol || below * (1.0 / d).abs() > l_growth_bound;
+    scratch.subdiag.clear();
+    scratch.subdiag.resize(ncol, 0.0);
+    let mut k = 0;
+    if nrow >= front_kernel::MIN_ROWS && packed_simd_enabled() {
+        let bs = params.block_size.clamp(1, front_kernel::MAX_PIVOTS);
+        scratch.d_panel.clear();
+        scratch.d_panel.resize(bs.min(ncol), 0.0);
+        while k < ncol {
+            let cap = bs.min(ncol - k);
+            let run = front_kernel::panel_run(
+                a,
+                nrow,
+                k,
+                0,
+                cap,
+                &mut scratch.d_panel,
+                usize::MAX,
+                fma,
+                |d, below| !violates(d, below),
+            );
+            if run.pivots < cap {
+                let column = k + run.pivots;
+                return Err(FeralError::SqdContractViolated {
+                    column,
+                    pivot: a[column * nrow + column],
+                });
+            }
+            pos += run.positive;
+            neg += run.negative;
+            apply_blocked_schur(
+                a,
+                nrow,
+                k,
+                cap,
+                k + cap,
+                &scratch.d_panel,
+                &scratch.subdiag,
+                fma,
+                params.intrafront_parallel,
+                Some(&mut scratch.pack_pool),
+            );
+            k += cap;
+        }
+    }
+    while k < ncol {
         let d = a[k * nrow + k];
-        if d.abs() <= params.zero_tol {
+        let below = a[k * nrow + k + 1..(k + 1) * nrow]
+            .iter()
+            .fold(0.0f64, |max, v| if v.abs() > max { v.abs() } else { max });
+        if violates(d, below) {
             return Err(FeralError::SqdContractViolated {
                 column: k,
                 pivot: d,
             });
         }
         do_1x1_update(a, nrow, k, fma);
-        // Post-update L-growth check: a[i, k] for i > k now holds l_{ik}.
-        let col_base = k * nrow;
-        let mut max_l: f64 = 0.0;
-        for i in (k + 1)..nrow {
-            let v = a[col_base + i].abs();
-            if v > max_l {
-                max_l = v;
-            }
-        }
-        if max_l > l_growth_bound {
-            return Err(FeralError::SqdContractViolated {
-                column: k,
-                pivot: d,
-            });
-        }
         if d > 0.0 {
             pos += 1;
         } else {
             neg += 1;
         }
+        k += 1;
     }
 
     // Extract L (nrow × ncol), D diagonal, and contribution block —
@@ -3141,21 +3277,16 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
     // so downstream consumers (solver, contribution-block assembler)
     // see no structural difference.
     let nelim = ncol;
-    let mut l = vec![0.0; nrow * nelim];
-    let mut d_diag = vec![0.0; nelim];
-    for j in 0..nelim {
-        d_diag[j] = a[j * nrow + j];
-        l[j * nrow + j] = 1.0;
-        for i in (j + 1)..nrow {
-            l[j * nrow + i] = a[j * nrow + i];
-        }
-    }
+    let l = take_unit_lower(&mut scratch.out.l, a, nrow, nelim, &scratch.subdiag);
+    let mut d_diag = std::mem::take(&mut scratch.out.d_diag);
+    d_diag.clear();
+    d_diag.extend((0..nelim).map(|j| a[j * nrow + j]));
 
     let cdim = nrow - nelim;
-    let contrib = extract_contrib(a, nrow, nelim, contrib_layout, &mut None);
+    let contrib = extract_contrib(a, nrow, nelim, contrib_layout, &mut scratch.contrib_pool);
 
-    let perm: Vec<u32> = (0..nrow as u32).collect();
-    let perm_inv = perm.clone();
+    let perm = take_iota(&mut scratch.out.perm, nrow);
+    let perm_inv = take_iota(&mut scratch.out.perm_inv, nrow);
 
     let mut needs_refinement = false;
     check_factor_exit(&l, &d_diag, &[], &mut needs_refinement)?;
@@ -3166,7 +3297,7 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
         nelim,
         l,
         d_diag,
-        d_subdiag: vec![0.0; nelim],
+        d_subdiag: take_zeroed_f64(&mut scratch.out.d_subdiag, nelim),
         perm,
         perm_inv,
         contrib,
@@ -3182,6 +3313,27 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
     })
 }
 
+/// Test for a plain 1×1 pivot, given the pivot `d` and the largest entry
+/// below it: the Bunch-Kaufman search keeps the diagonal and
+/// `try_reject_1x1_frontal` accepts it unperturbed. False on NaN. It repeats
+/// the rules of that function; `issue271_plain_pivot_tests` holds the two
+/// together.
+fn plain_1x1_test(params: &BunchKaufmanParams) -> impl Fn(f64, f64) -> bool + '_ {
+    move |d, below| {
+        let abs = d.abs();
+        below > 0.0
+            && abs >= params.alpha * below
+            && abs > (params.pivot_threshold * below).max(params.null_pivot_tol)
+            && abs > 0.0
+            && !(params.static_pivot_floor > 0.0 && abs < params.static_pivot_floor)
+    }
+}
+
+/// Whether the panel pivots `k..k + n_elim` are all 1×1 with `d != 0`.
+fn all_plain_1x1(d_panel: &[f64], subdiag: &[f64], k: usize, n_elim: usize) -> bool {
+    d_panel[..n_elim].iter().all(|&d| d != 0.0) && subdiag[k..k + n_elim].iter().all(|&s| s == 0.0)
+}
+
 /// Process one blocked panel of up to `bs` pure 1×1 pivots starting at
 /// global column `k`. Applies per-column peek-ahead (replay of pending
 /// rank-1 updates from prior panel pivots) before each pivot search so
@@ -3189,6 +3341,9 @@ pub(crate) fn factor_frontal_diagonal_with_layout(
 /// on any condition the panel cannot handle without a full-state view
 /// (2×2 candidate, swap candidate, or — when `may_delay == true` — a
 /// delayed pivot from the SSIDS threshold test).
+///
+/// The first `done` pivots (0 or 1) are already eliminated: 1×1, `d != 0`,
+/// scaled, `d_panel` set, their updates pending. They count in `n_elim`.
 ///
 /// On return, `a[k..k+n_elim]` columns hold scaled L columns (or zeroed
 /// L columns for rejected pivots), `d_panel[0..n_elim]` holds the
@@ -3202,6 +3357,7 @@ fn lblt_panel_frontal(
     nrow: usize,
     ncol: usize,
     k: usize,
+    done: usize,
     bs: usize,
     may_delay: bool,
     params: &BunchKaufmanParams,
@@ -3231,22 +3387,51 @@ fn lblt_panel_frontal(
     debug_assert!(!(force_inline && may_delay));
     let alpha_bk = params.alpha;
     let cap = bs;
-    let mut c = 0usize;
+    let mut c = done;
     // Forced-inline mode: set when the previous step evaluated the
     // `{col, col+1}` 2×2 (so column `col+1` already carries pivots
     // `0..c-1`) and then took a 1×1 at `col`. The next peek then
     // applies only pivot `c-1`, in the same order the eager path does.
     let mut next_prepeeked = false;
+    // Issue #271: while every pivot of the panel so far is a 1×1 with
+    // `d != 0`, plain pivots are eliminated in one kernel call. The column
+    // the run stops at already carries pivots `0..c`.
+    let run_kernel = !force_inline
+        && nrow >= front_kernel::MIN_ROWS
+        && cap <= front_kernel::MAX_PIVOTS
+        && packed_simd_enabled();
+    let mut all_1x1 = true;
     while c < cap {
+        let mut peeked = false;
+        if run_kernel && all_1x1 {
+            let run = front_kernel::panel_run(
+                a,
+                nrow,
+                k,
+                c,
+                cap,
+                d_panel,
+                done,
+                params.fma,
+                plain_1x1_test(params),
+            );
+            *pos += run.positive;
+            *neg += run.negative;
+            c = run.pivots;
+            if c == cap {
+                break;
+            }
+            peeked = true;
+        }
         let col = k + c;
 
         // Peek-ahead: apply pending rank-1 (and rank-2 for accepted
         // panel-internal 2×2's) updates from pivots 0..c.
         if next_prepeeked {
-            peek_ahead_replay_from(a, nrow, k, c - 1, c, col, d_panel, subdiag, params.fma);
+            peek_ahead_replay_from(a, nrow, k, c - 1, c, col, d_panel, subdiag, 0, params.fma);
             next_prepeeked = false;
-        } else {
-            peek_ahead_column(a, nrow, k, c, d_panel, subdiag, params.fma);
+        } else if !peeked {
+            peek_ahead_replay(a, nrow, k, c, col, d_panel, subdiag, done, params.fma);
         }
 
         // Compute gamma0 + argmax row over rows (col+1)..nrow
@@ -3283,6 +3468,7 @@ fn lblt_panel_frontal(
             // under `PerturbToEps`). Subsequent replay with
             // alpha = (0 * d) = 0 is a no-op, matching scalar.
             d_panel[c] = a[col * nrow + col];
+            all_1x1 &= d_panel[c] != 0.0;
             c += 1;
             continue;
         }
@@ -3363,7 +3549,7 @@ fn lblt_panel_frontal(
                 // `col + 1 < ncol` here (the entry is fully summed) and
                 // `c + 1 < cap`, so `col + 1` is the next panel column
                 // and `next_prepeeked` hands it to the next peek.
-                peek_ahead_replay(a, nrow, k, c, col + 1, d_panel, subdiag, params.fma);
+                peek_ahead_replay(a, nrow, k, c, col + 1, d_panel, subdiag, done, params.fma);
                 // Same gates, same arithmetic as `scalar_pivot_step`'s
                 // partner branch (no static-pivot perturbation: the
                 // floor is off on this path).
@@ -3457,7 +3643,7 @@ fn lblt_panel_frontal(
                     // in `apply_blocked_schur` — col+1's deferred updates
                     // have already been applied here.
                     let r_idx = col + 1;
-                    peek_ahead_replay(a, nrow, k, c, r_idx, d_panel, subdiag, params.fma);
+                    peek_ahead_replay(a, nrow, k, c, r_idx, d_panel, subdiag, done, params.fma);
                     let gamma_r = symmetric_row_offdiag_max(a, nrow, col, r_idx);
                     let arr = a[r_idx * nrow + r_idx].abs();
                     if arr >= alpha_bk * gamma_r {
@@ -3569,6 +3755,7 @@ fn lblt_panel_frontal(
                     }
                 }
 
+                all_1x1 = false;
                 c += 2;
                 continue;
             }
@@ -3622,12 +3809,14 @@ fn lblt_panel_frontal(
                     }
                 }
                 d_panel[c] = d;
+                all_1x1 &= d != 0.0;
             }
             PivotOutcome::Rejected => {
                 // `try_reject_1x1_frontal` has zeroed the L column and
                 // diagonal. d = 0 → replay alpha = 0 → no-op, matching
                 // scalar's `do_1x1_update` early-return on d == 0.
                 d_panel[c] = 0.0;
+                all_1x1 = false;
             }
             PivotOutcome::Delayed => {
                 // SSIDS break-on-first-failure contract: the pivot was
@@ -3651,30 +3840,15 @@ fn lblt_panel_frontal(
     Ok((c, PanelStatus::Full))
 }
 
-/// Apply pivot `q`'s deferred rank-1 update to a single trailing column.
-/// This is the **replay** primitive that makes the blocked path
-/// bit-exact with scalar: for each (i, j) with j = `col`, `i >= j`,
-/// scalar applies rank-1 updates in ascending pivot index; replay does
-/// the same via repeated calls to this helper in order `q = 0..c-1`.
-/// The inner axpy uses `schur_kernel::axpy_minus_unroll4_nofma` — the
-/// same kernel as `do_1x1_update` — so the per-lane rounding matches.
-fn peek_ahead_column(
-    a: &mut [f64],
-    nrow: usize,
-    k: usize,
-    c: usize,
-    d_panel: &[f64],
-    subdiag: &[f64],
-    fma: bool,
-) {
-    peek_ahead_replay(a, nrow, k, c, k + c, d_panel, subdiag, fma);
-}
-
 /// Replay primitive: apply the first `n_committed` panel pivots
 /// (those at panel positions `0..n_committed`) to `target_col` in
 /// q-ascending order, honoring `subdiag[k+q] != 0` as a 2×2 marker.
 /// Bit-exact with the eager scalar path applied to one trailing
-/// column. Used by `peek_ahead_column` (where `target_col = k+c`)
+/// column: scalar applies rank-1 updates in ascending pivot index, and the
+/// inner axpy is the same kernel as in `do_1x1_update`. A zero multiplier is
+/// skipped from pivot `keep_zeros` on (it can only change the sign of a
+/// zero; the update of a scalar step's pivot never skipped it). Used for the
+/// panel's next column (`target_col = k+c`)
 /// and by the no-swap 2×2 inline path (where the panel must
 /// peek-ahead `target_col = col+1` before reading the second pivot's
 /// D values, growth-bound terms, and L scaling inputs).
@@ -3687,6 +3861,7 @@ fn peek_ahead_replay(
     target_col: usize,
     d_panel: &[f64],
     subdiag: &[f64],
+    keep_zeros: usize,
     fma: bool,
 ) {
     peek_ahead_replay_from(
@@ -3698,6 +3873,7 @@ fn peek_ahead_replay(
         target_col,
         d_panel,
         subdiag,
+        keep_zeros,
         fma,
     );
 }
@@ -3716,6 +3892,7 @@ fn peek_ahead_replay_from(
     target_col: usize,
     d_panel: &[f64],
     subdiag: &[f64],
+    keep_zeros: usize,
     fma: bool,
 ) {
     let col = target_col;
@@ -3761,7 +3938,7 @@ fn peek_ahead_replay_from(
         let q_col = k + q;
         let l_jk = a[q_col * nrow + col];
         let alpha = l_jk * d_q;
-        if alpha == 0.0 {
+        if alpha == 0.0 && q >= keep_zeros {
             q += 1;
             continue;
         }
@@ -3820,7 +3997,10 @@ fn apply_blocked_schur(
     // leaves a rank-1/2 flush over the whole trailing block; packing it
     // into tiles buys nothing at that rank, so apply it directly with
     // the packed kernel's exact per-element sequence.
-    if n_elim <= 2 && packed_schur_enabled() {
+    let tiles = packed_simd_enabled()
+        && nrow >= front_kernel::MIN_ROWS
+        && all_plain_1x1(d_panel, subdiag, k, n_elim);
+    if n_elim <= 2 && packed_schur_enabled() && !tiles {
         apply_small_flush_direct(a, nrow, k, n_elim, j_start, d_panel, subdiag, fma);
         return;
     }
@@ -4160,6 +4340,26 @@ fn apply_schur_panel_range(
     // Default on; `FERAL_PACKED_SCHUR=0` restores the strided path for
     // A/B benchmarking and as a safety override.
     if packed_schur_enabled() {
+        // Issue #271: a panel of plain 1×1 pivots needs no pivot-stream walk.
+        if packed_simd_enabled()
+            && nrow >= front_kernel::MIN_ROWS
+            && all_plain_1x1(d_panel, subdiag, k, n_elim)
+        {
+            let mut local = PackPool::default();
+            let pool = pool.unwrap_or(&mut local);
+            front_kernel::trailing_update(
+                head,
+                block,
+                nrow,
+                k,
+                col_start,
+                &d_panel[..n_elim],
+                fma,
+                &mut pool.apack,
+                &mut pool.bpack0,
+            );
+            return;
+        }
         apply_schur_panel_range_packed(
             head, block, col_start, nrow, k, n_elim, d_panel, subdiag, fma, pool,
         );
@@ -4714,9 +4914,21 @@ fn finish_1x1_outcome(
     neg: &mut usize,
     zero: &mut usize,
     fma: bool,
+    defer: bool,
     maxfromm: Option<&mut Option<f64>>,
 ) -> Result<PivotStepResult, FeralError> {
     match outcome {
+        PivotOutcome::Accepted if defer && a[k * nrow + k] != 0.0 => {
+            if let Some(slot) = maxfromm {
+                *slot = None;
+            }
+            let column = &mut a[k * nrow + k..(k + 1) * nrow];
+            let inv_d = 1.0 / column[0];
+            for x in &mut column[1..] {
+                *x *= inv_d;
+            }
+            Ok(PivotStepResult::Pending)
+        }
         PivotOutcome::Accepted => {
             do_1x1_update(a, nrow, k, fma);
             if let Some(slot) = maxfromm {
@@ -4773,6 +4985,8 @@ fn scalar_pivot_step(
     // (`lblt_panel_frontal` with `force_inline`), so the scalar and
     // blocked kernels stay bit-identical.
     allow_rook: bool,
+    // Leave the update of a 1×1 pivot to the caller (`Pending`).
+    defer: bool,
     params: &BunchKaufmanParams,
     perm: &mut [u32],
     subdiag: &mut [f64],
@@ -4833,7 +5047,7 @@ fn scalar_pivot_step(
             &[],
         )?;
         return finish_1x1_outcome(
-            outcome, a, nrow, k, subdiag, pos, neg, zero, params.fma, None,
+            outcome, a, nrow, k, subdiag, pos, neg, zero, params.fma, defer, None,
         );
     }
 
@@ -4843,57 +5057,56 @@ fn scalar_pivot_step(
     // gamma0 is `max_{i>k} |a[i,k]|` — for the in-place column-k
     // factor, MAXFROMM captured exactly this set after pivot k-1.
     // Bit-identical to the full-scan BK 1×1 path that follows.
-    if use_maxfromm {
-        if let Some(mf) = cached {
-            let akk = a[k * nrow + k].abs();
-            // Issue #123: a cached `mf == 0.0` (all-zero trailing column, e.g.
-            // exact fp cancellation from duplicate columns) is a cache MISS, not
-            // a hit. The gate `akk >= alpha * mf` is unconditionally true at
-            // `mf == 0.0` (`0 ≥ 0`), which would route a zero column through the
-            // rook-rescue path — but Plain's full scan hits `gamma0 == 0.0` and
-            // takes the dedicated zero-column branch (`count_1x1_inertia` +
-            // identity L column, below). Those differ under `may_delay` (Delayed
-            // vs counted-in-place) and `ForceAccept` (D zeroed vs tiny value
-            // kept), breaking the documented Plain/Maxfromm bit-parity. Falling
-            // through re-scans and lands in the same zero-column branch — the
-            // cache only ever accelerates the common nonzero case.
-            if mf != 0.0 && akk >= alpha * mf {
-                let outcome = try_reject_1x1_with_rook_rescue(
-                    a,
-                    nrow,
-                    ncol,
-                    k,
-                    mf,
-                    may_delay,
-                    allow_rook,
-                    params,
-                    perm,
-                    pos,
-                    neg,
-                    zero,
-                    needs_refinement,
-                    n_rook_rescues,
-                    n_tiny,
-                    n_threshold_fail_accepts,
-                    &[],
-                )?;
-                return finish_1x1_outcome(
-                    outcome,
-                    a,
-                    nrow,
-                    k,
-                    subdiag,
-                    pos,
-                    neg,
-                    zero,
-                    params.fma,
-                    Some(cached_maxfromm),
-                );
-            }
-            // Diagonal too small relative to cached MAXFROMM — fall
-            // through to full scan. `cached_maxfromm` is already
-            // cleared (we `.take()`d it above).
+    if use_maxfromm && let Some(mf) = cached {
+        let akk = a[k * nrow + k].abs();
+        // Issue #123: a cached `mf == 0.0` (all-zero trailing column, e.g.
+        // exact fp cancellation from duplicate columns) is a cache MISS, not
+        // a hit. The gate `akk >= alpha * mf` is unconditionally true at
+        // `mf == 0.0` (`0 ≥ 0`), which would route a zero column through the
+        // rook-rescue path — but Plain's full scan hits `gamma0 == 0.0` and
+        // takes the dedicated zero-column branch (`count_1x1_inertia` +
+        // identity L column, below). Those differ under `may_delay` (Delayed
+        // vs counted-in-place) and `ForceAccept` (D zeroed vs tiny value
+        // kept), breaking the documented Plain/Maxfromm bit-parity. Falling
+        // through re-scans and lands in the same zero-column branch — the
+        // cache only ever accelerates the common nonzero case.
+        if mf != 0.0 && akk >= alpha * mf {
+            let outcome = try_reject_1x1_with_rook_rescue(
+                a,
+                nrow,
+                ncol,
+                k,
+                mf,
+                may_delay,
+                allow_rook,
+                params,
+                perm,
+                pos,
+                neg,
+                zero,
+                needs_refinement,
+                n_rook_rescues,
+                n_tiny,
+                n_threshold_fail_accepts,
+                &[],
+            )?;
+            return finish_1x1_outcome(
+                outcome,
+                a,
+                nrow,
+                k,
+                subdiag,
+                pos,
+                neg,
+                zero,
+                params.fma,
+                defer,
+                Some(cached_maxfromm),
+            );
         }
+        // Diagonal too small relative to cached MAXFROMM — fall
+        // through to full scan. `cached_maxfromm` is already
+        // cleared (we `.take()`d it above).
     }
 
     // Find max |A[i,k]| for i in (k, ncol) — restricted to fully-summed rows
@@ -4961,6 +5174,7 @@ fn scalar_pivot_step(
             neg,
             zero,
             params.fma,
+            defer,
             if use_maxfromm {
                 Some(&mut *cached_maxfromm)
             } else {
@@ -5020,6 +5234,7 @@ fn scalar_pivot_step(
             neg,
             zero,
             params.fma,
+            defer,
             if use_maxfromm {
                 Some(&mut *cached_maxfromm)
             } else {
@@ -5059,6 +5274,7 @@ fn scalar_pivot_step(
             neg,
             zero,
             params.fma,
+            defer,
             if use_maxfromm {
                 Some(&mut *cached_maxfromm)
             } else {
@@ -5242,6 +5458,7 @@ fn scalar_pivot_step(
                 neg,
                 zero,
                 params.fma,
+                defer,
                 if use_maxfromm {
                     Some(&mut *cached_maxfromm)
                 } else {
@@ -5295,6 +5512,7 @@ fn scalar_pivot_step(
             neg,
             zero,
             params.fma,
+            defer,
             if use_maxfromm {
                 Some(&mut *cached_maxfromm)
             } else {
@@ -5318,6 +5536,9 @@ fn scalar_pivot_step(
 ///
 /// `ZeroPivotAction::Fail` short-circuits to `Err(NumericallyRankDeficient)`
 /// regardless of `may_delay`.
+///
+/// `plain_1x1_test` repeats the rules for accepting a pivot unperturbed. Change
+/// both together.
 #[allow(clippy::too_many_arguments)]
 fn try_reject_1x1_frontal(
     a: &mut [f64],
@@ -7898,7 +8119,14 @@ mod contrib_layout_tests {
             }
             let run = |layout| {
                 let mut m = front(n, true);
-                factor_frontal_diagonal_with_layout(&mut m, ncol, &params, layout).unwrap()
+                factor_frontal_diagonal_with_layout(
+                    &mut m,
+                    ncol,
+                    &params,
+                    &mut FactorScratch::new(),
+                    layout,
+                )
+                .unwrap()
             };
             assert_layouts_agree(
                 &run(ContribLayout::Square),
@@ -8082,5 +8310,97 @@ mod issue257_interrupt_tests {
             assert_eq!(a.inertia, b.inertia);
             assert_eq!((a.inertia.positive, a.inertia.negative), (60, 60));
         }
+    }
+}
+
+/// Issue #271: `plain_1x1_test` repeats the rules of `try_reject_1x1_frontal`,
+/// which is the oracle here.
+#[cfg(test)]
+mod issue271_plain_pivot_tests {
+    use super::*;
+
+    /// Whether `try_reject_1x1_frontal` accepts `d` without changing or
+    /// flagging anything.
+    fn accepted_as_is(d: f64, below: f64, may_delay: bool, p: &BunchKaufmanParams) -> bool {
+        let mut a = [d, below, f64::NAN, 1.0];
+        let (mut pos, mut neg, mut zero) = (0, 0, 0);
+        let (mut refine, mut tiny, mut fails) = (false, 0, 0);
+        let outcome = try_reject_1x1_frontal(
+            &mut a,
+            2,
+            0,
+            below,
+            may_delay,
+            p,
+            &mut pos,
+            &mut neg,
+            &mut zero,
+            &mut refine,
+            &mut tiny,
+            &mut fails,
+        );
+        matches!(outcome, Ok(PivotOutcome::Accepted))
+            && a[0].to_bits() == d.to_bits()
+            && (pos, neg) == (usize::from(d > 0.0), usize::from(d < 0.0))
+            && (zero, refine, tiny, fails) == (0, false, 0, 0)
+    }
+
+    /// Pivots on, just above and just below every limit, for options that make
+    /// each of the limits the deciding one.
+    #[test]
+    fn plain_test_agrees_with_try_reject() {
+        let (mut plain, mut not_plain, mut rejected_past_alpha) = (0, 0, 0);
+        for pivot_threshold in [0.0, 1e-8, 0.01, 0.9] {
+            for null_pivot_tol in [0.0, f64::EPSILON, 1e-10, 1e-3] {
+                for static_pivot_floor in [0.0, 1e-12, 1e-3, 2.0] {
+                    for on_zero_pivot in [
+                        ZeroPivotAction::ForceAccept,
+                        ZeroPivotAction::Fail,
+                        ZeroPivotAction::PerturbToEps { abs_floor: 1e-9 },
+                    ] {
+                        let p = BunchKaufmanParams {
+                            pivot_threshold,
+                            null_pivot_tol,
+                            static_pivot_floor,
+                            on_zero_pivot,
+                            ..Default::default()
+                        };
+                        let test = plain_1x1_test(&p);
+                        for below in [1e-300, 1e-14, 1e-9, 1e-3, 1.0, 1e5] {
+                            for limit in [
+                                0.0,
+                                p.alpha * below,
+                                pivot_threshold * below,
+                                null_pivot_tol,
+                                static_pivot_floor,
+                                p.zero_tol,
+                                1e-9,
+                                2.0 * below,
+                            ] {
+                                for abs in [limit, limit.next_up(), limit.next_down().max(0.0)] {
+                                    for (d, may_delay) in
+                                        [(abs, false), (abs, true), (-abs, false), (-abs, true)]
+                                    {
+                                        let past_alpha = abs >= p.alpha * below;
+                                        let as_is = accepted_as_is(d, below, may_delay, &p);
+                                        assert_eq!(
+                                            test(d, below),
+                                            past_alpha && as_is,
+                                            "d={d:e} below={below:e} delay={may_delay} {p:?}"
+                                        );
+                                        plain += usize::from(test(d, below));
+                                        not_plain += usize::from(!test(d, below));
+                                        rejected_past_alpha += usize::from(past_alpha && !as_is);
+                                    }
+                                }
+                            }
+                        }
+                        assert!(!test(f64::NAN, 1.0) && !test(1.0, f64::NAN) && !test(1.0, 0.0));
+                    }
+                }
+            }
+        }
+        let least = plain.min(not_plain).min(rejected_past_alpha);
+        assert!(least > 1000, "{plain} {not_plain} {rejected_past_alpha}");
     }
 }

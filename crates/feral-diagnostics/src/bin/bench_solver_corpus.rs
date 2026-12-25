@@ -102,11 +102,11 @@ fn discover_families(root: &Path) -> BTreeMap<String, Vec<PathBuf>> {
         // few directories that don't follow the convention rather than
         // mis-attributing iterate indices.
         let first_stem = paths[0].file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        if let Some(detected) = family_of(first_stem) {
-            if detected != fam {
-                // Iterate naming and dir name disagree — keep going,
-                // dir-name is authoritative for grouping.
-            }
+        if let Some(detected) = family_of(first_stem)
+            && detected != fam
+        {
+            // Iterate naming and dir name disagree — keep going,
+            // dir-name is authoritative for grouping.
         }
         by_family.insert(fam, paths);
     }
