@@ -1,6 +1,6 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-25T21:01:11Z
+Generated: 2026-12-25T21:13:26Z
 
 ## Latest Session
 File: dev/sessions/2026-12-25-04.md
@@ -21,6 +21,7 @@ less reliably.
   acceptable level (96 in 0.28.0, 0 with the rule off). The rule does not cause
   it: over 100 random orderings 135 of 500 solves fail with the rule off and
   119 with it on. POUNCE accepts a noise inertia count when it happens to match.
+  From its default start it solves in 27 iterations, as with the rule off.
 - POUNCE fixture sweep (318 lines): no status change against rule off.
 - Three new tests in `tests/issue266_zero_fill_merge.rs`, all failing before.
   Two are worked by hand; the third uses the 0.27.0 partition as its oracle.
@@ -28,7 +29,7 @@ less reliably.
 
 ## Test expectation changed (please check)
 `wide_star_peak_is_far_below_the_classic_scheme` required at least 1500 children
-under the shared front and now requires exactly 1499. The rule merges one of the
+under the shared front and now requires at least 1499. The rule merges one of the
 1500 leaves into that front by design. 0.28.0 met the old bound only because the
 defect split that leaf into three fronts. No numerical tolerance changed.
 
@@ -54,16 +55,15 @@ as the previous session. No oracle timings.
   cures `eigena2` but raises total iterations over the fixtures by 44%.
 
 ## Next Session Should
-- Raise the `eigena2` finding with POUNCE: its pivot floor is consulted only
 ```
 
 ## Git Status
 ```
+cd4bdb1 docs: checkpoint, journal and rejected approaches for #275
 1343d87 fix(symbolic): zero-fill merges no longer cost size merges (#275)
 c41d8b2 Merge pull request #274 from jkitchin/claude/release-0.28.0
 430fa7d release: bump feral to 0.28.0
 5b305fb Merge pull request #273 from jkitchin/claude/sweet-goodall-eom84j
-102b1a0 docs: slow processes occur on main as well (#271)
 ```
 
 ## Test Status
@@ -82,11 +82,11 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
+test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
-test numeric::solver::tests::solver_num_threads_sizes_its_own_pool ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 534 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 6.00s
+test result: ok. 534 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 6.54s
 
 ```
 

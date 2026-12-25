@@ -13,6 +13,11 @@ POUNCE solved two fixtures less reliably with `merge_zero_fill` (#266) on.
 | eigena2, solved / acceptable level only | 150 / 0 | 54 / 96 | 42 / 108 |
 | discs, solved | 149 | 150 | 150 |
 
+Of the 24 `pooling_rt2stp` runs that 0.28.0 does not solve, 23 hit the iteration
+limit and one stops at the acceptable level (the issue counts 24 and 1). From the
+default start (`mu_init = 0.1`) `eigena2` solves in 27 iterations with the fixed
+rule and with the rule off, and stops at the acceptable level in 0.28.0.
+
 The two models have different causes. The first is in FERAL and fixed; the
 second is not caused by the rule.
 

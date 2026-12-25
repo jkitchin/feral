@@ -55,3 +55,10 @@ gave 1.007 and 0.99.
 * 21:00 :benchmark:session:
 bench --release: 2 matrices, inertia 2/2, residual 2/2, worst sparse 1.26e-16, as in
 session 03. Fix committed after 1190 tests passed.
+
+* 21:10 :review:issue275:
+Review of PR 276, no defect found. Taken: the wide-star check is a bound again (>= 1499, not
+= 1499), so that a later amalgamation rule does not break it; the changelog says 24 of 150
+failed, 23 at the iteration limit (the documents had 23 and 24 without saying what each
+counts). Open for the owner: rule on by default although eigena2 gets worse on perturbed
+starts. From the default start it solves in 27 iterations, as with the rule off.

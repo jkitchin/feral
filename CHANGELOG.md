@@ -10,10 +10,10 @@ All notable changes to FERAL will be documented in this file.
   since 0.28.0) no longer prevents other merges. It could widen a front past
   `nemin` before the size rule had looked at its small neighbours, which were
   then eliminated in small fronts of their own with fewer pivots to choose from.
-  In POUNCE, 23 of 150 `pooling_rt2stp` solves hit the iteration limit because
-  of it. The rule now only joins supernodes that the other rules leave, and
-  keeps its speed-up. Where it acts, factors differ from 0.28.0;
-  `merge_zero_fill = false` is still the 0.27.0 rule bit for bit (#275).
+  In POUNCE, 24 of 150 `pooling_rt2stp` solves failed (1 with the rule off), 23
+  of them at the iteration limit. The rule now only joins supernodes that the
+  other rules leave, and keeps its speed-up. Where it acts, factors differ from
+  0.28.0; `merge_zero_fill = false` is still the 0.27.0 rule bit for bit (#275).
 
 ## [0.28.0] - 2026-12-25
 
