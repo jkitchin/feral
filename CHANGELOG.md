@@ -4,6 +4,15 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed - faster sparse solves (#271)
+
+A solve on a large factor mostly waits for memory. The sweeps now prefetch the
+fronts ahead when L has at least 16 MB, and the forward sweep eliminates four
+columns at a time. On the condensed AC-OPF KKT below, a solve takes 62 instead of
+88 ms, about as long as CHOLMOD's, and a refined solve 570 instead of 690 ms.
+Factors that fit in the cache solve 9% faster on average over the in-repo
+matrices. Solutions are bit-identical.
+
 ### Changed - faster factorization of fronts with plain 1x1 pivots (#271)
 
 Fronts now eliminate runs of 1x1 pivots, and update the rest of the front, in

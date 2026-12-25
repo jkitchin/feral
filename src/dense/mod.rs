@@ -7,3 +7,4 @@ pub(crate) mod rook;
 #[doc(hidden)]
 pub mod schur_kernel;
 pub mod solve;
+pub(crate) mod solve_kernel;
