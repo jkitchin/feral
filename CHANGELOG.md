@@ -4,6 +4,21 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-25
+
+A minor release, for three reasons downstream code can see. The minimum Rust
+version is now 1.89 (was 1.85). `SupernodeParams`, `WorkEstimate` and
+`SymbolicFactorization` have new public fields, so a struct literal that lists
+every field needs them. And `max_factor_bytes` can refuse a matrix it used to
+admit, because `peak_bytes` now bounds every stage of a factorization. Large
+sparse KKTs factor and solve faster: AVX-512 where the CPU has it, faster
+kernels for fronts of plain 1x1 pivots, prefetching solves, and cheaper
+assembly. Less memory is held between factorizations. Factors differ from
+0.27.0 only through the new supernode merge rule (#266), which
+`SupernodeParams::merge_zero_fill = false` turns off. The six ordering crates
+changed only in style and their declared MSRV, and stay at their current
+versions.
+
 ### Changed - MSRV 1.89 (#271)
 
 All crates now declare `rust-version = "1.89"` (was 1.85), the first version with
