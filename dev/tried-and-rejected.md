@@ -6527,3 +6527,19 @@ gate it on a golden pivot test, not on fill.
   not tried.
 - pulp 0.22.2 panics in `V4::mask_between_m64s(8, 8)` ("index out of bounds: the
   len is 544 but the index is 544"). Do not ask it for an empty mask.
+
+## 2026-12-25: prefetching in every sparse solve, whatever its size (issue #271)
+
+- Without a size threshold, small factors got slower: 1.55x on MUONSINE_0027 (47 KB
+  of L), and 1.3-1.6x for nine right-hand sides on 5-point grids up to 97 MB in the
+  first set of runs. Replaced by a threshold of 16 MB of L.
+- Not better than the plain loops on fronts of a few entries: inlining a column-wise
+  loop, a const-generic sweep without the prefetch test, one pass less over
+  the nodes (all still 1.11-1.21x on CHWIRUT1_0000 and MUONSINE_0027). A row-wise loop
+  was.
+
+## 2026-12-25: matvec with the column sum in a register (issue #271)
+
+- `CscMatrix::symv` is 12% of a refined solve on the condensed AC-OPF KKT. Keeping
+  `y[j]` out of memory over a column left the bits alone and gained nothing:
+  refined 651 and 670 ms without, 647 and 657 ms with it. Reverted.

@@ -593,6 +593,18 @@ pub(super) fn dispatch_nofma<K: pulp::WithSimd>(k: K) -> K::Output {
     }
 }
 
+/// [`dispatch_nofma`], but with AVX-512 where the CPU has it. For kernels that
+/// keep enough independent vectors in flight to gain from it; the others here
+/// do not.
+#[inline(always)]
+pub(super) fn dispatch_wide<K: pulp::WithSimd>(k: K) -> K::Output {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = pulp::x86::V4::try_new() {
+        return pulp::Simd::vectorize(v4, k);
+    }
+    dispatch_nofma(k)
+}
+
 #[allow(dead_code)]
 pub fn axpy_minus_unroll4_nofma(dst: &mut [f64], src: &[f64], alpha: f64) {
     assert_eq!(

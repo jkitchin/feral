@@ -16,12 +16,29 @@
 //! entries above it. Those entries are never read as data, here or in
 //! `dense::factor`, so whatever they hold stays there.
 
-use super::schur_kernel::{dispatch_fma, dispatch_nofma};
+use super::schur_kernel::{dispatch_nofma, dispatch_wide};
 
 /// Rows of a tile. A multiple of every lane count (1, 2, 4, 8).
 const MR: usize = 8;
+/// Rows of a tile with 8 lanes (AVX-512). With `MR` rows a tile would be four
+/// vectors, too few additions in flight to use the wider unit.
+const MR_WIDE: usize = 24;
 /// Columns of a tile.
 const NR: usize = 4;
+
+/// Smallest front worth AVX-512. Tiny fronts take about 25 ns longer with it.
+const WIDE_MIN_ROWS: usize = 64;
+
+/// Run a kernel on a front of `nrow` rows. Whether it fuses is up to the
+/// kernel; every vector unit chosen here can.
+#[inline(always)]
+fn dispatch<K: pulp::WithSimd>(nrow: usize, k: K) -> K::Output {
+    if nrow >= WIDE_MIN_ROWS {
+        dispatch_wide(k)
+    } else {
+        dispatch_nofma(k)
+    }
+}
 
 /// Largest number of pivots a run or an update may span: the bound
 /// `dense::factor` asserts for `block_size` (issue #36).
@@ -93,10 +110,22 @@ fn update_column<S: pulp::Simd, const FMA: bool>(
 
     let (cells, _) = S::as_mut_simd_f64s(&mut dst[body..]);
     let mut at = body;
-    let (blocks, rest) = cells.as_chunks_mut::<4>();
+    let (blocks, rest) = cells.as_chunks_mut::<8>();
     for block in blocks {
-        fold_column::<S, FMA, 4>(simd, block, src, at, w, offsets);
-        for &x in &*block {
+        let mut acc = *block;
+        fold_column::<S, FMA, 8>(simd, &mut acc, src, at, w, offsets);
+        *block = acc;
+        for x in acc {
+            max = simd.max_f64s(simd.abs_f64s(x), max);
+        }
+        at += 8 * lanes;
+    }
+    let (blocks, rest) = rest.as_chunks_mut::<4>();
+    for block in blocks {
+        let mut acc = *block;
+        fold_column::<S, FMA, 4>(simd, &mut acc, src, at, w, offsets);
+        *block = acc;
+        for x in acc {
             max = simd.max_f64s(simd.abs_f64s(x), max);
         }
         at += 4 * lanes;
@@ -217,64 +246,79 @@ pub(crate) fn panel_run<A: Fn(f64, f64) -> bool>(
 ) -> Run {
     assert!(nrow >= MIN_ROWS && first_col + cap <= nrow && cap <= MAX_PIVOTS);
     if fma {
-        dispatch_fma(PanelRun::<A, true> {
-            front,
+        dispatch(
             nrow,
-            first_col,
-            done,
-            cap,
-            d_panel,
-            keep_zeros,
-            accept,
-        })
+            PanelRun::<A, true> {
+                front,
+                nrow,
+                first_col,
+                done,
+                cap,
+                d_panel,
+                keep_zeros,
+                accept,
+            },
+        )
     } else {
-        dispatch_nofma(PanelRun::<A, false> {
-            front,
+        dispatch(
             nrow,
-            first_col,
-            done,
-            cap,
-            d_panel,
-            keep_zeros,
-            accept,
-        })
+            PanelRun::<A, false> {
+                front,
+                nrow,
+                first_col,
+                done,
+                cap,
+                d_panel,
+                keep_zeros,
+                accept,
+            },
+        )
     }
 }
 
-/// `MR` rows of the pivot columns: pivot `q` at `rows[q * stride..]`.
+/// The rows of one tile in the pivot columns: pivot `q` at `rows[q * stride..]`.
 #[derive(Clone, Copy)]
 struct Source<'a> {
     rows: &'a [f64],
     stride: usize,
 }
 
-/// Load rows `at..at + MR` of `N` columns `stride` apart.
+/// Load rows `at..at + R` of `N` columns `stride` apart.
 #[inline(always)]
-fn load_tile<const N: usize>(cols: &[f64], stride: usize, at: usize) -> [[f64; MR]; N] {
-    let mut tile = [[0.0; MR]; N];
+fn load_tile<const R: usize, const N: usize>(
+    cols: &[f64],
+    stride: usize,
+    at: usize,
+) -> [[f64; R]; N] {
+    let mut tile = [[0.0; R]; N];
     for (j, t) in tile.iter_mut().enumerate() {
-        t.copy_from_slice(&cols[j * stride + at..][..MR]);
+        t.copy_from_slice(&cols[j * stride + at..][..R]);
     }
     tile
 }
 
 #[inline(always)]
-fn store_tile<const N: usize>(cols: &mut [f64], stride: usize, at: usize, tile: &[[f64; MR]; N]) {
+fn store_tile<const R: usize, const N: usize>(
+    cols: &mut [f64],
+    stride: usize,
+    at: usize,
+    tile: &[[f64; R]; N],
+) {
     for (j, t) in tile.iter().enumerate() {
-        cols[j * stride + at..][..MR].copy_from_slice(t);
+        cols[j * stride + at..][..R].copy_from_slice(t);
     }
 }
 
 /// `tile[j] -= b[q][j] * source[q]`, in ascending `q`.
 #[inline(always)]
-fn fold_tile<S: pulp::Simd, const FMA: bool, const N: usize>(
+fn fold_tile<S: pulp::Simd, const FMA: bool, const R: usize, const N: usize>(
     simd: S,
-    tile: &mut [[f64; MR]; N],
+    tile: &mut [[f64; R]; N],
     source: Source<'_>,
     b: &[f64],
 ) {
     for (q, b) in b.as_chunks::<NR>().0.iter().enumerate() {
-        let (l, _) = S::as_simd_f64s(&source.rows[q * source.stride..][..MR]);
+        let (l, _) = S::as_simd_f64s(&source.rows[q * source.stride..][..R]);
         for (t, &bj) in tile.iter_mut().zip(b) {
             let (t, _) = S::as_mut_simd_f64s(&mut t[..]);
             if FMA {
@@ -292,6 +336,10 @@ fn fold_tile<S: pulp::Simd, const FMA: bool, const N: usize>(
     }
 }
 
+/// Pivot columns above this many entries are packed by tile: read in place,
+/// they no longer stay in the L1 cache from one group of columns to the next.
+const PACK_MIN_ENTRIES: usize = 4096;
+
 struct TrailingUpdate<'a, const FMA: bool> {
     head: &'a [f64],
     block: &'a mut [f64],
@@ -299,26 +347,41 @@ struct TrailingUpdate<'a, const FMA: bool> {
     first_col: usize,
     col_start: usize,
     d_panel: &'a [f64],
-    /// Pivot rows packed by tile, or empty to read them in place.
-    packed: &'a [f64],
+    /// Scratch for the pivot rows packed by tile.
+    packed: &'a mut Vec<f64>,
     /// `NR * d_panel.len()` entries of scratch.
     b: &'a mut [f64],
 }
 
 impl<const FMA: bool> TrailingUpdate<'_, FMA> {
+    /// Copy the pivot rows tile by tile, or leave `packed` empty to have them
+    /// read in place.
+    #[inline(always)]
+    fn pack<const R: usize>(&mut self) {
+        let n_elim = self.d_panel.len();
+        let rows = self.nrow - self.col_start;
+        self.packed.clear();
+        if rows * n_elim < PACK_MIN_ENTRIES {
+            return;
+        }
+        // Whole tiles only; a tile that would start above row 0 is read in
+        // place.
+        for t in 0..rows.div_ceil(R).min(self.nrow / R) {
+            let at = self.nrow - (t + 1) * R;
+            for q in 0..n_elim {
+                let column = &self.head[(self.first_col + q) * self.nrow..][..self.nrow];
+                self.packed.extend_from_slice(&column[at..at + R]);
+            }
+        }
+    }
+
     /// Update `N` columns from `col` on.
     #[inline(always)]
-    fn columns<S: pulp::Simd, const N: usize>(&mut self, simd: S, col: usize) {
+    fn columns<S: pulp::Simd, const R: usize, const N: usize>(&mut self, simd: S, col: usize) {
         let nrow = self.nrow;
         let n_elim = self.d_panel.len();
-        for (q, (b, &d)) in self
-            .b
-            .as_chunks_mut::<NR>()
-            .0
-            .iter_mut()
-            .zip(self.d_panel)
-            .enumerate()
-        {
+        let multipliers = self.b.as_chunks_mut::<NR>().0;
+        for (q, (b, &d)) in multipliers.iter_mut().zip(self.d_panel).enumerate() {
             let l = &self.head[(self.first_col + q) * nrow + col..][..N];
             for (b, &l) in b.iter_mut().zip(l) {
                 *b = l * d;
@@ -327,13 +390,15 @@ impl<const FMA: bool> TrailingUpdate<'_, FMA> {
         let b = &self.b[..n_elim * NR];
         let cols = &mut self.block[(col - self.col_start) * nrow..][..N * nrow];
         let pivots = &self.head[self.first_col * nrow..];
-        let tiles = (nrow - col).div_ceil(MR);
+        let packed = &self.packed[..];
+        let tiles = (nrow - col).div_ceil(R);
         let source = |t: usize, at: usize| {
-            // Tile `t` counts from the bottom of the front.
-            if !self.packed.is_empty() && at == nrow - (t + 1) * MR {
+            // Tile `t` counts from the bottom of the front. A top tile that would
+            // start above row 0 is not packed.
+            if !packed.is_empty() && at + (t + 1) * R == nrow {
                 Source {
-                    rows: &self.packed[t * n_elim * MR..][..n_elim * MR],
-                    stride: MR,
+                    rows: &packed[t * n_elim * R..][..n_elim * R],
+                    stride: R,
                 }
             } else {
                 Source {
@@ -344,16 +409,33 @@ impl<const FMA: bool> TrailingUpdate<'_, FMA> {
         };
         // As in `update_column`: the tile with the diagonal is loaded first
         // and stored last, because it can overlap the next one.
-        let first = nrow.saturating_sub(tiles * MR);
-        let mut top = load_tile::<N>(cols, nrow, first);
+        let first = nrow.saturating_sub(tiles * R);
+        let mut top = load_tile::<R, N>(cols, nrow, first);
         for t in (0..tiles - 1).rev() {
-            let at = nrow - (t + 1) * MR;
-            let mut tile = load_tile::<N>(cols, nrow, at);
-            fold_tile::<S, FMA, N>(simd, &mut tile, source(t, at), b);
+            let at = nrow - (t + 1) * R;
+            let mut tile = load_tile::<R, N>(cols, nrow, at);
+            fold_tile::<S, FMA, R, N>(simd, &mut tile, source(t, at), b);
             store_tile(cols, nrow, at, &tile);
         }
-        fold_tile::<S, FMA, N>(simd, &mut top, source(tiles - 1, first), b);
+        fold_tile::<S, FMA, R, N>(simd, &mut top, source(tiles - 1, first), b);
         store_tile(cols, nrow, first, &top);
+    }
+
+    #[inline(always)]
+    fn run<S: pulp::Simd, const R: usize>(&mut self, simd: S) {
+        self.pack::<R>();
+        let end = self.col_start + self.block.len() / self.nrow;
+        let mut col = self.col_start;
+        while col + NR <= end {
+            self.columns::<S, R, NR>(simd, col);
+            col += NR;
+        }
+        match end - col {
+            1 => self.columns::<S, R, 1>(simd, col),
+            2 => self.columns::<S, R, 2>(simd, col),
+            3 => self.columns::<S, R, 3>(simd, col),
+            _ => {}
+        }
     }
 }
 
@@ -362,24 +444,13 @@ impl<const FMA: bool> pulp::WithSimd for TrailingUpdate<'_, FMA> {
 
     #[inline(always)]
     fn with_simd<S: pulp::Simd>(mut self, simd: S) {
-        let end = self.col_start + self.block.len() / self.nrow;
-        let mut col = self.col_start;
-        while col + NR <= end {
-            self.columns::<S, NR>(simd, col);
-            col += NR;
-        }
-        match end - col {
-            1 => self.columns::<S, 1>(simd, col),
-            2 => self.columns::<S, 2>(simd, col),
-            3 => self.columns::<S, 3>(simd, col),
-            _ => {}
+        if S::F64_LANES == 8 && self.nrow >= MR_WIDE {
+            self.run::<S, MR_WIDE>(simd);
+        } else {
+            self.run::<S, MR>(simd);
         }
     }
 }
-
-/// Pivot columns above this many entries are packed by tile: read in place,
-/// they no longer stay in the L1 cache from one group of columns to the next.
-const PACK_MIN_ENTRIES: usize = 4096;
 
 /// Apply the pivots `first_col..first_col + d_panel.len()` (all 1x1, nonzero)
 /// to the lower triangle of the columns in `block`, which start at column
@@ -403,47 +474,183 @@ pub(crate) fn trailing_update(
     if b.len() < n_elim * NR {
         b.resize(n_elim * NR, 0.0);
     }
-    let rows = nrow - col_start;
-    let packed: &[f64] = if rows * n_elim >= PACK_MIN_ENTRIES {
-        // Whole tiles only; a tile that would start above row 0 is read in
-        // place.
-        let tiles = rows.div_ceil(MR).min(nrow / MR);
-        let len = tiles * n_elim * MR;
-        if packed.len() < len {
-            packed.resize(len, 0.0);
-        }
-        for (t, tile) in packed[..len].chunks_exact_mut(n_elim * MR).enumerate() {
-            let at = nrow - (t + 1) * MR;
-            for (q, out) in tile.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
-                out.copy_from_slice(&head[(first_col + q) * nrow + at..][..MR]);
-            }
-        }
-        &packed[..len]
-    } else {
-        &[]
-    };
     let b = &mut b[..n_elim * NR];
     if fma {
-        dispatch_fma(TrailingUpdate::<true> {
-            head,
-            block,
+        dispatch(
             nrow,
-            first_col,
-            col_start,
-            d_panel,
-            packed,
-            b,
-        });
+            TrailingUpdate::<true> {
+                head,
+                block,
+                nrow,
+                first_col,
+                col_start,
+                d_panel,
+                packed,
+                b,
+            },
+        );
     } else {
-        dispatch_nofma(TrailingUpdate::<false> {
-            head,
-            block,
+        dispatch(
             nrow,
-            first_col,
-            col_start,
-            d_panel,
-            packed,
-            b,
-        });
+            TrailingUpdate::<false> {
+                head,
+                block,
+                nrow,
+                first_col,
+                col_start,
+                d_panel,
+                packed,
+                b,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Unit {
+        Scalar,
+        Default,
+        #[cfg(target_arch = "x86_64")]
+        Avx2,
+        #[cfg(target_arch = "x86_64")]
+        Avx512,
+    }
+
+    const UNITS: &[Unit] = &[
+        Unit::Scalar,
+        Unit::Default,
+        #[cfg(target_arch = "x86_64")]
+        Unit::Avx2,
+        #[cfg(target_arch = "x86_64")]
+        Unit::Avx512,
+    ];
+
+    /// Run `k` on one vector unit; `None` if this CPU does not have it.
+    fn run<K: pulp::WithSimd>(unit: Unit, k: K) -> Option<K::Output> {
+        match unit {
+            Unit::Scalar => Some(k.with_simd(pulp::Scalar::new())),
+            Unit::Default => Some(dispatch_wide(k)),
+            #[cfg(target_arch = "x86_64")]
+            Unit::Avx2 => pulp::x86::V3::try_new().map(|v| pulp::Simd::vectorize(v, k)),
+            #[cfg(target_arch = "x86_64")]
+            Unit::Avx512 => pulp::x86::V4::try_new().map(|v| pulp::Simd::vectorize(v, k)),
+        }
+    }
+
+    fn front(nrow: usize, seed: u64) -> Vec<f64> {
+        let mut state = seed;
+        let mut a: Vec<f64> = (0..nrow * nrow)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+            })
+            .collect();
+        for j in 0..nrow {
+            a[j * nrow + j] += nrow as f64;
+        }
+        a
+    }
+
+    fn lower_bits(a: &[f64], nrow: usize) -> Vec<u64> {
+        let column = |j: usize| a[j * nrow + j..(j + 1) * nrow].iter().map(|x| x.to_bits());
+        (0..nrow).flat_map(column).collect()
+    }
+
+    /// One pivot applied to one entry, as the scalar kernel does it.
+    fn step(a: f64, w: f64, l: f64, fma: bool) -> f64 {
+        if fma {
+            (-w).mul_add(l, a)
+        } else {
+            a - w * l
+        }
+    }
+
+    fn check<const FMA: bool>(nrow: usize, first_col: usize, cap: usize) {
+        let start = front(nrow, (nrow * 1000 + cap) as u64);
+        // Plain loops: the panel left-looking, then every later column.
+        let mut want = start.clone();
+        let mut d_want = vec![0.0; cap];
+        for col in first_col..nrow {
+            for q in 0..cap.min(col - first_col) {
+                let pivot = (first_col + q) * nrow;
+                let w = want[pivot + col] * d_want[q];
+                for i in col..nrow {
+                    let l = want[pivot + i];
+                    want[col * nrow + i] = step(want[col * nrow + i], w, l, FMA);
+                }
+            }
+            if col < first_col + cap {
+                let d = want[col * nrow + col];
+                d_want[col - first_col] = d;
+                let scale = 1.0 / d;
+                for x in &mut want[col * nrow + col + 1..(col + 1) * nrow] {
+                    *x *= scale;
+                }
+            }
+        }
+        for &unit in UNITS {
+            let mut got = start.clone();
+            let mut d_panel = vec![0.0; cap];
+            let panel = PanelRun::<_, FMA> {
+                front: &mut got,
+                nrow,
+                first_col,
+                done: 0,
+                cap,
+                d_panel: &mut d_panel,
+                keep_zeros: 0,
+                accept: |_, _| true,
+            };
+            let Some(outcome) = run(unit, panel) else {
+                continue;
+            };
+            let tag = format!("{unit:?} {nrow} rows, {cap} pivots from {first_col}, fma={FMA}");
+            assert_eq!(outcome.pivots, cap, "{tag}");
+            let (head, block) = got.split_at_mut((first_col + cap) * nrow);
+            let update = TrailingUpdate::<FMA> {
+                head,
+                block,
+                nrow,
+                first_col,
+                col_start: first_col + cap,
+                d_panel: &d_panel,
+                packed: &mut vec![f64::NAN; 7],
+                b: &mut vec![0.0; cap * NR],
+            };
+            assert!(run(unit, update).is_some());
+            assert_eq!(lower_bits(&got, nrow), lower_bits(&want, nrow), "{tag}");
+        }
+    }
+
+    /// `dense::factor` only sees the widest unit of the CPU the tests run on.
+    #[test]
+    fn every_vector_unit_matches_the_plain_loops() {
+        for nrow in (MR..=MR_WIDE + 2).chain([31, 47, 48, 49, 63, 64, 65, 71, 72, 73, 100]) {
+            for (first_col, cap) in [
+                (0, 1),
+                (0, 5),
+                (3, 4),
+                (0, nrow - 3),
+                (2, nrow / 2),
+                (0, 64),
+            ] {
+                if first_col + cap < nrow {
+                    check::<false>(nrow, first_col, cap);
+                    check::<true>(nrow, first_col, cap);
+                }
+            }
+        }
+        // Packed, with a top tile that would start above row 0: 24 rows per
+        // tile, then 8.
+        for (nrow, cap) in [(239, 20), (831, 5)] {
+            check::<false>(nrow, 0, cap);
+            check::<true>(nrow, 0, cap);
+        }
     }
 }

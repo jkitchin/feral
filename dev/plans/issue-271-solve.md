@@ -14,5 +14,10 @@ Research: `dev/research/issue-271-solve-memory.md`.
 6. Gates: solution digests identical on all in-repo matrices and all solve
    paths; no slowdown on small matrices.
 
-Then, separately (approved by the maintainer): MSRV 1.89 and AVX-512 kernels in
-the factorization.
+Then, separately (approved by the maintainer):
+
+7. MSRV 1.89.
+8. AVX-512 in `front_kernel.rs`: tiles tall enough to keep 8 or more additions in
+   flight, eight vectors at a time in the panel. A size gate if tiny fronts lose.
+   Gates: factor digests, a unit test on every vector unit of the host, paired
+   timings in one process.

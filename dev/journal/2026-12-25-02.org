@@ -29,3 +29,21 @@ MSRV raised to 1.89 on the user's word. `cargo +1.89 check --workspace --all-tar
 --locked` passes, and so does the python crate. Clippy reported 41 newly allowed
 rewrites (26 let chains, 9 is_multiple_of, 6 as_chunks); applied with --fix and read
 through. 555 factor digests unchanged.
+
+* 17:47 :perf:issue271:avx512:simd:finding:
+AVX-512 needs more vectors in flight than the 8x4 tile has. With 24-row tiles and eight
+vectors at a time in the panel, dense fronts take 0.66-0.75 of the AVX2 time from 300
+rows on (0.85-1.03 with the 8-row tile of the first prototype). Tiny fronts were 7-11%
+slower, so it starts at 64 rows; below that times are unchanged (8x3 0.268 us, 24x13
+1.04 us both ways). Separate processes could not resolve the condensed KKT (medians
+303-527 against 331-407 ms), alternating in one process could: 0.950 (58 pairs), and
+0.922 on the uncondensed KKT (20 pairs). 555 factor digests unchanged.
+
+* 17:54 :bug:issue271:simd:finding:
+The debug suite failed once with the 24-row tile: issue268_retained_memory,
+"attempt to subtract with overflow" in front_kernel.rs. The test for a packed tile
+computed nrow - (t + 1) * R, which is negative for a top tile that would start above row
+0. Release builds wrapped, the comparison was false, and the tile was read in place, as
+intended, so no result was wrong. 7df9a87 has it too, for a front of 831 rows and 5
+pivots, say; shown with a probe test on that code. Fixed by adding instead of
+subtracting. Both shapes are in the unit test, which failed before the fix.

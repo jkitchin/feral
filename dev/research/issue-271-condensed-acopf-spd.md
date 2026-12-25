@@ -148,3 +148,29 @@ What is left in a refactor of about 370 ms: trailing updates 62, panels 38,
 narrow fronts 30, extend-add 30, L copy 26, contribution copy 21, scatter 19,
 value permutation about 15 and the tolerance norm. No single item stands out.
 The solve was not touched (FERAL 95-105 ms, CHOLMOD 68-72).
+
+## AVX-512, second look (session 2026-12-25-02)
+
+The first prototype kept the 8x4 tile. With 8 lanes that is one vector per column:
+four additions in flight, at a latency of 4 cycles and one addition per cycle,
+so the unit idles at the slightest delay. The panel, which updates one column four
+vectors at a time, has the same limit.
+
+Best of interleaved runs, time relative to AVX2 with the old kernels:
+
+| front     | AVX2 (us) | AVX-512, 8 rows | 16 rows | 24 rows | 24 rows, panel 8 vectors |
+|-----------|-----------|-----------------|---------|---------|--------------------------|
+| 90x18     | 7.8       | 0.92            | 0.91    | 0.94    | 0.84                     |
+| 300x63    | 279       | 0.85            | 0.82    | 0.79    | 0.66                     |
+| 512x512   | 2,571     | 0.92            | 0.89    | 0.84    | 0.72                     |
+| 1024x1024 | 18,112    | 0.91            | 0.87    | 0.78    | 0.73                     |
+| 2048x256  | 42,950    | 1.03            | 0.88    | 0.76    | 0.75                     |
+
+The eight-vector panel also helps AVX2: 0.92 on 90x18, 0.79 on 300x63, 0.87 on
+512x512, no change above. AVX-512 costs about 25 ns per front below 32 rows, so
+fronts of less than 64 rows stay on AVX2.
+
+Alternating AVX2 and AVX-512 between refactorizations in one process, median of
+the paired ratios: 0.950 on the condensed KKT (58 each), 0.922 on the
+uncondensed one (20 each). One Xeon with two 512-bit units; CPUs that lower their
+clock for AVX-512 were not measured.

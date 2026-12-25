@@ -8761,3 +8761,26 @@ in the two entries above means dev/journal/2026-12-20-03.org.
 - Clippy follows the declared version, so 41 places moved to `let` chains,
   `is_multiple_of` and `as_chunks`, by its own fixes. No behavior change: factor
   digests of all in-repo matrices are unchanged.
+
+## 2026-12-25: large factors are prefetched in the solve (#271)
+
+- Every solve core asks for the fronts ahead when L has at least 16 MB
+  (`src/numeric/prefetch.rs`). The threshold is a constant, not derived from
+  the host's cache; it affects speed only, never bits.
+- L stays one allocation per front. A contiguous copy sped solves up less and cost
+  85-93 ms per factorization of the condensed AC-OPF KKT.
+- The backward sweep keeps its ordered scalar sums, so solution bits do not
+  change. Vector sums would help large fronts that fit in the cache.
+
+## 2026-12-25: AVX-512 on by default in the front kernels (#271)
+
+- pulp's `x86-v4` feature is always on. `front_kernel.rs` uses AVX-512, detected at
+  run time, for fronts of 64 rows or more; smaller ones are up to 11% (25 ns) slower
+  with it. Tiles have 24 rows with 8 lanes, 8 rows otherwise. Bits depend on
+  neither.
+- `schur_kernel.rs` (2x2 pivots, packed tiles) and `solve_kernel.rs` stay on AVX2.
+  Their tiles hold one vector per column, which AVX-512 does not speed up, and
+  they are about 5% of an indefinite refactorization.
+- Supersedes the 2026-12-25 entry in `tried-and-rejected.md` on AVX-512 behind a
+  cargo feature: that prototype kept the 8-row tile, and MSRV 1.89 removes the need
+  for a feature.

@@ -9,6 +9,14 @@ All notable changes to FERAL will be documented in this file.
 All crates now declare `rust-version = "1.89"` (was 1.85), the first version with
 stable AVX-512 intrinsics.
 
+### Changed - AVX-512 in the front kernels (#271)
+
+On CPUs that have it, fronts of 64 rows or more are factored with AVX-512. Dense
+fronts of 300 to 2048 rows take 27-34% less time than before, the condensed
+AC-OPF KKT below 5% less, and the uncondensed KKT of the same case 8% less
+(measured on one Xeon). The panel kernel also got faster with AVX2, by up to 21%
+on fronts of 90 to 512 rows. Factors are bit-identical on every CPU.
+
 ### Changed - faster sparse solves (#271)
 
 A solve on a large factor mostly waits for memory. The sweeps now prefetch the
