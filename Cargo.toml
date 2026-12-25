@@ -71,7 +71,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # SIMD backbone for the Schur-update micro-kernel (Phase 2.4.2).
 # Pinned to faer 0.22.x's exact version. Usage is confined to
-# src/dense/schur_kernel.rs; see dev/decisions.md for the
+# src/dense/{schur_kernel,front_kernel}.rs; see dev/decisions.md for the
 # replacement trigger and interface boundary.
 pulp = { version = "0.22.2", default-features = false, features = ["x86-v3"] }
 # Data-parallelism for the multifrontal assembly tree (Phase 2.5.2).

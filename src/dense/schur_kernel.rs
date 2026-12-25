@@ -345,7 +345,7 @@ pub fn axpy2_minus_direct(dst: &mut [f64], src0: &[f64], alpha0: f64, src1: &[f6
 // through `dispatch_nofma` so existing bit-exactness invariants
 // hold for all callers that haven't opted in.
 #[inline(always)]
-fn dispatch_fma<K: pulp::WithSimd>(k: K) -> K::Output {
+pub(super) fn dispatch_fma<K: pulp::WithSimd>(k: K) -> K::Output {
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is a baseline feature on aarch64/ARMv8;
@@ -568,7 +568,7 @@ pub fn axpy2_minus_unroll4(dst: &mut [f64], src0: &[f64], alpha0: f64, src1: &[f
 // (or `mul + add + sub` for the rank-2 form) and never `mul_add`,
 // matching `naive_axpy_minus` / `naive_axpy2_minus`.
 #[inline(always)]
-fn dispatch_nofma<K: pulp::WithSimd>(k: K) -> K::Output {
+pub(super) fn dispatch_nofma<K: pulp::WithSimd>(k: K) -> K::Output {
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is a baseline feature on aarch64/ARMv8.
