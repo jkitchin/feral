@@ -6566,3 +6566,15 @@ gate it on a golden pivot test, not on fill.
 - `CscMatrix::symv` is 12% of a refined solve on the condensed AC-OPF KKT. Keeping
   `y[j]` out of memory over a column left the bits alone and gained nothing:
   refined 651 and 670 ms without, 647 and 657 ms with it. Reverted.
+
+## 2026-12-25: all merge rules in one pass (issue #275)
+
+- The zero-fill rule of #266 as released in 0.28.0 ran in the same pass as the size
+  rules. It widened parents past `nemin` before their small neighbours had their turn:
+  supernode counts rose on CRESC100_0000 (230 to 231) and CERI651A_0165 (73 to 75), and
+  23 of 150 POUNCE solves of `pooling_rt2stp` hit the iteration limit (0 with the rule
+  off). Replaced by a second pass.
+- For `eigena2`, reporting every factor whose smallest pivot is under POUNCE's floor as
+  singular (tried in POUNCE, not committed): 0 of 500 solves fail instead of 119 to 135,
+  but total iterations over its fixtures rise from 27,768 to 40,076, three statuses change
+  and `square_flowsheet_resto` (L-BFGS) goes from 314 iterations to 14,339.

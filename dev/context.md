@@ -1,69 +1,69 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-25T18:54:35Z
+Generated: 2026-12-25T21:01:11Z
 
 ## Latest Session
-File: dev/sessions/2026-12-25-03.md
+File: dev/sessions/2026-12-25-04.md
 ```
-# Session 2026-12-25-03
+# Session 2026-12-25-04
 
 ## Goal
-Issue #271, second part: a faster sparse solve, and MSRV 1.89 as the maintainer
-asked.
+Fix #275: with the zero-fill merge rule of #266 on, POUNCE solved two fixtures
+less reliably.
 
 ## Accomplished
-- Solve: fronts are prefetched when L has at least 16 MB
-  (`src/numeric/prefetch.rs`), and the forward sweep takes four columns at a time
-  (`src/dense/solve_kernel.rs`).
-- MSRV 1.85 -> 1.89 in every crate and in CI, with the 41 rewrites clippy then
-  asked for.
-- AVX-512 in the front kernels for fronts of 64 rows or more, with 24-row tiles;
-  the panel kernel handles eight vectors at a time on every CPU.
-- Fixed a subtraction overflow in `front_kernel.rs` that panicked in debug builds
-  (831 rows and 5 pivots, for example); release results were right.
-- Merged main (#267, #249) and opened
-  [PR 273](https://github.com/jkitchin/feral/pull/273). Its CI passes.
-- Bits unchanged: 555 factor digests and 138 solution digests over the in-repo
-  matrices.
-- Debug suite: 1184 passed, 0 failed, 23 ignored. `cargo +1.89 check --workspace
-  --all-targets --locked` passes. Kernel, assembly, parity and solve
-  tests pass on emulated aarch64 (217 tests).
+- Cause found for `pooling_rt2stp` and fixed: the rule could widen a parent past
+  `nemin` before the size rule had seen its small neighbours, which then stayed
+  in fronts of their own. The rule now runs in a second pass, over the groups
+  the size rules leave. 149 of 150 perturbed starts solve (126 in 0.28.0, 149
+  with the rule off).
+- `eigena2` is **not** better: 108 of 150 of the issue's starts still end at the
+  acceptable level (96 in 0.28.0, 0 with the rule off). The rule does not cause
+  it: over 100 random orderings 135 of 500 solves fail with the rule off and
+  119 with it on. POUNCE accepts a noise inertia count when it happens to match.
+- POUNCE fixture sweep (318 lines): no status change against rule off.
+- Three new tests in `tests/issue266_zero_fill_merge.rs`, all failing before.
+  Two are worked by hand; the third uses the 0.27.0 partition as its oracle.
+- Full suite: 1190 passed, 0 failed, 23 ignored.
 
-- PR 273 review: processes that stay slow occur on main as well (5 of 28, against
-  7 of 28 on the branch) and look like load on the host. A test now holds
-  `plain_1x1_test` to the rules of `try_reject_1x1_frontal`; the front-kernel test
-  fills the strict upper triangle with NaN; an `unreachable!` became an error.
+## Test expectation changed (please check)
+`wide_star_peak_is_far_below_the_classic_scheme` required at least 1500 children
+under the shared front and now requires exactly 1499. The rule merges one of the
+1500 leaves into that front by design. 0.28.0 met the old bound only because the
+defect split that leaf into three fronts. No numerical tolerance changed.
 
 ## Benchmark Results
-Worse than before: on matrices of a few unknowns a solve can take up to 4%
-longer (a 6x6, 0.15 us), and nine right-hand sides up to 7%; the averages over
-69 matrices are 9% and 3% faster.
-
-Condensed AC-OPF KKT (n = 674k), best ms in each of three interleaved rounds. The
-VM is noisy.
-
-|                       | before the solve work | after   | CHOLMOD 5.2.0 |
-|-----------------------|-----------------------|---------|---------------|
-| solve                 | 91-112                | 64-72   | 74-93         |
-| contribution-block    | 100-118               | 83-90   |               |
-| same, parallel        | 60-66                 | 54-58   |               |
-| refined               | 782-882               | 670-718 |               |
-| 3 right-hand sides    | 195-229               | 171-183 |               |
-| 9 right-hand sides    | 275-310               | 275-280 |               |
-| refactorization       | 327-370               | 313-355 | 372-437       |
+No benchmark got measurably worse. Rule on / rule off, medians: lattice with all
+edges 0.644 serial and 0.660 parallel (0.28.0: 0.679 and 0.596, so its parallel
+gain is somewhat smaller now); sparse lattice 0.971 and 0.945; case13659pegase
+0.99 and 1.01-1.02; case_ACTIVSg25k 0.996 and 0.981. Noisy VM.
 
 ```
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
-container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16. No
+container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16, the same
+as the previous session. No oracle timings.
+```
+
+## Decisions Made
+- The rule runs after the size rules and stays on by default (dev/decisions.md).
+
+## Abandoned Approaches
+- Explaining `pooling_rt2stp` as chance, or as a symmetric start that a cleaner
+  factorization keeps symmetric: both refuted by measurement (journal).
+- Reporting every factor with a pivot under the floor as singular in POUNCE:
+  cures `eigena2` but raises total iterations over the fixtures by 44%.
+
+## Next Session Should
+- Raise the `eigena2` finding with POUNCE: its pivot floor is consulted only
 ```
 
 ## Git Status
 ```
-816648b test(dense): hold the plain-pivot test to try_reject_1x1_frontal (#271)
-a8a931e docs: checkpoint for the #271 solve work and the AVX-512 check
-fff92b8 Merge main into the #271 branch
-7aa254e Merge pull request #272 from jkitchin/claude/nifty-bohr-um78xl
-e860856 perf(dense): AVX-512 and taller tiles in the front kernels (#271)
+1343d87 fix(symbolic): zero-fill merges no longer cost size merges (#275)
+c41d8b2 Merge pull request #274 from jkitchin/claude/release-0.28.0
+430fa7d release: bump feral to 0.28.0
+5b305fb Merge pull request #273 from jkitchin/claude/sweet-goodall-eom84j
+102b1a0 docs: slow processes occur on main as well (#271)
 ```
 
 ## Test Status
@@ -82,57 +82,30 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
+test numeric::solver::tests::solver_num_threads_sizes_its_own_pool ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 534 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 5.77s
+test result: ok. 534 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 6.00s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-25-03.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-25-04.md)
 
-Worse than before: on matrices of a few unknowns a solve can take up to 4%
-longer (a 6x6, 0.15 us), and nine right-hand sides up to 7%; the averages over
-69 matrices are 9% and 3% faster.
-
-Condensed AC-OPF KKT (n = 674k), best ms in each of three interleaved rounds. The
-VM is noisy.
-
-|                       | before the solve work | after   | CHOLMOD 5.2.0 |
-|-----------------------|-----------------------|---------|---------------|
-| solve                 | 91-112                | 64-72   | 74-93         |
-| contribution-block    | 100-118               | 83-90   |               |
-| same, parallel        | 60-66                 | 54-58   |               |
-| refined               | 782-882               | 670-718 |               |
-| 3 right-hand sides    | 195-229               | 171-183 |               |
-| 9 right-hand sides    | 275-310               | 275-280 |               |
-| refactorization       | 327-370               | 313-355 | 372-437       |
+No benchmark got measurably worse. Rule on / rule off, medians: lattice with all
+edges 0.644 serial and 0.660 parallel (0.28.0: 0.679 and 0.596, so its parallel
+gain is somewhat smaller now); sparse lattice 0.971 and 0.945; case13659pegase
+0.99 and 1.01-1.02; case_ACTIVSg25k 0.996 and 0.981. Noisy VM.
 
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
-container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16. No
-oracle timings, so no comparison with earlier sessions.
+container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16, the same
+as the previous session. No oracle timings.
 
 ```
 
 ## Recent Decisions
-
-- Every crate declares `rust-version = "1.89"` and the CI `msrv` job checks that
-  version. Chosen by the user, to allow AVX-512 kernels without a cargo feature:
-  their intrinsics are stable since 1.89. Supersedes MSRV 1.85 of 2026-11-19.
-- Clippy follows the declared version, so 41 places moved to `let` chains,
-  `is_multiple_of` and `as_chunks`, by its own fixes. No behavior change: factor
-  digests of all in-repo matrices are unchanged.
-
-## 2026-12-25: large factors are prefetched in the solve (#271)
-
-- Every solve core asks for the fronts ahead when L has at least 16 MB
-  (`src/numeric/prefetch.rs`). The threshold is a constant, not derived from
-  the host's cache; it affects speed only, never bits.
-- L stays one allocation per front. A contiguous copy sped solves up less and cost
-  85-93 ms per factorization of the condensed AC-OPF KKT.
 - The backward sweep keeps its ordered scalar sums, so solution bits do not
   change. Vector sums would help large fronts that fit in the cache.
 
@@ -149,19 +122,22 @@ oracle timings, so no comparison with earlier sessions.
   cargo feature: that prototype kept the 8-row tile, and MSRV 1.89 removes the need
   for a feature.
 
+## 2026-12-25: the zero-fill rule runs after the size rules, still on by default (#275)
+
+- `find_supernodes` applies the zero-fill rule in a second pass over the groups
+  that the 0.27.0 rules leave; `predict_merges` gives a size merge the place next
+  to the parent. The partition with the rule on is a coarsening of the one with
+  it off, and a test on the parity corpus holds it to that.
+- This corrects the 2026-12-24 entry for #266: as released, the rule could
+  prevent size merges, and the claim that the pivot pool only grows was wrong.
+- Kept on by default. `pooling_rt2stp` is as reliable as with the rule off, no
+  status changes over POUNCE's 159 fixtures, and the full lattice still factors
+  in 0.64 (serial) and 0.66 (parallel) of the time.
+- `eigena2` in POUNCE is not evidence against the rule: with random orderings
+  it fails as often with the rule off (135 against 119 of 500). Evidence:
+  `dev/research/issue-275-zero-fill-displaces-size-merges.md`.
+
 ## Recent Tried-and-Rejected
-  CI job. The tile stayed 8x4, one 512-bit register per column; a larger tile was
-  not tried.
-- pulp 0.22.2 panics in `V4::mask_between_m64s(8, 8)` ("index out of bounds: the
-  len is 544 but the index is 544"). Do not ask it for an empty mask.
-
-## 2026-12-25: prefetching in every sparse solve, whatever its size (issue #271)
-
-- Without a size threshold, small factors got slower: 1.55x on MUONSINE_0027 (47 KB
-  of L), and 1.3-1.6x for nine right-hand sides on 5-point grids up to 97 MB in the
-  first set of runs. Replaced by a threshold of 16 MB of L.
-- Not better than the plain loops on fronts of a few entries: inlining a column-wise
-  loop, a const-generic sweep without the prefetch test, one pass less over
   the nodes (all still 1.11-1.21x on CHWIRUT1_0000 and MUONSINE_0027). A row-wise loop
   was.
 
@@ -170,6 +146,18 @@ oracle timings, so no comparison with earlier sessions.
 - `CscMatrix::symv` is 12% of a refined solve on the condensed AC-OPF KKT. Keeping
   `y[j]` out of memory over a column left the bits alone and gained nothing:
   refined 651 and 670 ms without, 647 and 657 ms with it. Reverted.
+
+## 2026-12-25: all merge rules in one pass (issue #275)
+
+- The zero-fill rule of #266 as released in 0.28.0 ran in the same pass as the size
+  rules. It widened parents past `nemin` before their small neighbours had their turn:
+  supernode counts rose on CRESC100_0000 (230 to 231) and CERI651A_0165 (73 to 75), and
+  23 of 150 POUNCE solves of `pooling_rt2stp` hit the iteration limit (0 with the rule
+  off). Replaced by a second pass.
+- For `eigena2`, reporting every factor whose smallest pivot is under POUNCE's floor as
+  singular (tried in POUNCE, not committed): 0 of 500 solves fail instead of 119 to 135,
+  but total iterations over its fixtures rise from 27,768 to 40,076, three statuses change
+  and `square_flowsheet_resto` (L-BFGS) goes from 314 iterations to 14,339.
 
 ## Source Files
 ```
@@ -348,5 +336,17 @@ tests/mc64_scaling.rs
 tests/multi_rhs.rs
 tests/n2_static_pivot_scaling.rs
 tests/n3_parallel_profiler.rs
+tests/n4_mc64_retry_latch.rs
+tests/parallel_parity.rs
+tests/parity.rs
+tests/pivot_rejection.rs
+tests/pounce710_refine_cap_nrhs2.rs
+tests/pounce_interface.rs
+tests/profiler_smoke.rs
+tests/property_tests.rs
+tests/refined_solve_core_stability.rs
+tests/rook_rescue.rs
+tests/rook_rescue_kkt.rs
+tests/small_leaf_parity.rs
 
-(truncated from 375 lines to 350 line budget)
+(truncated from 363 lines to 350 line budget)
