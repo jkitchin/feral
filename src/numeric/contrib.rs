@@ -243,6 +243,44 @@ pub(crate) fn extend_add<L: BlockLayout>(
     }
 }
 
+/// [`extend_add`] of a block that is dropped afterwards, `position(r)` being
+/// the row of `dest` that global row `r` lands in (`usize::MAX`: none).
+///
+/// Issue #271: the block's row indices are replaced by their positions, one
+/// lookup per row instead of one per entry, without extra memory. When the
+/// positions ascend (no delayed columns), every column of the block falls
+/// into one column of `dest`, below its diagonal.
+pub(crate) fn extend_add_consumed<L: BlockLayout>(
+    block: &mut ContribBlock<L>,
+    cols: usize,
+    position: impl Fn(usize) -> usize,
+    dest: &mut [f64],
+    dest_n: usize,
+) {
+    /// Stands for `usize::MAX`; no row, since `r < dest_n <= u32::MAX`.
+    const ABSENT: u32 = u32::MAX;
+    for r in &mut block.row_indices {
+        *r = u32::try_from(position(*r as usize)).unwrap_or(ABSENT);
+    }
+    let rows: &[u32] = &block.row_indices;
+    if rows.windows(2).any(|w| w[0] >= w[1]) || rows.last().is_some_and(|&r| r == ABSENT) {
+        let dest_of = |i: usize| match rows[i] {
+            ABSENT => usize::MAX,
+            r => r as usize,
+        };
+        extend_add(block, cols, dest_of, dest, dest_n);
+        return;
+    }
+    for (cj, &col) in rows.iter().enumerate().take(cols) {
+        let into = &mut dest[col as usize * dest_n..][..dest_n];
+        for (&row, &val) in rows[cj..].iter().zip(block.column(cj)) {
+            if val != 0.0 {
+                into[row as usize] += val;
+            }
+        }
+    }
+}
+
 /// A parent's frontal under construction, over its static rows
 /// `[own | trailing]` (`SymbolicFactorization::static_rows`), in the
 /// `SymmetricMatrix` layout so it can become the frontal unchanged.
@@ -785,6 +823,49 @@ mod tests {
         let deposited =
             fixture.deposit_through(&mut accumulators, &mut blocks, fixture.child(0), |_| bad());
         assert!(matches!(deposited, Err(FeralError::InvalidInput(_))));
+    }
+
+    /// [`extend_add_consumed`] writes the same bits as [`extend_add`], for
+    /// ascending positions (its direct path), unsorted ones, ones with rows
+    /// missing from the parent, and a partial column count, with zeros of
+    /// both signs in the block.
+    #[test]
+    fn consuming_extend_add_matches_the_general_one() {
+        let dim = 6;
+        let data: Vec<f64> = (0..packed_lower_len(dim, dim))
+            .map(|k| match k % 5 {
+                3 => 0.0,
+                4 => -0.0,
+                _ => 0.1 * k as f64 - 0.7,
+            })
+            .collect();
+        let n = 9;
+        const NONE: usize = usize::MAX;
+        for positions in [
+            [0, 1, 2, 3, 4, 5],
+            [1, 2, 5, 6, 7, 8],
+            [4, 5, 0, 1, 2, 8],
+            [1, 2, 5, 6, 7, NONE],
+            [NONE, 0, 3, NONE, 4, 5],
+        ] {
+            for cols in [0, 2, dim] {
+                let mut block = ContribBlock::<Packed> {
+                    row_indices: (10..10 + dim as u32).collect(),
+                    data: data.clone(),
+                    dim,
+                    n_delayed: 0,
+                    sub_sym_area: 0,
+                    chain_excess: 0,
+                    layout: PhantomData,
+                };
+                let mut want = vec![-0.0; n * n];
+                let mut got = want.clone();
+                extend_add(&block, cols, |i| positions[i], &mut want, n);
+                extend_add_consumed(&mut block, cols, |r| positions[r - 10], &mut got, n);
+                let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&want), bits(&got), "{positions:?}, {cols} columns");
+            }
+        }
     }
 
     /// A square and a packed block with the same values extend-add the

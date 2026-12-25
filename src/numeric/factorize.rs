@@ -7,7 +7,8 @@ use crate::dense::matrix::{grow_pooled_front, SymmetricMatrix};
 use crate::error::FeralError;
 use crate::inertia::Inertia;
 use crate::numeric::contrib::{
-    extend_add, Accumulator, Accumulators, AssemblyInputs, BlockLayout, ContribBlock, Packed,
+    extend_add_consumed, Accumulator, Accumulators, AssemblyInputs, BlockLayout, ContribBlock,
+    Packed,
 };
 use crate::scaling::{
     check_scaled_matrix_finite, compute_scaling_dense_fast, compute_scaling_factors_checked,
@@ -3358,7 +3359,7 @@ fn assemble_children<L: BlockLayout>(
 ) {
     let _pt_ea = phase_timing::start();
     for (position, &child_idx) in snode.children.iter().enumerate() {
-        if let Some(contrib) = contrib_blocks[child_idx].take() {
+        if let Some(mut contrib) = contrib_blocks[child_idx].take() {
             let whole = position >= absorbed;
             let cols = if whole {
                 contrib.dim
@@ -3366,10 +3367,10 @@ fn assemble_children<L: BlockLayout>(
                 contrib.n_delayed
             };
             let row_map = &ws.row_map;
-            extend_add(
-                &contrib,
+            extend_add_consumed(
+                &mut contrib,
                 cols,
-                |i| row_map[contrib.row_indices[i] as usize],
+                |r| row_map[r],
                 &mut frontal.data,
                 frontal.n,
             );
@@ -4663,14 +4664,21 @@ fn scaled_matrix_infnorm(permuted: &CscMatrix, scaling: &[f64]) -> f64 {
     let mut row_sum = vec![0.0_f64; n];
     for j in 0..n {
         let s_j = scaling[j];
-        for k in permuted.col_ptr[j]..permuted.col_ptr[j + 1] {
-            let i = permuted.row_idx[k];
-            let m = (permuted.values[k] * scaling[i] * s_j).abs();
-            row_sum[i] += m;
+        // Row `j` is summed in a local: through `row_sum[j]` every addition
+        // waited for the store before it (issue #271). Same order of sums.
+        let mut own = row_sum[j];
+        let entries = permuted.col_ptr[j]..permuted.col_ptr[j + 1];
+        for (&i, &v) in permuted.row_idx[entries.clone()]
+            .iter()
+            .zip(&permuted.values[entries])
+        {
+            let m = (v * scaling[i] * s_j).abs();
+            own += m;
             if i != j {
-                row_sum[j] += m;
+                row_sum[i] += m;
             }
         }
+        row_sum[j] = own;
     }
     row_sum.into_iter().fold(0.0_f64, |acc, r| {
         if r.is_nan() {
