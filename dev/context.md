@@ -1,26 +1,24 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-27T22:23:43Z
+Generated: 2026-12-27T23:39:46Z
 
 ## Latest Session
-File: dev/sessions/2026-12-27-01.md
+File: dev/sessions/2026-12-27-02.md
 ```
-# Session 2026-12-27-01
+# Session 2026-12-27-02
 
 ## Goal
-Make assembly cheaper when many small fronts share a few columns (#278).
+Review PR #279 and fix what the review found.
 
 ## Accomplished
-- Blocks with consecutive rows are added by whole columns.
-- Under `WideParents` a front's block goes to an open accumulator without a copy.
-- Same factors bit for bit on 71 matrices, `Off` and `WideParents`.
-- Three new unit tests. Full suite: 1190 passed, 0 failed, 25 ignored.
+- Under `WideParents`, a front absorbed without a block left an old block in
+  `contrib_pool`, so the peak could exceed `Off`'s by that block (up to 2.4 MB on
+  the trees tried). The pooled buffer is now freed after `absorb_front`.
+- Regression tree "stale pool" in `tests/wide_tree_memory.rs`: 139,200 B above
+  `Off` without the fix (allowance 17,176 B), passes with it.
+- `cargo test`: 1190 passed, 0 failed, 25 ignored.
 
 ## Benchmark Results
-Shared-column matrices: 0.71-0.94 of the time with `Off`, 0.55-0.63 with
-`WideParents`. AC-OPF grids unchanged. POUNCE, 3000 assets, `WideParents`: 983 to
-824 ms. Details: `dev/research/issue-278-shared-column-assembly.md`.
-
 ```
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
 container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16, the same
@@ -28,10 +26,10 @@ as the previous session. No oracle timings.
 ```
 
 ## Decisions Made
-- `ContribLayout::InFront`; `WideParents` stays opt-in (dev/decisions.md).
+- None.
 
 ## Abandoned Approaches
-- Leaf updates without a block (dev/tried-and-rejected.md).
+- None.
 
 ## Next Session Should
 - Decide whether `WideParents` can be chosen automatically (#278).
@@ -40,7 +38,11 @@ as the previous session. No oracle timings.
 
 ## Git Status
 ```
+099321b fix: free the pooled block when a front is absorbed directly (#278)
+f31535e perf: assemble shared columns by whole columns and from the front (#278)
 c6433d2 Merge pull request #277 from jkitchin/claude/release-0.28.1
+266ac05 release: bump feral to 0.28.1
+ccd6f22 Merge pull request #276 from jkitchin/claude/sweet-goodall-eom84j
 ```
 
 ## Test Status
@@ -59,21 +61,17 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test numeric::solver::tests::solver_num_threads_sizes_its_own_pool ... ok
+test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 537 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.49s
+test result: ok. 537 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 5.36s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-27-01.md)
-
-Shared-column matrices: 0.71-0.94 of the time with `Off`, 0.55-0.63 with
-`WideParents`. AC-OPF grids unchanged. POUNCE, 3000 assets, `WideParents`: 983 to
-824 ms. Details: `dev/research/issue-278-shared-column-assembly.md`.
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-27-02.md)
 
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
 container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16, the same

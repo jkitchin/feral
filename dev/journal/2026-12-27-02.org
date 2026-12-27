@@ -1,0 +1,10 @@
+#+title: 2026-12-27 session 02: review of PR #279
+
+* 23:39 :memory:issue278:regression:
+Review found that =WideParents= could peak above =Off= by the size of an old block.
+=absorb_front= makes no block, so nothing took the buffer in =contrib_pool=; it stayed
+live while later siblings were factored. On trees with one large front followed by 12
+wide leaves the excess was 144 KB to 2.4 MB, against allowances of 33 and 62 KB; =main=
+was 6 KB below =Off=. Dropping the pooled buffer after =absorb_front= gave the byte
+counts of =main= again on all five trees tried. The generated trees did not catch it;
+the new "stale pool" tree does (139,200 B over without the fix, allowance 17,176 B).
