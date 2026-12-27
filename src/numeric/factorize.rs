@@ -3340,6 +3340,10 @@ fn factor_one_supernode<L: BlockLayout>(
                 ff.nelim,
                 sub_sym_area,
             )?;
+            // No block takes the pooled buffer, so free it as extracting and
+            // absorbing one would: kept, it adds to the peak of every later
+            // sibling (`tests/wide_tree_memory.rs`).
+            ws.factor_scratch.contrib_pool = None;
             absorbed = true;
         } else {
             ff.contrib = extract_contrib(
