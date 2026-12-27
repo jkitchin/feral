@@ -25,6 +25,11 @@
 //! sibling as it is deposited. When the parent is assembled the
 //! accumulator becomes its frontal.
 //!
+//! Once a parent's accumulator is open, a child that delays no pivot makes no
+//! block at all: its update is added straight from its factored front
+//! (`Accumulators::absorb_front`, issue #278), the same additions in the same
+//! order.
+//!
 //! **Memory.** Everything else stays as the classic scheme has it, so the
 //! peak live heap is the classic one plus bookkeeping
 //! (`symbolic::accumulate_from`): an absorbed block, or a remainder, is
@@ -268,6 +273,43 @@ pub(crate) fn require_rows(positions: &[u32], c: usize, p: usize) -> Result<(), 
     Ok(())
 }
 
+/// `dest[i] += values[i]`, except that a zero leaves `dest[i]` as it is, even
+/// a `-0.0`: adding `-0.0` changes no value. Without a branch, so it
+/// vectorizes.
+#[inline]
+fn add_nonzero(dest: &mut [f64], values: &[f64]) {
+    for (d, &v) in dest.iter_mut().zip(values) {
+        *d += if v == 0.0 { -0.0 } else { v };
+    }
+}
+
+/// Whether a block's trailing rows, at the ascending `positions`, are
+/// consecutive: they span as many places as there are of them.
+#[inline]
+fn consecutive(positions: &[u32]) -> bool {
+    match (positions.first(), positions.last()) {
+        (Some(&first), Some(&last)) => (last - first) as usize == positions.len() - 1,
+        _ => true,
+    }
+}
+
+/// Add a trailing column of a block, its rows at the ascending `positions`,
+/// into `dest`, one column of the parent. `run`: they are [`consecutive`].
+#[inline]
+fn add_trailing_column(values: &[f64], positions: &[u32], run: bool, dest: &mut [f64]) {
+    if run {
+        if let Some(&first) = positions.first() {
+            add_nonzero(&mut dest[first as usize..], values);
+        }
+        return;
+    }
+    for (&i, &v) in positions.iter().zip(values) {
+        if v != 0.0 {
+            dest[i as usize] += v;
+        }
+    }
+}
+
 /// Add columns `cols` of `block` into the lower triangle of the
 /// `dest_n × dest_n` column-major `dest`: block-local index `i` lands at
 /// position `positions[i]`. Zeros are skipped, as they always were.
@@ -296,14 +338,11 @@ pub(crate) fn extend_add<L: BlockLayout>(
             }
         }
     }
+    let run = consecutive(&positions[block.n_delayed..]);
     for cj in cols.start.max(block.n_delayed)..cols.end {
         let dest_j = positions[cj] as usize;
         let dest_col = &mut dest[dest_j * dest_n..(dest_j + 1) * dest_n];
-        for (&dest_i, &val) in positions[cj..].iter().zip(block.column(cj)) {
-            if val != 0.0 {
-                dest_col[dest_i as usize] += val;
-            }
-        }
+        add_trailing_column(block.column(cj), &positions[cj..], run, dest_col);
     }
 }
 
@@ -342,6 +381,31 @@ fn static_position(
         .binary_search(&r)
         .ok()
         .map(|t| own_ncol + t)
+}
+
+/// Append to `out` where the ascending rows `trailing` of a child land in the
+/// static rows of supernode `p`; `u32::MAX` for a row `p` lacks.
+fn push_static_positions(
+    symbolic: &SymbolicFactorization,
+    p: usize,
+    trailing: &[usize],
+    out: &mut Vec<u32>,
+) {
+    let sn = &symbolic.supernodes[p];
+    let rows = symbolic.static_rows(p);
+    let position = |r: usize| static_position(rows, sn.first_col, sn.ncol(), r);
+    // A small child of a wide parent often has a run of its rows.
+    if let Some(start) = trailing.first().and_then(|&r| position(r))
+        && rows.get(start..start + trailing.len()) == Some(trailing)
+    {
+        out.extend((start..start + trailing.len()).map(|i| i as u32));
+        return;
+    }
+    out.extend(
+        trailing
+            .iter()
+            .map(|&r| position(r).map_or(u32::MAX, |i| i as u32)),
+    );
 }
 
 /// Read-only inputs to assembling into an accumulator.
@@ -448,6 +512,68 @@ impl Accumulators {
             in_order,
             "early assembly: supernode {child} deposited after a planned child it should follow"
         );
+        Ok(())
+    }
+
+    /// Whether `child`'s parent has an open accumulator that expects `child`
+    /// next, so that [`Self::absorb_front`] can take its update.
+    pub(crate) fn takes_front(&self, child: usize) -> bool {
+        self.expected
+            .peek()
+            .is_some_and(|&Reverse((expected, plan))| {
+                expected == child && self.plans[plan].accumulator.is_some()
+            })
+    }
+
+    /// Add `child`'s update to its parent's accumulator straight from its
+    /// factored front, `nrow` by `nrow` with `nelim` columns eliminated and
+    /// none delayed: what [`Self::deposit`] does with its block, without
+    /// making the block (issue #278). Only if [`Self::takes_front`]. The
+    /// `deposit` of `child` that follows finds nothing to do.
+    pub(crate) fn absorb_front(
+        &mut self,
+        child: usize,
+        symbolic: &SymbolicFactorization,
+        front: &[f64],
+        nrow: usize,
+        nelim: usize,
+        sub_sym_area: usize,
+    ) -> Result<(), FeralError> {
+        let missing = || {
+            FeralError::InvalidInput(format!(
+                "assembly: supernode {child} has no open accumulator to go into"
+            ))
+        };
+        let Reverse((_, plan_index)) = self.expected.pop().ok_or_else(missing)?;
+        let plan = &mut self.plans[plan_index];
+        let accumulator = plan.accumulator.as_mut().ok_or_else(missing)?;
+        self.map.clear();
+        push_static_positions(
+            symbolic,
+            plan.parent,
+            symbolic.static_trailing_rows(child),
+            &mut self.map,
+        );
+        require_rows(&self.map, child, plan.parent)?;
+        debug_assert_eq!(self.map.len(), nrow - nelim);
+        let dest_n = symbolic.static_rows(plan.parent).len();
+        let run = consecutive(&self.map);
+        for (j, &dest_j) in self.map.iter().enumerate() {
+            let k = nelim + j;
+            add_trailing_column(
+                &front[k * nrow + k..(k + 1) * nrow],
+                &self.map[j..],
+                run,
+                &mut accumulator.data[dest_j as usize * dest_n..][..dest_n],
+            );
+        }
+        accumulator.sub_sym_area = accumulator.sub_sym_area.saturating_add(sub_sym_area);
+        plan.deposited += 1;
+        accumulator.absorbed = plan.deposited;
+        let children = &symbolic.supernodes[plan.parent].children;
+        if let Some(&next) = children.get(plan.deposited) {
+            self.expected.push(Reverse((next, plan_index)));
+        }
         Ok(())
     }
 
@@ -923,5 +1049,93 @@ mod tests {
             block.positions(rows, |r| r + 10, &mut out);
             assert_eq!(out, [13, 17, 19]);
         }
+    }
+
+    /// Consecutive or not, a trailing column adds the same values, and a zero
+    /// of either sign leaves even a `-0.0` alone. Expected values by hand.
+    #[test]
+    fn a_trailing_column_adds_and_skips_zeros_wherever_it_lands() {
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let values = [0.0, 2.0, -0.0, -3.0];
+        let start = [-0.0, 1.0, -0.0, 5.0, -0.0, 7.0];
+        let mut dest = start;
+        add_trailing_column(&values, &[2, 3, 4, 5], true, &mut dest);
+        assert_eq!(bits(&dest), bits(&[-0.0, 1.0, -0.0, 7.0, -0.0, 4.0]));
+        let mut dest = start;
+        add_trailing_column(&values, &[0, 1, 2, 5], false, &mut dest);
+        assert_eq!(bits(&dest), bits(&[-0.0, 3.0, -0.0, 5.0, -0.0, 4.0]));
+        let mut dest = start;
+        add_trailing_column(&[], &[], true, &mut dest);
+        assert_eq!(bits(&dest), bits(&start));
+        assert!(consecutive(&[2, 3, 4, 5]) && consecutive(&[7]) && consecutive(&[]));
+        assert!(!consecutive(&[0, 1, 2, 5]));
+    }
+
+    /// Positions agree with a search row by row, for a run of the parent's
+    /// rows, a scattered set and rows the parent lacks.
+    #[test]
+    fn static_positions_find_runs_scattered_and_missing_rows() {
+        let (symbolic, root) = star();
+        let first = symbolic.supernodes[root].first_col;
+        let rows = symbolic.static_rows(root).to_vec();
+        assert!(rows.len() >= 2);
+        let find = |trailing: &[usize]| {
+            let mut out = vec![9];
+            push_static_positions(&symbolic, root, trailing, &mut out);
+            out
+        };
+        let all: Vec<u32> = std::iter::once(9).chain(0..rows.len() as u32).collect();
+        assert_eq!(find(&rows), all);
+        assert_eq!(find(&rows[1..]), [&[9], &all[2..]].concat());
+        assert_eq!(find(&[]), [9]);
+        assert!(first > 0);
+        assert_eq!(find(&[first - 1, first]), [9, u32::MAX, 0]);
+        assert_eq!(find(&[first, symbolic.n]), [9, 0, u32::MAX]);
+    }
+
+    /// A front taken whole leaves the accumulator and the plan as depositing
+    /// its block does.
+    #[test]
+    fn a_front_and_its_block_leave_the_same_accumulator() {
+        let fixture = Fixture::new();
+        let symbolic = &fixture.symbolic;
+        let children = &symbolic.supernodes[fixture.root].children;
+        let run = |from_front: bool| {
+            let mut accumulators = Accumulators::new(symbolic, &always());
+            let mut blocks = fixture.blocks();
+            let mut taken = 0;
+            for s in 0..fixture.root {
+                if let Some(k) = children.iter().position(|&c| c == s) {
+                    let dim = symbolic.static_trailing_rows(s).len();
+                    let value = 0.1 * (k + 1) as f64;
+                    if from_front && accumulators.takes_front(s) {
+                        // One eliminated column, which must not be read.
+                        let nrow = dim + 1;
+                        let mut front = vec![value; nrow * nrow];
+                        front[..nrow].fill(f64::NAN);
+                        accumulators
+                            .absorb_front(s, symbolic, &front, nrow, 1, 7)
+                            .unwrap();
+                        taken += 1;
+                    } else {
+                        let mut block = packed(vec![0; dim], 0, value);
+                        block.row_indices.clear();
+                        block.stores_trailing_rows = false;
+                        block.sub_sym_area = 7;
+                        blocks[s] = Some(block);
+                    }
+                }
+                accumulators
+                    .deposit(&mut blocks, s, &fixture.inputs())
+                    .unwrap();
+                assert!(blocks[s].is_none());
+            }
+            let acc = accumulators.take(fixture.root).unwrap();
+            let bits: Vec<u64> = acc.data.iter().map(|x| x.to_bits()).collect();
+            ((bits, acc.sub_sym_area, acc.absorbed), taken)
+        };
+        let ((block, none), (front, taken)) = (run(false), run(true));
+        assert_eq!((none, taken), (0, children.len() - 1), "all but the first");
+        assert_eq!(block, front);
     }
 }

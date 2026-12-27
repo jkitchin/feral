@@ -8826,3 +8826,13 @@ in the two entries above means dev/journal/2026-12-20-03.org.
 - `eigena2` in POUNCE is not evidence against the rule: with random orderings
   it fails as often with the rule off (135 against 119 of 500). Evidence:
   `dev/research/issue-275-zero-fill-displaces-size-merges.md`.
+
+## 2026-12-27: a front's block can stay in the front until it is assembled (#278)
+
+- `ContribLayout::InFront` leaves the block where the kernel wrote it. The sequential
+  and Schur drivers use it when the accumulator that takes the block is already open
+  and no column was delayed. All other cases extract the block as before.
+- Zeros are added as `-0.0` in columns whose rows are consecutive. That is exact and
+  keeps the bits of the old rule, which skipped zeros.
+- `WideParents` stays opt-in. Evidence:
+  `dev/research/issue-278-shared-column-assembly.md`.

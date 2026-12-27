@@ -1,43 +1,25 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-25T21:13:26Z
+Generated: 2026-12-27T22:23:43Z
 
 ## Latest Session
-File: dev/sessions/2026-12-25-04.md
+File: dev/sessions/2026-12-27-01.md
 ```
-# Session 2026-12-25-04
+# Session 2026-12-27-01
 
 ## Goal
-Fix #275: with the zero-fill merge rule of #266 on, POUNCE solved two fixtures
-less reliably.
+Make assembly cheaper when many small fronts share a few columns (#278).
 
 ## Accomplished
-- Cause found for `pooling_rt2stp` and fixed: the rule could widen a parent past
-  `nemin` before the size rule had seen its small neighbours, which then stayed
-  in fronts of their own. The rule now runs in a second pass, over the groups
-  the size rules leave. 149 of 150 perturbed starts solve (126 in 0.28.0, 149
-  with the rule off).
-- `eigena2` is **not** better: 108 of 150 of the issue's starts still end at the
-  acceptable level (96 in 0.28.0, 0 with the rule off). The rule does not cause
-  it: over 100 random orderings 135 of 500 solves fail with the rule off and
-  119 with it on. POUNCE accepts a noise inertia count when it happens to match.
-  From its default start it solves in 27 iterations, as with the rule off.
-- POUNCE fixture sweep (318 lines): no status change against rule off.
-- Three new tests in `tests/issue266_zero_fill_merge.rs`, all failing before.
-  Two are worked by hand; the third uses the 0.27.0 partition as its oracle.
-- Full suite: 1190 passed, 0 failed, 23 ignored.
-
-## Test expectation changed (please check)
-`wide_star_peak_is_far_below_the_classic_scheme` required at least 1500 children
-under the shared front and now requires at least 1499. The rule merges one of the
-1500 leaves into that front by design. 0.28.0 met the old bound only because the
-defect split that leaf into three fronts. No numerical tolerance changed.
+- Blocks with consecutive rows are added by whole columns.
+- Under `WideParents` a front's block goes to an open accumulator without a copy.
+- Same factors bit for bit on 71 matrices, `Off` and `WideParents`.
+- Three new unit tests. Full suite: 1190 passed, 0 failed, 25 ignored.
 
 ## Benchmark Results
-No benchmark got measurably worse. Rule on / rule off, medians: lattice with all
-edges 0.644 serial and 0.660 parallel (0.28.0: 0.679 and 0.596, so its parallel
-gain is somewhat smaller now); sparse lattice 0.971 and 0.945; case13659pegase
-0.99 and 1.01-1.02; case_ACTIVSg25k 0.996 and 0.981. Noisy VM.
+Shared-column matrices: 0.71-0.94 of the time with `Off`, 0.55-0.63 with
+`WideParents`. AC-OPF grids unchanged. POUNCE, 3000 assets, `WideParents`: 983 to
+824 ms. Details: `dev/research/issue-278-shared-column-assembly.md`.
 
 ```
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
@@ -46,24 +28,19 @@ as the previous session. No oracle timings.
 ```
 
 ## Decisions Made
-- The rule runs after the size rules and stays on by default (dev/decisions.md).
+- `ContribLayout::InFront`; `WideParents` stays opt-in (dev/decisions.md).
 
 ## Abandoned Approaches
-- Explaining `pooling_rt2stp` as chance, or as a symmetric start that a cleaner
-  factorization keeps symmetric: both refuted by measurement (journal).
-- Reporting every factor with a pivot under the floor as singular in POUNCE:
-  cures `eigena2` but raises total iterations over the fixtures by 44%.
+- Leaf updates without a block (dev/tried-and-rejected.md).
 
 ## Next Session Should
+- Decide whether `WideParents` can be chosen automatically (#278).
+- Time the parallel driver, and the full corpus.
 ```
 
 ## Git Status
 ```
-cd4bdb1 docs: checkpoint, journal and rejected approaches for #275
-1343d87 fix(symbolic): zero-fill merges no longer cost size merges (#275)
-c41d8b2 Merge pull request #274 from jkitchin/claude/release-0.28.0
-430fa7d release: bump feral to 0.28.0
-5b305fb Merge pull request #273 from jkitchin/claude/sweet-goodall-eom84j
+c6433d2 Merge pull request #277 from jkitchin/claude/release-0.28.1
 ```
 
 ## Test Status
@@ -82,22 +59,21 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
+test numeric::solver::tests::solver_num_threads_sizes_its_own_pool ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 534 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 6.54s
+test result: ok. 537 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 4.49s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-25-04.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-27-01.md)
 
-No benchmark got measurably worse. Rule on / rule off, medians: lattice with all
-edges 0.644 serial and 0.660 parallel (0.28.0: 0.679 and 0.596, so its parallel
-gain is somewhat smaller now); sparse lattice 0.971 and 0.945; case13659pegase
-0.99 and 1.01-1.02; case_ACTIVSg25k 0.996 and 0.981. Noisy VM.
+Shared-column matrices: 0.71-0.94 of the time with `Off`, 0.55-0.63 with
+`WideParents`. AC-OPF grids unchanged. POUNCE, 3000 assets, `WideParents`: 983 to
+824 ms. Details: `dev/research/issue-278-shared-column-assembly.md`.
 
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
 container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16, the same
@@ -106,16 +82,6 @@ as the previous session. No oracle timings.
 ```
 
 ## Recent Decisions
-- The backward sweep keeps its ordered scalar sums, so solution bits do not
-  change. Vector sums would help large fronts that fit in the cache.
-
-## 2026-12-25: AVX-512 on by default in the front kernels (#271)
-
-- pulp's `x86-v4` feature is always on. `front_kernel.rs` uses AVX-512, detected at
-  run time, for fronts of 64 rows or more; smaller ones are up to 11% (25 ns) slower
-  with it. Tiles have 24 rows with 8 lanes, 8 rows otherwise. Bits depend on
-  neither.
-- `schur_kernel.rs` (2x2 pivots, packed tiles) and `solve_kernel.rs` stay on AVX2.
   Their tiles hold one vector per column, which AVX-512 does not speed up, and
   they are about 5% of an indefinite refactorization.
 - Supersedes the 2026-12-25 entry in `tried-and-rejected.md` on AVX-512 behind a
@@ -137,15 +103,17 @@ as the previous session. No oracle timings.
   it fails as often with the rule off (135 against 119 of 500). Evidence:
   `dev/research/issue-275-zero-fill-displaces-size-merges.md`.
 
+## 2026-12-27: a front's block can stay in the front until it is assembled (#278)
+
+- `ContribLayout::InFront` leaves the block where the kernel wrote it. The sequential
+  and Schur drivers use it when the accumulator that takes the block is already open
+  and no column was delayed. All other cases extract the block as before.
+- Zeros are added as `-0.0` in columns whose rows are consecutive. That is exact and
+  keeps the bits of the old rule, which skipped zeros.
+- `WideParents` stays opt-in. Evidence:
+  `dev/research/issue-278-shared-column-assembly.md`.
+
 ## Recent Tried-and-Rejected
-  the nodes (all still 1.11-1.21x on CHWIRUT1_0000 and MUONSINE_0027). A row-wise loop
-  was.
-
-## 2026-12-25: matvec with the column sum in a register (issue #271)
-
-- `CscMatrix::symv` is 12% of a refined solve on the condensed AC-OPF KKT. Keeping
-  `y[j]` out of memory over a column left the bits alone and gained nothing:
-  refined 651 and 670 ms without, 647 and 657 ms with it. Reverted.
 
 ## 2026-12-25: all merge rules in one pass (issue #275)
 
@@ -158,6 +126,14 @@ as the previous session. No oracle timings.
   singular (tried in POUNCE, not committed): 0 of 500 solves fail instead of 119 to 135,
   but total iterations over its fixtures rise from 27,768 to 40,076, three statuses change
   and `square_flowsheet_resto` (L-BFGS) goes from 314 iterations to 14,339.
+
+## 2026-12-27: adding a leaf's update to the accumulator without forming the block (issue #278)
+
+- For a leaf with simple pivots, `L D L'` was added straight to the accumulator. On
+  the synthetic matrix (n = 3000, w = 120) that took 12-14 ms instead of 21.
+- In POUNCE it gave nothing clear: 69, 226 and 820 ms at 300, 1000 and 3000 assets,
+  against 75, 212 and 793 without. 85% of its leaves of 4 columns need row swaps
+  or 2x2 pivots, which the shortcut declines. Dropped.
 
 ## Source Files
 ```
@@ -348,5 +324,16 @@ tests/refined_solve_core_stability.rs
 tests/rook_rescue.rs
 tests/rook_rescue_kkt.rs
 tests/small_leaf_parity.rs
-
-(truncated from 363 lines to 350 line budget)
+tests/solver_with_ordering.rs
+tests/sparse_postorder.rs
+tests/sparse_refined.rs
+tests/sqd_fast_path.rs
+tests/static_assembly_maps.rs
+tests/stress_tests.rs
+tests/symbolic_profiler.rs
+tests/task_plan_parity.rs
+tests/threshold_consistency.rs
+tests/tiny_fast_path.rs
+tests/wide_star/mod.rs
+tests/wide_tree_memory.rs
+```

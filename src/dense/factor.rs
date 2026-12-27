@@ -1929,6 +1929,9 @@ pub(crate) enum ContribLayout {
     /// `j..contrib_dim`, so [`packed_lower_len`]`(contrib_dim,
     /// contrib_dim)` entries.
     PackedLower,
+    /// No entries: the block stays in the front, at rows and columns
+    /// `nelim..` of its lower triangle (issue #278).
+    InFront,
 }
 
 /// Entries in the first `cols` columns of a lower triangle of order `dim`
@@ -1988,7 +1991,7 @@ pub(crate) fn recycled_block_cap(pool: Option<usize>, len: usize) -> usize {
 /// its strict upper triangle may hold stale bytes
 /// (`SymmetricMatrix::from_pooled_buf`), which would make full-buffer
 /// bit-compares nondeterministic (D10).
-fn extract_contrib(
+pub(crate) fn extract_contrib(
     data: &[f64],
     n: usize,
     offset: usize,
@@ -1999,6 +2002,7 @@ fn extract_contrib(
     let len = match layout {
         ContribLayout::Square => cdim * cdim,
         ContribLayout::PackedLower => packed_lower_len(cdim, cdim),
+        ContribLayout::InFront => 0,
     };
     if len == 0 {
         return Vec::new();
