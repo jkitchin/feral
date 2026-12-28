@@ -152,6 +152,9 @@ name = "issue237_scope_probe"
 name = "issue249_memory_breakdown"
 
 [[example]]
+name = "issue278_early_assembly"
+
+[[example]]
 name = "lu_fill_orderings"
 
 [[example]]

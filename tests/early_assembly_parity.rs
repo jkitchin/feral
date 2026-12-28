@@ -1,12 +1,12 @@
 //! Accumulator assembly is bit-identical to classic assembly.
 //!
 //! `NumericParams::early_assembly` selects the sequential drivers'
-//! scheme: `Off` (the default, classic: every contribution block held
-//! until its parent is assembled), `WideParents` (opt-in: the symbolic
-//! `accumulate_from` plan) and `Always` (every parent's accumulator opens
+//! scheme: `Off` (classic: every contribution block held until its parent
+//! is assembled), `WideParents` (the symbolic `accumulate_from` plan),
+//! `Auto` (the default: that plan where it saves time) and `Always` (every parent's accumulator opens
 //! at its first child, so accumulator assembly runs on every front,
 //! delayed-pivot fronts included). Assembly performs the same additions
-//! in the same order under all three (`numeric::contrib` module docs), so
+//! in the same order under all of them (`numeric::contrib` module docs), so
 //! every factor must hash the same — on the parity corpus, the issue-#227
 //! synthetic KKTs, a wide star with and without delayed pivots, a delay
 //! chain through a wide star's parent (the issue-#221 backstop reads the
@@ -15,7 +15,7 @@
 //! parallel driver ignores the scheme; it runs under each one too and
 //! must not change. The digest covers each front's row indices,
 //! delayed-in count and cascade-break flag as well as its factor. The
-//! digests of both drivers under `Off` and `WideParents` are also pinned to
+//! digests of both drivers under `Off`, `Auto` and `WideParents` are also pinned to
 //! the release before this change. `Always` is internal: the crate's own
 //! tests enable the `__early-assembly-always` feature for it.
 
@@ -36,8 +36,9 @@ use feral::{read_mtx, CscMatrix, Inertia, Solver};
 use std::path::{Path, PathBuf};
 use wide_star::{star_kkt, Star};
 
-const MODES: [EarlyAssembly; 3] = [
+const MODES: [EarlyAssembly; 4] = [
     EarlyAssembly::Off,
+    EarlyAssembly::Auto,
     EarlyAssembly::WideParents,
     EarlyAssembly::Always,
 ];
@@ -443,7 +444,7 @@ const PARENT_GOLDEN: [u64; 8] = [
     0xb5b5cc4c9953dc6c,
 ];
 
-/// The default (`Off`: packed blocks) and `WideParents` reproduce the
+/// `Off` (packed blocks), the default `Auto` and `WideParents` reproduce the
 /// factors of the release before this change on wide, delaying and
 /// heavy-leaf stars and on the delay chain, in the sequential driver and
 /// the parallel one (unchanged): bit-identity to the parent, not only
@@ -451,7 +452,11 @@ const PARENT_GOLDEN: [u64; 8] = [
 /// `FERAL_EARLY_ASSEMBLY_PRINT=1` prints the digests.
 #[test]
 fn assembly_matches_the_parent_release() {
-    for mode in [EarlyAssembly::Off, EarlyAssembly::WideParents] {
+    for mode in [
+        EarlyAssembly::Off,
+        EarlyAssembly::Auto,
+        EarlyAssembly::WideParents,
+    ] {
         let got = golden_digests(&params(mode));
         if std::env::var("FERAL_EARLY_ASSEMBLY_PRINT").is_ok() {
             for (name, d) in &got {

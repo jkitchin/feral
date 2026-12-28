@@ -1,5 +1,6 @@
 //! Contribution memory of the sequential driver under
-//! `EarlyAssembly::WideParents` against the classic scheme (`Off`).
+//! `EarlyAssembly::WideParents` and `Auto` (the default, which plans some of
+//! the same parents) against the classic scheme (`Off`).
 //!
 //! A star — thousands of leaf fronts, each passing a dense contribution
 //! block to one small shared front — makes the classic scheme hold the
@@ -105,20 +106,21 @@ fn measure(a: &CscMatrix, symbolic: &SymbolicFactorization, mode: EarlyAssembly)
     (peak, retained)
 }
 
-/// `Off` and `WideParents` on one analysis, after an unmeasured
+/// `Off`, `WideParents` and `Auto` on one analysis, after an unmeasured
 /// `WideParents` run, so process-wide state that a first factorization
-/// initialises once (cached environment settings) counts in neither.
-fn off_and_wide_parents(a: &CscMatrix, symbolic: &SymbolicFactorization) -> [(usize, usize); 2] {
+/// initialises once (cached environment settings) counts in none.
+fn every_scheme(a: &CscMatrix, symbolic: &SymbolicFactorization) -> [(usize, usize); 3] {
     measure(a, symbolic, EarlyAssembly::WideParents);
     [
         measure(a, symbolic, EarlyAssembly::Off),
         measure(a, symbolic, EarlyAssembly::WideParents),
+        measure(a, symbolic, EarlyAssembly::Auto),
     ]
 }
 
 /// `Solver::with_early_assembly` reaches the sequential driver: on the
 /// star, a `Solver` factorization (analysis included) peaks far lower
-/// with `WideParents` than with `Off`.
+/// with `WideParents` than with `Off`, and as low by default.
 fn solver_setter_reaches_the_sequential_driver() {
     let matrix = star_kkt(Star {
         groups: 1500,
@@ -126,8 +128,11 @@ fn solver_setter_reaches_the_sequential_driver() {
         shared: 96,
         zero_local_diagonal: false,
     });
-    let peak = |mode: EarlyAssembly| {
-        let mut solver = Solver::new().with_parallel(false).with_early_assembly(mode);
+    let peak = |mode: Option<EarlyAssembly>| {
+        let mut solver = Solver::new().with_parallel(false);
+        if let Some(mode) = mode {
+            solver = solver.with_early_assembly(mode);
+        }
         let before = LIVE.load(Relaxed);
         PEAK.store(before, Relaxed);
         let status = solver.factor(&matrix, None);
@@ -137,11 +142,14 @@ fn solver_setter_reaches_the_sequential_driver() {
         );
         PEAK.load(Relaxed) - before
     };
-    let (off, wide) = (peak(EarlyAssembly::Off), peak(EarlyAssembly::WideParents));
+    let off = peak(Some(EarlyAssembly::Off));
+    let wide = peak(Some(EarlyAssembly::WideParents));
+    let default = peak(None);
     assert!(
         wide * 2 < off,
         "Solver peak: Off {off} B, WideParents {wide} B"
     );
+    assert_eq!(default, wide, "by default the star's parent is planned");
 }
 
 fn wide_star_peak_is_far_below_the_classic_scheme() {
@@ -166,7 +174,8 @@ fn wide_star_peak_is_far_below_the_classic_scheme() {
         widest >= star.groups - 1,
         "fixture must be a wide star: widest supernode has {widest} children"
     );
-    let [(off, off_factor), (planned, planned_factor)] = off_and_wide_parents(&matrix, &symbolic);
+    let [(off, off_factor), (planned, planned_factor), (auto, _)] =
+        every_scheme(&matrix, &symbolic);
     let mib = |b: usize| b as f64 / 1048576.0;
     eprintln!(
         "peak live heap: Off {:.2} MiB, WideParents {:.2} MiB; factor {:.2} MiB",
@@ -180,6 +189,7 @@ fn wide_star_peak_is_far_below_the_classic_scheme() {
          blocks must not all be live at once"
     );
     assert!(planned_factor <= off_factor);
+    assert_eq!(auto, planned, "Auto plans the star's parent");
 }
 
 /// A tree of fronts for [`tree_matrix`]: `own` columns, coupled to the
@@ -403,6 +413,7 @@ fn wide_parents_never_exceeds_off_on_generated_trees() {
         }
     }
     let (mut planned_below, mut worst_excess) = (0, 0);
+    let (mut auto_below, mut auto_above_planned) = (0, 0);
     for (label, a, postordered) in &cases {
         let symbolic = if *postordered {
             symbolic_factorize_with_method(a, &supernodes, identity(a))
@@ -410,28 +421,35 @@ fn wide_parents_never_exceeds_off_on_generated_trees() {
             symbolic_factorize(a, &SupernodeParams::default())
         }
         .expect("symbolic");
-        let [(off, off_factor), (planned, planned_factor)] = off_and_wide_parents(a, &symbolic);
+        let [(off, off_factor), wide_parents, auto] = every_scheme(a, &symbolic);
         let allowance = bookkeeping_allowance(&symbolic);
-        assert!(
-            planned <= off + allowance,
-            "{label}, n {}: WideParents peak {planned} B above Off's {off} B by more than the \
-             bookkeeping allowance {allowance} B",
-            a.n
-        );
-        assert!(
-            planned_factor <= off_factor,
-            "{label}: WideParents retained {planned_factor} B, Off {off_factor} B"
-        );
+        for (mode, (peak, factor)) in [("WideParents", wide_parents), ("Auto", auto)] {
+            assert!(
+                peak <= off + allowance,
+                "{label}, n {}: {mode} peak {peak} B above Off's {off} B by more than the \
+                 bookkeeping allowance {allowance} B",
+                a.n
+            );
+            assert!(
+                factor <= off_factor,
+                "{label}: {mode} retained {factor} B, Off {off_factor} B"
+            );
+        }
+        let planned = wide_parents.0;
+        // `Auto` plans some of the parents `WideParents` does.
+        auto_below += usize::from(auto.0 < off);
+        auto_above_planned += usize::from(auto.0 > planned);
         planned_below += usize::from(planned < off);
         worst_excess = worst_excess.max(planned.saturating_sub(off));
     }
     eprintln!(
-        "{} matrices; WideParents peak below Off's on {planned_below}, at most {worst_excess} B above",
+        "{} matrices; WideParents peak below Off's on {planned_below}, at most {worst_excess} B \
+         above; Auto below Off's on {auto_below}, above WideParents' on {auto_above_planned}",
         cases.len()
     );
     assert!(
-        planned_below > 0,
-        "the generator must produce trees a plan helps"
+        planned_below > 0 && auto_below > 0 && auto_above_planned > 0,
+        "the generator must produce trees a plan helps, and ones `Auto` plans only in part"
     );
 }
 
