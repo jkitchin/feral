@@ -4,6 +4,16 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Assembly is faster where many small fronts share a few columns, as in
+  portfolio problems. A block whose rows are consecutive in the parent is added
+  by whole columns, and under `EarlyAssembly::WideParents` a front's block is
+  added to its accumulator without a copy in between. Matrices of this kind
+  factor in 0.71 to 0.94 of the time by default and in 0.55 to 0.63 with
+  `WideParents`; AC-OPF grids are unchanged. Factors are the same bit for bit
+  (#278).
+
 ## [0.28.1] - 2026-12-25
 
 A patch release with one fix: in 0.28.0 the new zero-fill merge rule could stop

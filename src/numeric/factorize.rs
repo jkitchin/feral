@@ -1,7 +1,8 @@
 use crate::dense::factor::{
-    factor, factor_frontal_blocked_in_place_with_scratch, factor_frontal_blocked_with_layout,
-    factor_frontal_diagonal_in_place, factor_frontal_diagonal_with_layout, phase_timing,
-    BunchKaufmanParams, FactorOutputBufs, FactorScratch, FrontalFactors, ZeroPivotAction,
+    extract_contrib, factor, factor_frontal_blocked_in_place_with_scratch,
+    factor_frontal_blocked_with_layout, factor_frontal_diagonal_in_place,
+    factor_frontal_diagonal_with_layout, phase_timing, BunchKaufmanParams, ContribLayout,
+    FactorOutputBufs, FactorScratch, FrontalFactors, ZeroPivotAction,
 };
 use crate::dense::matrix::{grow_pooled_front, SymmetricMatrix};
 use crate::error::FeralError;
@@ -2410,6 +2411,7 @@ fn factorize_multifrontal_with_schur_inner(
             accumulator,
             nvschur,
             None, // Schur API: no recycling
+            Some(&mut accumulators),
         )?;
         accumulators.deposit(&mut contrib_blocks, snode_idx, &inputs)?;
         total_inertia.positive += node.inertia.positive;
@@ -2799,6 +2801,7 @@ pub fn factorize_multifrontal_supernodal_with_workspace(
                 accumulator,
                 0, // nvschur: standard path has no Schur tail
                 recycled,
+                Some(&mut accumulators),
             ) {
                 Ok(node) => node,
                 Err(e) => break 'snodes Err(e),
@@ -2923,6 +2926,7 @@ fn factor_one_supernode<L: BlockLayout>(
     accumulator: Option<Accumulator>,
     nvschur: usize,
     recycled: Option<RecycledNode>,
+    accumulators: Option<&mut Accumulators>,
 ) -> Result<NodeFactors, FeralError> {
     let snode = &symbolic.supernodes[snode_idx];
     let recycled_rows = install_recycled(&mut ws.factor_scratch, recycled);
@@ -3277,14 +3281,22 @@ fn factor_one_supernode<L: BlockLayout>(
     let trace = supernode_trace_enabled();
     let t_sn = trace.then(Instant::now);
     let _pt_df = phase_timing::start();
-    // The kernel writes the contribution block in the driver's layout.
+    // The kernel writes the contribution block in the driver's layout, or
+    // leaves it in the front when the parent's accumulator takes it from
+    // there (issue #278).
+    let open = accumulators.filter(|acc| actual_nrow > eliminable && acc.takes_front(snode_idx));
+    let layout = if open.is_some() {
+        ContribLayout::InFront
+    } else {
+        L::KERNEL
+    };
     let mut ff = if params.sqd_mode {
         factor_frontal_diagonal_with_layout(
             &mut frontal,
             eliminable,
             &params.bk,
             &mut ws.factor_scratch,
-            L::KERNEL,
+            layout,
         )?
     } else {
         factor_frontal_blocked_with_layout(
@@ -3293,7 +3305,7 @@ fn factor_one_supernode<L: BlockLayout>(
             may_delay,
             bk_ref,
             &mut ws.factor_scratch,
-            L::KERNEL,
+            layout,
         )?
     };
     phase_timing::stop(&phase_timing::DENSEFACTOR_NS, _pt_df);
@@ -3310,6 +3322,38 @@ fn factor_one_supernode<L: BlockLayout>(
             ff.inertia.negative,
             ff.inertia.zero,
         );
+    }
+    // A front with delayed columns still needs its block: they stay behind.
+    // (`contrib` is not empty only under the `FORCE_SCALAR_FRONTAL` hook,
+    // whose kernel works on a copy; `from_factor` refuses its layout.)
+    let mut absorbed = false;
+    if let Some(accumulators) = open
+        && ff.contrib.is_empty()
+        && ff.contrib_dim > 0
+    {
+        if ff.n_delayed == 0 {
+            accumulators.absorb_front(
+                snode_idx,
+                symbolic,
+                &frontal.data,
+                actual_nrow,
+                ff.nelim,
+                sub_sym_area,
+            )?;
+            // No block takes the pooled buffer, so free it as extracting and
+            // absorbing one would: kept, it adds to the peak of every later
+            // sibling (`tests/wide_tree_memory.rs`).
+            ws.factor_scratch.contrib_pool = None;
+            absorbed = true;
+        } else {
+            ff.contrib = extract_contrib(
+                &frontal.data,
+                actual_nrow,
+                ff.nelim,
+                L::KERNEL,
+                &mut ws.factor_scratch.contrib_pool,
+            );
+        }
     }
     // The frontal buffer goes back to the pool. An adopted accumulator is
     // freed instead and the idle pool's capacity grows as if it had held
@@ -3330,13 +3374,15 @@ fn factor_one_supernode<L: BlockLayout>(
     // `frontal_factors.contrib` in the saved `NodeFactors` is empty —
     // production solve paths only read `l`, `d_diag`, `d_subdiag`,
     // `perm`, `perm_inv` from `frontal_factors`.
-    contrib_blocks[snode_idx] = ContribBlock::from_factor(
-        &mut ff,
-        &row_indices,
-        full_pattern.is_some(),
-        sub_sym_area,
-        chain_excess,
-    )?;
+    if !absorbed {
+        contrib_blocks[snode_idx] = ContribBlock::from_factor(
+            &mut ff,
+            &row_indices,
+            full_pattern.is_some(),
+            sub_sym_area,
+            chain_excess,
+        )?;
+    }
 
     // Restore the `row_map` invariant.
     for &global in &row_indices {
@@ -4552,6 +4598,7 @@ fn run_parallel_task<'a>(
                     None, // the parallel driver holds every block (classic)
                     0,    // nvschur: parallel path is not used by Schur API
                     recycled,
+                    None, // the parallel driver holds every block
                 );
                 if let (Some(t), Some(start)) = (telemetry, factor_start) {
                     t.factor_body_ns

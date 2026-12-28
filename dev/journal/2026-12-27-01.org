@@ -1,0 +1,20 @@
+#+title: 2026-12-27 session 01: issue #278
+
+Written together at the end of the session, after the measurements.
+
+* 22:25 :assembly:issue278:
+Portfolio fronts: 4 columns, 61 rows below, one parent of 64 rows. Moving the block costs
+more than the arithmetic. Whole columns for consecutive rows, and under WideParents the
+block added from the front. Same digests in 142 factorizations of 71 matrices.
+
+* 22:25 :issue278:finding:
+First version tested each column for consecutive rows: +0.4% instructions on case300.
+Tested once per block: 35.31 M before, 35.30 M after.
+
+* 22:25 :issue278:abandoned:
+Leaf shortcut without a block: twice as fast on the synthetic matrix, nothing clear in
+POUNCE, where 85% of the leaves need swaps or 2x2 pivots.
+
+* 22:25 :issue278:mutation:
+Adding zeros as they are, dropping the area an accumulator absorbed, and ignoring
+delayed columns each make tests fail.

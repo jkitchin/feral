@@ -6578,3 +6578,11 @@ gate it on a golden pivot test, not on fill.
   singular (tried in POUNCE, not committed): 0 of 500 solves fail instead of 119 to 135,
   but total iterations over its fixtures rise from 27,768 to 40,076, three statuses change
   and `square_flowsheet_resto` (L-BFGS) goes from 314 iterations to 14,339.
+
+## 2026-12-27: adding a leaf's update to the accumulator without forming the block (issue #278)
+
+- For a leaf with simple pivots, `L D L'` was added straight to the accumulator. On
+  the synthetic matrix (n = 3000, w = 120) that took 12-14 ms instead of 21.
+- In POUNCE it gave nothing clear: 69, 226 and 820 ms at 300, 1000 and 3000 assets,
+  against 75, 212 and 793 without. 85% of its leaves of 4 columns need row swaps
+  or 2x2 pivots, which the shortcut declines. Dropped.

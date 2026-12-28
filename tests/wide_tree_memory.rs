@@ -342,6 +342,23 @@ fn pool_growth_tree() -> Spec {
     }
 }
 
+/// A tree on which a pooled block outlived its use when later fronts were
+/// absorbed without making a block (issue #278): under a planned parent whose
+/// accumulator the first leaves open, a front that recycles its child's
+/// block of order 190 into the pool, then wide leaves that take nothing from it.
+fn stale_pool_tree() -> Spec {
+    let node = |own, take, children| Spec {
+        own,
+        take,
+        zero_diagonal: false,
+        children,
+    };
+    let mut children: Vec<Spec> = (0..5).map(|_| node(1, 10, Vec::new())).collect();
+    children.push(node(200, 10, vec![node(1, 190, Vec::new())]));
+    children.extend((0..12).map(|_| node(225, 10, Vec::new())));
+    node(10, 0, children)
+}
+
 fn wide_parents_never_exceeds_off_on_generated_trees() {
     let supernodes = SupernodeParams {
         nemin: 1,
@@ -351,11 +368,18 @@ fn wide_parents_never_exceeds_off_on_generated_trees() {
     // Generated trees are numbered in postorder: the identity ordering
     // keeps them. The star is ordered by the analysis.
     let identity = |a: &CscMatrix| OrderingMethod::External((0..a.n).collect());
-    let mut cases = vec![(
-        "pool growth".to_string(),
-        tree_matrix(&pool_growth_tree()),
-        true,
-    )];
+    let mut cases = vec![
+        (
+            "pool growth".to_string(),
+            tree_matrix(&pool_growth_tree()),
+            true,
+        ),
+        (
+            "stale pool".to_string(),
+            tree_matrix(&stale_pool_tree()),
+            true,
+        ),
+    ];
     // Every leaf's pivot is delayed into the shared front, so the
     // accumulator leaves remainders.
     let delaying = Star {
