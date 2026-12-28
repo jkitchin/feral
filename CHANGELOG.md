@@ -4,6 +4,13 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-27
+
+A minor release with one change: matrices in which many small fronts share a
+few columns, such as portfolio problems, factor faster, most of all with
+`EarlyAssembly::WideParents`. No API change and no change of defaults. Factors
+are bit-identical to 0.28.1. The ordering crates did not change.
+
 ### Changed
 
 - Assembly is faster where many small fronts share a few columns, as in
