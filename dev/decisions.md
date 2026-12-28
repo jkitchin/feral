@@ -8836,3 +8836,18 @@ in the two entries above means dev/journal/2026-12-20-03.org.
   keeps the bits of the old rule, which skipped zeros.
 - `WideParents` stays opt-in. Evidence:
   `dev/research/issue-278-shared-column-assembly.md`.
+
+## 2026-12-27: `EarlyAssembly::Auto` is the default (#278)
+
+- `Auto` plans an accumulator as `WideParents` does, but only for a parent whose
+  children's packed blocks add up to at least 8 times its front area
+  (`symbolic::AUTO_LEAST_RATIO`). This supersedes "`WideParents` stays opt-in" in the
+  entry above and the default of 2026-11-12.
+- Why now: the reason against it was time (2.6 to 4.1% on CRESC132, VESUVIO and
+  sawpath). Since #279 those take 0.85 to 0.92 of the time. What still loses is many
+  parents with few blocks each, up to 5% near a ratio of 2; break-even is near 5.
+- Why not `WideParents` itself as the default: those forests. It stays, for the lowest
+  peak whatever the time.
+- The memory bound is argued parent by parent, so it holds for any subset of the plan.
+- Evidence: `dev/research/issue-278-automatic-wide-parents.md`,
+  `tests/early_assembly_parity.rs`, `tests/wide_tree_memory.rs`.

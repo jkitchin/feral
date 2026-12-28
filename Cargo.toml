@@ -10,7 +10,7 @@ resolver = "3"
 
 [package]
 name = "feral"
-version = "0.28.1"
+version = "0.29.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -150,6 +150,9 @@ name = "issue237_scope_probe"
 
 [[example]]
 name = "issue249_memory_breakdown"
+
+[[example]]
+name = "issue278_early_assembly"
 
 [[example]]
 name = "lu_fill_orderings"

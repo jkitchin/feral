@@ -1,22 +1,29 @@
 # FERAL Context (auto-generated)
 
-Generated: 2026-12-27T23:39:46Z
+Generated: 2026-12-28T00:56:56Z
 
 ## Latest Session
-File: dev/sessions/2026-12-27-02.md
+File: dev/sessions/2026-12-27-03.md
 ```
-# Session 2026-12-27-02
+# Session 2026-12-27-03
 
 ## Goal
-Review PR #279 and fix what the review found.
+Choose `WideParents` automatically (#278) and prepare release 0.29.0.
 
 ## Accomplished
-- Under `WideParents`, a front absorbed without a block left an old block in
-  `contrib_pool`, so the peak could exceed `Off`'s by that block (up to 2.4 MB on
-  the trees tried). The pooled buffer is now freed after `absorb_front`.
-- Regression tree "stale pool" in `tests/wide_tree_memory.rs`: 139,200 B above
-  `Off` without the fix (allowance 17,176 B), passes with it.
-- `cargo test`: 1190 passed, 0 failed, 25 ignored.
+- `EarlyAssembly::Auto`, the new default: the plan of `WideParents`, only for parents
+  whose children's blocks add up to at least 8 times their front.
+- Shared-column matrices: 0.37 to 0.81 of the time of `Off` on one thread, 0.37 to 0.75
+  with the default `Solver` on 4 threads. Factors bit-identical, pinned digests included.
+- Peak memory within the allowance of `Off` on all 193 generated trees.
+- `examples/issue278_early_assembly.rs` times the schemes, with a control.
+- Version 0.28.1 -> 0.29.0, CHANGELOG, README test count.
+- `cargo test --workspace --release`: 1491 passed, 0 failed, 27 ignored.
+
+## Unfavourable
+- About 1% more time on a tree of very many tiny fronts (101,001 unknowns, 1.014,
+  quartiles 1.001 to 1.029).
+- AC-OPF grids and POUNCE were not timed with the new default.
 
 ## Benchmark Results
 ```
@@ -26,23 +33,23 @@ as the previous session. No oracle timings.
 ```
 
 ## Decisions Made
-- None.
+- `EarlyAssembly::Auto` is the default (dev/decisions.md).
 
 ## Abandoned Approaches
 - None.
 
 ## Next Session Should
-- Decide whether `WideParents` can be chosen automatically (#278).
-- Time the parallel driver, and the full corpus.
+- Time the new default on the full corpus, the AC-OPF grids and POUNCE.
+- Consider accumulators in the parallel driver for wide parents with heavy children.
 ```
 
 ## Git Status
 ```
+d16ffc2 release: bump feral to 0.29.0
+3525578 Merge pull request #279 from jkitchin/claude/affectionate-euler-k15bij
+8f91662 docs: checkpoint for the review of PR #279
 099321b fix: free the pooled block when a front is absorbed directly (#278)
 f31535e perf: assemble shared columns by whole columns and from the front (#278)
-c6433d2 Merge pull request #277 from jkitchin/claude/release-0.28.1
-266ac05 release: bump feral to 0.28.1
-ccd6f22 Merge pull request #276 from jkitchin/claude/sweet-goodall-eom84j
 ```
 
 ## Test Status
@@ -61,17 +68,17 @@ test symbolic::tests::test_perm_inverse_consistency ... ok
 test symbolic::tests::test_symbolic_factorize_basic ... ok
 test symbolic::tests::test_symbolic_factorize_dense ... ok
 test symbolic::tests::test_symbolic_factorize_kkt ... ok
-test symbolic::tests::issue_3_scotchnd_on_kkt_recurses_after_o13 ... ok
 test symbolic::tests::issue_3_auto_on_kkt_routes_via_pick_default_method ... ok
+test numeric::solver::tests::solver_num_threads_sizes_its_own_pool ... ok
 test numeric::solver::tests::solver_with_one_thread_runs_the_sequential_driver ... ok
 
-test result: ok. 537 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 5.36s
+test result: ok. 538 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 5.89s
 
 ```
 
 ## Benchmark
 ```
-(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-27-02.md)
+(skipped: pass --with-bench to re-run; sourced from dev/sessions/2026-12-27-03.md)
 
 cargo run --bin bench --release: 2 matrices only (the corpus is not in this
 container). Inertia 2/2, residual 2/2, worst sparse residual 1.26e-16, the same
@@ -80,21 +87,6 @@ as the previous session. No oracle timings.
 ```
 
 ## Recent Decisions
-  Their tiles hold one vector per column, which AVX-512 does not speed up, and
-  they are about 5% of an indefinite refactorization.
-- Supersedes the 2026-12-25 entry in `tried-and-rejected.md` on AVX-512 behind a
-  cargo feature: that prototype kept the 8-row tile, and MSRV 1.89 removes the need
-  for a feature.
-
-## 2026-12-25: the zero-fill rule runs after the size rules, still on by default (#275)
-
-- `find_supernodes` applies the zero-fill rule in a second pass over the groups
-  that the 0.27.0 rules leave; `predict_merges` gives a size merge the place next
-  to the parent. The partition with the rule on is a coarsening of the one with
-  it off, and a test on the parity corpus holds it to that.
-- This corrects the 2026-12-24 entry for #266: as released, the rule could
-  prevent size merges, and the claim that the pivot pool only grows was wrong.
-- Kept on by default. `pooling_rt2stp` is as reliable as with the rule off, no
   status changes over POUNCE's 159 fixtures, and the full lattice still factors
   in 0.64 (serial) and 0.66 (parallel) of the time.
 - `eigena2` in POUNCE is not evidence against the rule: with random orderings
@@ -110,6 +102,21 @@ as the previous session. No oracle timings.
   keeps the bits of the old rule, which skipped zeros.
 - `WideParents` stays opt-in. Evidence:
   `dev/research/issue-278-shared-column-assembly.md`.
+
+## 2026-12-27: `EarlyAssembly::Auto` is the default (#278)
+
+- `Auto` plans an accumulator as `WideParents` does, but only for a parent whose
+  children's packed blocks add up to at least 8 times its front area
+  (`symbolic::AUTO_LEAST_RATIO`). This supersedes "`WideParents` stays opt-in" in the
+  entry above and the default of 2026-11-12.
+- Why now: the reason against it was time (2.6 to 4.1% on CRESC132, VESUVIO and
+  sawpath). Since #279 those take 0.85 to 0.92 of the time. What still loses is many
+  parents with few blocks each, up to 5% near a ratio of 2; break-even is near 5.
+- Why not `WideParents` itself as the default: those forests. It stays, for the lowest
+  peak whatever the time.
+- The memory bound is argued parent by parent, so it holds for any subset of the plan.
+- Evidence: `dev/research/issue-278-automatic-wide-parents.md`,
+  `tests/early_assembly_parity.rs`, `tests/wide_tree_memory.rs`.
 
 ## Recent Tried-and-Rejected
 

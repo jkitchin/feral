@@ -546,15 +546,20 @@ impl SymbolicFactorization {
             .unwrap_or(&[])
     }
 
-    /// The accumulators `EarlyAssembly::WideParents` opens: `(parent, child
+    /// The accumulators `EarlyAssembly::WideParents` opens (`least_ratio` 0)
+    /// or, with [`AUTO_LEAST_RATIO`], `EarlyAssembly::Auto`: `(parent, child
     /// position)` pairs ascending by parent, as [`Self::accumulator_plan`]
     /// yields them with `accumulate_from`. Each factorization that asks
     /// derives them afresh (`numeric::contrib::Accumulators::new`), in
     /// `O(supernodes + children)` time and no allocation, so they always
     /// match the analysis as it is.
-    pub(crate) fn wide_parent_plan(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.accumulator_plan(|p| {
-            accumulate_from(&self.supernodes, |s| self.static_rows(s).len(), p)
+    pub(crate) fn wide_parent_plan(
+        &self,
+        least_ratio: usize,
+    ) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.accumulator_plan(move |p| {
+            let order = |s| self.static_rows(s).len();
+            accumulate_from(&self.supernodes, order, p, least_ratio)
         })
     }
 
@@ -955,7 +960,7 @@ pub struct WorkEstimate {
     /// of the resident factor and is invisible to a caller who only
     /// measures the factor. Blocks are counted square under the classic
     /// scheme: without delayed pivots this bounds every driver under
-    /// `EarlyAssembly::Off` and `EarlyAssembly::WideParents` (every
+    /// `EarlyAssembly::Off`, `Auto` and `WideParents` (every
     /// driver holds packed blocks, about half as large; the parallel one
     /// since issue #249). [`Self::numeric_peak_bytes`] models the packed
     /// blocks.
@@ -2685,14 +2690,23 @@ fn packed_block(supernodes: &[Supernode], order: usize, s: usize) -> usize {
     crate::dense::factor::packed_lower_len(c, c)
 }
 
+/// `EarlyAssembly::Auto` plans a parent only if its children's blocks add up
+/// to this many times its front (issue #278). An accumulator costs its parent a
+/// fixed amount of time and saves some per block added to it: on forests of
+/// equal parents the two balance near 5, and from 8 up the factorization is
+/// 5 to 19% faster (`dev/research/issue-278-automatic-wide-parents.md`).
+pub(crate) const AUTO_LEAST_RATIO: usize = 8;
+
 /// The position in supernode `p`'s `children` at which the sequential
 /// numeric drivers open an accumulator for `p` under
-/// `EarlyAssembly::WideParents`: a buffer in `p`'s frontal layout, over its
-/// static rows (`order(p)²` entries), into which that child and the
-/// siblings held before it are extend-added, and every later sibling as
-/// it is deposited, instead of every block being held until `p` is
+/// `EarlyAssembly::WideParents` and, with a `least_ratio`, `Auto`: a buffer
+/// in `p`'s frontal layout, over its static rows (`order(p)²` entries), into
+/// which that child and the siblings held before it are extend-added, and
+/// every later sibling as it is deposited, instead of every block being held until `p` is
 /// assembled. `None` keeps the classic scheme. `order(s)` is supernode
-/// `s`'s front order without delays.
+/// `s`'s front order without delays. Also `None` if the blocks add up to
+/// less than `least_ratio` times the accumulator; everything below holds for
+/// each planned parent on its own, so whichever others are planned.
 ///
 /// It is the first child `j` at which both hold, with `B(i)` the packed
 /// block of child `i` and `A = order(p)²`:
@@ -2725,6 +2739,7 @@ pub(crate) fn accumulate_from(
     supernodes: &[Supernode],
     order: impl Fn(usize) -> usize,
     p: usize,
+    least_ratio: usize,
 ) -> Option<usize> {
     let n = order(p);
     let accumulator = n.checked_mul(n)?;
@@ -2737,6 +2752,9 @@ pub(crate) fn accumulate_from(
         .iter()
         .map(block)
         .fold(0usize, usize::saturating_add);
+    if total < accumulator.saturating_mul(least_ratio) {
+        return None;
+    }
     let mut held = 0usize;
     children.iter().map(block).position(|b| {
         held = held.saturating_add(b);
@@ -3254,11 +3272,22 @@ mod tests {
         // Held 10, 20 > 16 at child 1; still to come 30 >= 16. With the
         // accumulator open, at most 36 entries are live (leaves 0 and 1
         // held, the accumulator); the classic scheme holds all 50.
-        assert_eq!(accumulate_from(&five, |s| order5[s], 5), Some(1));
+        assert_eq!(accumulate_from(&five, |s| order5[s], 5, 0), Some(1));
 
         let (three, order3) = star_tree(3);
         // Held 20 > 16 at child 1, but only 10 still to come: classic.
-        assert_eq!(accumulate_from(&three, |s| order3[s], 3), None);
+        assert_eq!(accumulate_from(&three, |s| order3[s], 3, 0), None);
+    }
+
+    /// With a least ratio of 8 the blocks must reach 8 * 16 = 128 entries:
+    /// 12 leaves pass up 120, 13 pass up 130. The opening child is the same.
+    #[test]
+    fn accumulator_plan_needs_the_least_ratio() {
+        let (twelve, order12) = star_tree(12);
+        assert_eq!(accumulate_from(&twelve, |s| order12[s], 12, 0), Some(1));
+        assert_eq!(accumulate_from(&twelve, |s| order12[s], 12, 8), None);
+        let (thirteen, order13) = star_tree(13);
+        assert_eq!(accumulate_from(&thirteen, |s| order13[s], 13, 8), Some(1));
     }
 
     #[test]

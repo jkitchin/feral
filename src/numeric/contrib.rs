@@ -12,8 +12,8 @@
 //!   and the parallel task graph since issue #249) holds blocks this way;
 //!   the dense kernel writes them so (`ContribLayout::PackedLower`).
 //!
-//! **Accumulators** (sequential drivers only, opt-in
-//! `EarlyAssembly::WideParents`; `dev/research/wide-tree-contribution-memory.md`).
+//! **Accumulators** (sequential drivers only, `EarlyAssembly::Auto` and
+//! `WideParents`; `dev/research/wide-tree-contribution-memory.md`).
 //! Under a parent whose children's blocks add up to more than twice its
 //! own front — a wide star, thousands of children whose blocks land in
 //! one small front — holding every block until the parent is assembled
@@ -73,7 +73,7 @@ use crate::dense::factor::{packed_lower_len, ContribLayout, FrontalFactors};
 use crate::error::FeralError;
 use crate::numeric::factorize::{EarlyAssembly, NumericParams};
 use crate::sparse::csc::CscMatrix;
-use crate::symbolic::SymbolicFactorization;
+use crate::symbolic::{SymbolicFactorization, AUTO_LEAST_RATIO};
 
 /// Storage of a held contribution block: where the lower part of each
 /// column (rows `j..dim` of column `j`) starts.
@@ -468,7 +468,8 @@ impl Accumulators {
         let mut plans = match params.early_assembly {
             _ if !params.use_static_row_indices => Vec::new(),
             EarlyAssembly::Off => Vec::new(),
-            EarlyAssembly::WideParents => plans_from(&mut symbolic.wide_parent_plan()),
+            EarlyAssembly::Auto => plans_from(&mut symbolic.wide_parent_plan(AUTO_LEAST_RATIO)),
+            EarlyAssembly::WideParents => plans_from(&mut symbolic.wide_parent_plan(0)),
             #[cfg(feature = "__early-assembly-always")]
             EarlyAssembly::Always => plans_from(&mut symbolic.accumulator_plan(|_| Some(0))),
         };

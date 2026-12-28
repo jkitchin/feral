@@ -1,0 +1,19 @@
+#+title: 2026-12-27 session 03: EarlyAssembly::Auto (#278)
+
+Written together at 19:55 local time (UTC-5), after the measurements; the times are approximate.
+
+* 19:42 :assembly:issue278:measurement:
+=WideParents= against =Off= after PR #279: the matrices that kept it opt-in are now faster
+(CRESC132 0.953, VESUVIO 0.885, sawpath 0.933 in the first run). A first probe read 0.985 on
+grids, where both run the same code, so it favoured the later solver; with a second =Off=
+solver as a control and three creation orders the grids read 0.99 to 1.01.
+
+* 19:45 :assembly:issue278:finding:
+A sweep over forests of equal parents: the time ratio follows B/A, the children's block
+entries over the parent's front area. 2.1 to 4.6: 0.970 to 1.050. 9.7 and up: 0.935 and
+less. Break-even near 5. Rule: plan a parent only from 8 up.
+
+* 19:53 :assembly:issue278:result:
+=Auto= as the default. Forest 500x40x6 (B/A 2.2): 1.007 instead of 1.052 with =WideParents=.
+Shared columns 0.37 to 0.81 on one thread, 0.37 to 0.75 with the default =Solver= on 4.
+Unfavourable: about 1% for working out the plan on 101,001 unknowns in tiny fronts.

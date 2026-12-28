@@ -991,7 +991,7 @@ impl Solver {
     /// finished subtree tasks waiting for their parent task and one
     /// workspace per worker; see `WorkEstimate::peak_bytes_parallel`. It
     /// ignores `NumericParams::early_assembly`, so
-    /// `EarlyAssembly::WideParents` takes effect only where the sequential
+    /// `EarlyAssembly::Auto` and `WideParents` take effect only where the sequential
     /// driver runs: with `false`, on a one-worker pool, or when the tree has too little task
     /// parallelism and the parallel entry point hands it to the
     /// sequential driver. A wide tree whose leaves are heavy enough to be
@@ -1034,12 +1034,12 @@ impl Solver {
     }
 
     /// Choose when the sequential drivers assemble children's contribution
-    /// blocks into their parent's front. Default [`EarlyAssembly::Off`]
+    /// blocks into their parent's front. [`EarlyAssembly::Off`]
     /// holds every block until the parent is assembled;
     /// [`EarlyAssembly::WideParents`] assembles children into a wide
     /// parent's front as they finish, lowering peak memory on trees where
-    /// one small front has many children, at a few percent of
-    /// factorization time. Factors are bit-identical either way. Sets
+    /// one small front has many children. The default
+    /// [`EarlyAssembly::Auto`] does so only where it also saves time. Factors are bit-identical either way. Sets
     /// [`NumericParams::early_assembly`]; see there for the rule, and
     /// [`Solver::with_parallel`] for when the parallel task-graph driver
     /// runs instead and ignores it.

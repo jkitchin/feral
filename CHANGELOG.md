@@ -4,15 +4,36 @@ All notable changes to FERAL will be documented in this file.
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-27
+
+A minor release: matrices in which many small fronts share a few columns, such
+as portfolio problems, factor in 0.37 to 0.81 of the time with default settings,
+and use less memory while they do (#278). `EarlyAssembly::Auto` is new and the
+default. Factors are bit-identical to 0.28.1. The ordering crates did not change.
+
+### Added
+
+- **`EarlyAssembly::Auto`, the new default** (`Solver::with_early_assembly`,
+  `NumericParams::early_assembly`; it was `Off`). It assembles children into
+  their parent's front as they finish, as `WideParents` does, but only under a
+  parent whose children's blocks add up to at least 8 times its front, where that
+  also saves time. Peak memory is at most that of `Off` plus a few words per such
+  parent and per row of its front. On shared-column matrices of 300 to 10,000
+  small fronts a warm `Solver::factor` takes 0.37 to 0.81 of the time under `Off`;
+  other matrices do not change beyond noise, except that trees of about 100,000
+  tiny fronts can take 1% more. The parallel task-graph driver still ignores the
+  setting, but such matrices run on the sequential driver at any thread count.
+  `Off` brings the old default back (#278).
+
 ### Changed
 
-- Assembly is faster where many small fronts share a few columns, as in
-  portfolio problems. A block whose rows are consecutive in the parent is added
-  by whole columns, and under `EarlyAssembly::WideParents` a front's block is
-  added to its accumulator without a copy in between. Matrices of this kind
-  factor in 0.71 to 0.94 of the time by default and in 0.55 to 0.63 with
-  `WideParents`; AC-OPF grids are unchanged. Factors are the same bit for bit
-  (#278).
+- Assembly is faster where many small fronts share a few columns. A block whose
+  rows are consecutive in the parent is added by whole columns, under every
+  setting, and a front's block is added to an open accumulator (`Auto` and
+  `WideParents`) without a copy in between. `WideParents` is no longer slower on
+  one small front with thousands of tiny children (CRESC132, VESUVIO, sawpath:
+  0.85 to 0.92 of the time of `Off`); it still costs up to 5% on many parents whose
+  blocks barely outweigh them (#278).
 
 ## [0.28.1] - 2026-12-25
 

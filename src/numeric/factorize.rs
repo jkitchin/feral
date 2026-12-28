@@ -334,8 +334,7 @@ pub struct NumericParams {
     /// accumulator is laid out over its parent's static rows); without
     /// it every setting runs the classic scheme. Factors are
     /// bit-identical under every setting; only the transient memory
-    /// differs. Default [`EarlyAssembly::Off`]; [`EarlyAssembly::WideParents`]
-    /// bounds it on wide trees.
+    /// and the time differ. Default [`EarlyAssembly::Auto`].
     pub early_assembly: EarlyAssembly,
 }
 
@@ -369,8 +368,13 @@ pub enum SmallLeafBatch {
 pub enum EarlyAssembly {
     /// Hold every block until its parent is assembled (the classic
     /// multifrontal scheme).
-    #[default]
     Off,
+    /// [`EarlyAssembly::WideParents`] where it also saves time: only under
+    /// a parent whose children's blocks add up to at least 8 times its
+    /// front, as when many small fronts share a few columns (issue #278).
+    /// The peak live heap has the same bound. Default since 0.29.0.
+    #[default]
+    Auto,
     /// Hold each child's block until its parent is assembled, except
     /// under a parent whose children's blocks outweigh its front twice
     /// over. With `A` the parent's front area, the accumulator (the
@@ -380,10 +384,11 @@ pub enum EarlyAssembly {
     /// Positions are fixed by the analysis. The peak live heap is
     /// `Off`'s plus a few words per planned parent and `O(order)` words
     /// at a planned front (proof at `symbolic::accumulate_from`), and the
-    /// retained factor is the same. Opt-in: on trees where it opens few
-    /// small accumulators its per-block bookkeeping can cost a few
-    /// percent of factorization time
-    /// (`dev/research/wide-tree-contribution-memory.md`).
+    /// retained factor is the same. For the lowest peak whatever the time:
+    /// on trees with many parents whose blocks barely outweigh them twice
+    /// it can cost a few percent of factorization time, which
+    /// [`EarlyAssembly::Auto`] avoids
+    /// (`dev/research/issue-278-automatic-wide-parents.md`).
     WideParents,
     /// Open an accumulator for every parent at its first child, so every
     /// front is assembled through one. For parity tests only: it holds
@@ -790,7 +795,7 @@ impl Default for NumericParams {
             // no-delay fast path by default (bit-identical to
             // `build_row_indices`). Only tests / A/B benches set false.
             use_static_row_indices: true,
-            early_assembly: EarlyAssembly::Off,
+            early_assembly: EarlyAssembly::default(),
         }
     }
 }
@@ -824,7 +829,7 @@ impl NumericParams {
             pattern_reused_hint: false,
             // Issue #125: static row layout on by default.
             use_static_row_indices: true,
-            early_assembly: EarlyAssembly::Off,
+            early_assembly: EarlyAssembly::default(),
         }
     }
 }
